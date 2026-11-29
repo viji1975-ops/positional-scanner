@@ -156,14 +156,112 @@ with tab_live:
         if not call_sq and not put_sq:
             st.info(f"No confirmed live squeeze. Resistance: **{int(res_wall)} CE** | Support: **{int(sup_wall)} PE**")
 
+        # ==============================================================================
+        # ⚡ AUTOMATED 10-SECOND ATM BREAKOUT & INTRADAY DIRECTION ENGINE
+        # ==============================================================================
+        st.divider()
+        st.subheader(f"⚡ Automated 10-Second ATM ({int(atm)}) Breakout & Direction Engine")
+
+        if atm in ce_live.index and atm in pe_live.index:
+            atm_ce_oich = int(ce_live.loc[atm, "oich"])
+            atm_pe_oich = int(pe_live.loc[atm, "oich"])
+            atm_ce_ltp = float(ce_live.loc[atm, "ltp"])
+            atm_pe_ltp = float(pe_live.loc[atm, "ltp"])
+            atm_straddle_ltp = round(atm_ce_ltp + atm_pe_ltp, 2)
+
+            # Track straddle expansion/decay vs previous refresh in session_state
+            straddle_key = f"prev_straddle_{idx}_{int(atm)}"
+            prev_straddle = st.session_state.get(straddle_key, atm_straddle_ltp)
+            straddle_diff = round(atm_straddle_ltp - prev_straddle, 2)
+            st.session_state[straddle_key] = atm_straddle_ltp
+
+            # 100-Point Gates (2 steps above and 2 steps below ATM)
+            up_gate = atm + (2 * step)
+            dn_gate = atm - (2 * step)
+            up_gate_oich = int(ce_live.loc[up_gate, "oich"]) if up_gate in ce_live.index else 0
+            dn_gate_oich = int(pe_live.loc[dn_gate, "oich"]) if dn_gate in pe_live.index else 0
+
+            # Step 1: Determine Instant Verdict from ATM Call vs Put oich
+            if atm_ce_oich < 0 and atm_pe_oich > 0:
+                verdict = "🚀 BULLISH BREAKOUT"
+                action = f"Enter **{int(atm - step)} / {int(atm)} CE**; target **{int(up_gate)}–{int(up_gate + 2*step)}**."
+                box_fn = st.success
+            elif atm_pe_oich < 0 and atm_ce_oich > 0:
+                verdict = "🔻 BEARISH BREAKDOWN"
+                action = f"Enter **{int(atm + step)} / {int(atm)} PE**; target **{int(dn_gate)}–{int(dn_gate - 3*step)}**."
+                box_fn = st.error
+            elif atm_ce_oich > 0 and atm_pe_oich > 0:
+                verdict = "⚖️ STRADDLE PIN (CHOPPY / RANGE-BOUND)"
+                action = f"**Do Not Buy Options**; market is pinned around **{int(atm)}**."
+                box_fn = st.warning
+            else:
+                verdict = "⏳ LOW CONVICTION / ROLL-OVER"
+                action = "Both sides unwinding — wait 15 minutes for fresh institutional positioning."
+                box_fn = st.info
+
+            # Step 2: Straddle LTP Expansion vs Decay Check
+            if straddle_diff > 0:
+                straddle_note = f"📈 Straddle Expanding (+₹{straddle_diff}) → True Momentum"
+            elif straddle_diff < 0:
+                straddle_note = f"📉 Straddle Shrinking (₹{straddle_diff}) → Writers Winning Theta"
+            else:
+                straddle_note = f"⏸️ Straddle Flat (₹{atm_straddle_ltp}) → Baseline Captured"
+
+            # Step 3: Next Gate Verification Note
+            gate_note = (
+                f"**{int(up_gate)} CE Gate:** {up_gate_oich:+,} OI ({'Unwinding/Open' if up_gate_oich <= 0 else 'Resistance Wall'}) | "
+                f"**{int(dn_gate)} PE Gate:** {dn_gate_oich:+,} OI ({'Weakening/Open' if dn_gate_oich <= 0 else 'Support Wall'})"
+            )
+
+            # Display Metrics & Action Card
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric(f"ATM {int(atm)} CE oich", f"{atm_ce_oich:+,}", delta="Trapped" if atm_ce_oich < 0 else "Writing", delta_color="inverse")
+            k2.metric(f"ATM {int(atm)} PE oich", f"{atm_pe_oich:+,}", delta="Trapped" if atm_pe_oich < 0 else "Writing", delta_color="normal")
+            k3.metric(f"ATM Straddle LTP", f"₹{atm_straddle_ltp}", delta=f"{straddle_diff:+.2f}")
+            k4.metric("Active Battleground", f"{int(dn_gate)} – {int(up_gate)}")
+
+            box_fn(f"**{verdict}** — {action}\n\n• **LTP Rule:** {straddle_note}\n• **Gate Check:** {gate_note}")
+
+            # Step 4: Automated Strike-by-Strike Signal Table (ATM ± 4 Strikes)
+            battle_strikes = [s for s in ce_live.index if (atm - 4 * step) <= s <= (atm + 4 * step)]
+            diag_rows = []
+            for s in sorted(battle_strikes):
+                c_oich = int(ce_live.loc[s, "oich"])
+                p_oich = int(pe_live.loc[s, "oich"]) if s in pe_live.index else 0
+                c_ltp = float(ce_live.loc[s, "ltp"])
+                p_ltp = float(pe_live.loc[s, "ltp"]) if s in pe_live.index else 0.0
+
+                if p_oich > 0 and c_oich <= 0:
+                    sig = "🟢 Bullish Support / CE Unwinding"
+                elif c_oich > 0 and p_oich <= 0:
+                    sig = "🔴 Bearish Resistance / PE Unwinding"
+                elif c_oich > 0 and p_oich > 0:
+                    sig = "🟡 Straddle Writing (Pin Zone)"
+                else:
+                    sig = "⚪ Dual Unwinding"
+
+                diag_rows.append({
+                    "Strike": int(s),
+                    "Zone": "ATM" if s == atm else ("Support Side" if s < atm else "Resistance Side"),
+                    "CE LTP": c_ltp,
+                    "CE oich": c_oich,
+                    "PE LTP": p_ltp,
+                    "PE oich": p_oich,
+                    "Automated Market Signal": sig,
+                })
+            st.dataframe(pd.DataFrame(diag_rows), hide_index=True, use_container_width=True)
+
+        # Original Call & Put Option Chain Tables (Auto-centered around ATM ± 6 strikes)
         c1, c2 = st.columns(2)
         cols = [c for c in ["ltp", "prev_eod_oi", "oi", "oich", "volume"] if c in lc_df.columns]
+        ce_view = ce_live[(ce_live.index >= atm - 6 * step) & (ce_live.index <= atm + 6 * step)]
+        pe_view = pe_live[(pe_live.index >= atm - 6 * step) & (pe_live.index <= atm + 6 * step)]
         with c1:
-            st.subheader(f"Live {idx} Call (CE) Option Chain")
-            st.dataframe(ce_live[cols].sort_index())
+            st.subheader(f"Live {idx} Call (CE) Option Chain (ATM Centered)")
+            st.dataframe(ce_view[cols].sort_index())
         with c2:
-            st.subheader(f"Live {idx} Put (PE) Option Chain")
-            st.dataframe(pe_live[cols].sort_index())
+            st.subheader(f"Live {idx} Put (PE) Option Chain (ATM Centered)")
+            st.dataframe(pe_view[cols].sort_index())
 
         render_live_institutional(lc_df, lot_size)
         render_eod_vs_live_blocks(eod_master, ce_live, pe_live, live_price, lot_size, skip_expired)
