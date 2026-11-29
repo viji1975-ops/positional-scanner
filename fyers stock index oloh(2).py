@@ -134,7 +134,8 @@ FNO_SYMBOLS = (
     "DABUR", "MARICO", "GODREJCP", "COLPAL", "NESTLEIND", "TATACONSUM", "UBL",
     "UNITDSPR", "MFSL", "COFORGE", "LTIM", "MPHASIS", "PERSISTENT", "GLAND",
     "JINDALSTEL", "SAIL", "NMDC", "VEDL", "JSWENERGY", "OFSS", "AARTIIND",
-    "PIIND", "UPL", "CGPOWER", "BHEL", "GODREJIND", "ANANDRATHI", "HYUNDAI"
+    "PIIND", "UPL", "CGPOWER", "BHEL", "GODREJIND", "ANANDRATHI", "HYUNDAI", "BLUESTARCO", 
+    "JIOFIN", "VBL"
 )
 
 DEFAULT_LOT_SIZES = {
@@ -167,7 +168,8 @@ DEFAULT_LOT_SIZES = {
     "COFORGE": 75, "LTIM": 150, "MPHASIS": 275, "PERSISTENT": 100, "GLAND": 300,
     "JINDALSTEL": 625, "SAIL": 4700, "NMDC": 6750, "VEDL": 1150, "JSWENERGY": 1000,
     "OFSS": 75, "AARTIIND": 1325, "PIIND": 175, "UPL": 1355, "CGPOWER": 850,
-    "BHEL": 2625, "GODREJIND": 500, "ANANDRATHI": 150, "HYUNDAI": 275
+    "BHEL": 2625, "GODREJIND": 500, "ANANDRATHI": 150, "HYUNDAI": 275,
+    "BLUESTARCO": 325, "JIOFin": 2350, "VB": 1275
 }
 @st.cache_data(ttl=21600, show_spinner=False)
 def get_fyers_masters():
@@ -1024,7 +1026,7 @@ with tab_live:
             st.rerun()
 
     orb_mins_live = 5 if "5-Min" in orb_timeframe else 15
-    with st.spinner("Scanning Indices, Option Chains & 149 F&O Stocks..."):
+    with st.spinner("Scanning Indices, Option Chains & 152 F&O Stocks..."):
         df_idx, idx_summary = scan_live_indices(FYERS_TOKEN, orb_mins_live, idx_lots, nearest_opts)
         df_results, source_note, total_fno = run_pure_fyers_scanner(stock_lots, nearest_opts)
 
@@ -1082,7 +1084,7 @@ with tab_bt:
     with b1:
         selected_date = st.date_input("Select Historical Trading Date", value=datetime.now().date() - timedelta(days=1), max_value=datetime.now().date())
     with b2:
-        bt_universe = st.selectbox("Scan Universe", ("All 149 F&O Stocks + 6 Indices (~16s)", "Indices Only (Nifty, Sensex, BankNifty, FinNifty, Midcap, Bankex — ~1s)", "Top 40 Liquid F&O + 6 Indices (~6s)"))
+        bt_universe = st.selectbox("Scan Universe", ("All 152 F&O Stocks + 6 Indices (~16s)", "Indices Only (Nifty, Sensex, BankNifty, FinNifty, Midcap, Bankex — ~1s)", "Top 40 Liquid F&O + 6 Indices (~6s)"))
     with b3:
         bt_orb = st.selectbox("ORB Confirmation", (5, 15), format_func=lambda m: f"{m}-Min ORB")
 
