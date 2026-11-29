@@ -303,6 +303,148 @@ with tab_live:
 
         render_live_institutional(lc_df, lot_size)
         render_eod_vs_live_blocks(eod_master, ce_live, pe_live, live_price, lot_size, skip_expired)
+        # ==============================================================================
+        # 🧠 AUTOMATED EOD BLOCKS VS. LIVE MARKET ACTION ENGINE (4-STEP PLAYBOOK)
+        # ==============================================================================
+        if eod_master is not None and not lc_df.empty:
+            st.divider()
+            st.subheader(f"🧠 Automated EOD vs. Live Institutional Action Plan ({idx})")
+
+            df_blk = eod_master.copy()
+
+            # Auto-detect EOD column names safely
+            def _pick(cols):
+                for c in cols:
+                    if c in df_blk.columns:
+                        return c
+                return None
+
+            c_sym = _pick(["symbol", "TckrSymb", "SYMBOL"])
+            c_exp = _pick(["expiry", "Expiry", "XpryDt", "EXPIRY_DT"])
+            c_opt = _pick(["opt_type", "OptnTp", "OPTION_TYP"])
+            c_strk = _pick(["strike", "StrkPric", "STRIKE_PR"])
+            c_chg = _pick(["oi_chg", "ChngInOpnIntrst", "CHG_IN_OI"])
+
+            if all([c_opt, c_strk, c_chg]):
+                if c_sym:
+                    df_blk = df_blk[df_blk[c_sym].isin(CFG[idx]["syms"])]
+                if c_exp:
+                    df_blk[c_exp] = pd.to_datetime(df_blk[c_exp], errors="coerce")
+                    if skip_expired:
+                        df_blk = df_blk[df_blk[c_exp] >= pd.Timestamp.today().normalize()]
+                    exps = sorted(df_blk[c_exp].dropna().unique())
+                    if exps:
+                        latest_dt = df_blk[c_exp].min()
+                        df_blk = df_blk[df_blk[c_exp] == latest_dt]
+
+                # Filter to latest EOD date if multi-day file is loaded
+                c_dt = _pick(["date", "TradDt", "TIMESTAMP"])
+                if c_dt:
+                    df_blk[c_dt] = pd.to_datetime(df_blk[c_dt], errors="coerce")
+                    df_blk = df_blk[df_blk[c_dt] == df_blk[c_dt].max()]
+
+                # Calculate EOD Surge (>= 3.0x median positive OI addition)
+                pos_blk = df_blk[df_blk[c_chg] > 0].copy()
+                med_chg = pos_blk[c_chg].median() if not pos_blk.empty else 1
+                pos_blk["EOD_Surge"] = (pos_blk[c_chg] / max(med_chg, 1)).round(1)
+                top_blocks = pos_blk[pos_blk["EOD_Surge"] >= 3.0].sort_values("EOD_Surge", ascending=False).head(15)
+
+                trapped_list = []
+                breaking_pe = []
+                defending_pe = []
+                defending_ce = []
+                breaking_ce = []
+                action_rows = []
+
+                for _, r in top_blocks.iterrows():
+                    opt = str(r[c_opt]).strip()
+                    strk = float(r[c_strk])
+                    surge = float(r["EOD_Surge"])
+
+                    # Match with Live Option Chain lots change
+                    live_lots = 0
+                    if opt == "CE" and strk in ce_live.index:
+                        live_lots = int(round(ce_live.loc[strk, "oich"] / lot_size))
+                    elif opt == "PE" and strk in pe_live.index:
+                        live_lots = int(round(pe_live.loc[strk, "oich"] / lot_size))
+
+                    crossed = (opt == "PE" and live_price < strk) or (opt == "CE" and live_price > strk)
+
+                    if crossed:
+                        trapped_list.append(f"**{int(strk)} {opt}** ({surge}x EOD → `{live_lots:+,} lots`)")
+                        tag = "🔥 TRAPPED & UNWINDING (Fuel)"
+                        meaning = f"{opt} sellers crossed by spot; forced liquidation fueling trend."
+                        act = f"Ride {'downside (Buy PE)' if opt == 'PE' else 'upside (Buy CE)'} until unwinding stops."
+                    else:
+                        if opt == "PE":
+                            if live_lots <= -3000:
+                                breaking_pe.append(f"**{int(strk)} PE** ({surge}x EOD → `{live_lots:+,} lots`)")
+                                tag = "🔻 BREAKING DOWN (PE)"
+                                meaning = "Support wall collapsing before price hits it."
+                                act = f"Do NOT buy support at {int(strk)}; hold Put trades through this strike."
+                            elif live_lots >= 3000:
+                                defending_pe.append(f"**{int(strk)} PE** ({surge}x EOD → `{live_lots:+,} lots`)")
+                                tag = "🛡️ DEFENDING FLOOR (PE)"
+                                meaning = "Institutions actively defending this support floor."
+                                act = f"Book Put profits just above {int(strk)}; look for bounce setups."
+                            else:
+                                tag = "⚪ STATIC / DEEP OTM (PE)"
+                                meaning = "No live institutional participation (+0 / low lots)."
+                                act = "Ignore for intraday entries."
+                        else:  # CE
+                            if live_lots <= -3000:
+                                breaking_ce.append(f"**{int(strk)} CE** ({surge}x EOD → `{live_lots:+,} lots`)")
+                                tag = "🔻 BREAKING DOWN (CE)"
+                                meaning = "Call writers retreating from overhead resistance."
+                                act = f"Exit all Put trades immediately; prepare for upside breakout above {int(strk)}."
+                            elif live_lots >= 3000:
+                                defending_ce.append(f"**{int(strk)} CE** ({surge}x EOD → `{live_lots:+,} lots`)")
+                                tag = "🛡️ DEFENDING CEILING (CE)"
+                                meaning = "Institutions reinforcing overhead resistance."
+                                act = f"Sell rallies below {int(strk)}; book Call profits before hitting it."
+                            else:
+                                tag = "⚪ STATIC / DEEP OTM (CE)"
+                                meaning = "No live institutional participation (+0 / low lots)."
+                                act = "Ignore for intraday entries."
+
+                    action_rows.append({
+                        "Strike": f"{int(strk)} {opt}",
+                        "EOD Surge": f"{surge}x",
+                        "Live Lots Chg": f"{live_lots:+,}",
+                        "Status Tag": tag,
+                        "What It Means": meaning,
+                        "Exact Live Action": act,
+                    })
+
+                # Render 4-Step Executive Summary Cards
+                s1, s2 = st.columns(2)
+                with s1:
+                    st.info(
+                        "**Step 1 — Active Trend Fuel (Trapped EOD Blocks):**\n\n"
+                        + (", ".join(trapped_list[:5]) if trapped_list else "None crossed yet — waiting for initial breakout.")
+                    )
+                    st.success(
+                        "**Step 3 — True Support Floors (`DEFENDING FLOOR`):**\n\n"
+                        + (", ".join(defending_pe[:4]) if defending_pe else "No active Put defense (+3,000 lots) detected yet.")
+                    )
+                with s2:
+                    st.error(
+                        "**Step 2 — Trap Filter (`BREAKING DOWN` — Do NOT Buy Bounces):**\n\n"
+                        + (", ".join(breaking_pe[:4]) if breaking_pe else "No Put walls breaking down prematurely.")
+                    )
+                    st.warning(
+                        "**Step 4 — Overhead Ceilings (`DEFENDING CEILING`):**\n\n"
+                        + (", ".join(defending_ce[:4]) if defending_ce else "No active Call ceilings (+3,000 lots) detected.")
+                    )
+
+                if breaking_ce:
+                    st.toast(f"🚨 CALL CEILING BREAKING DOWN: {', '.join(breaking_ce)}", icon="🚨")
+                    st.error(f"🚨 **EARLY REVERSAL ALERT — Call Ceiling Breaking Down:** {', '.join(breaking_ce)} → Exit all Put trades immediately!")
+
+                # Render Live Execution Cheat Sheet Table
+                if action_rows:
+                    st.markdown("**📋 Live Execution Cheat Sheet (Populated From Your Current EOD + Live Data)**")
+                    st.dataframe(pd.DataFrame(action_rows), hide_index=True, use_container_width=True)
     else:
         st.info("Enter your Fyers App ID and Access Token in the sidebar to view live intraday & institutional analysis.")
 
