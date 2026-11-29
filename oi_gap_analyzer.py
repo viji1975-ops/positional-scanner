@@ -206,21 +206,45 @@ with tab_live:
                 straddle_note = f"📉 Straddle Shrinking (₹{straddle_diff}) → Writers Winning Theta"
             else:
                 straddle_note = f"⏸️ Straddle Flat (₹{atm_straddle_ltp}) → Baseline Captured"
+            # Step 3: Next Gate & Institutional Call/Put Wall Unwinding Alert
+            up_gate_lots = round(up_gate_oich / lot_size)
+            dn_gate_lots = round(dn_gate_oich / lot_size)
 
-            # Step 3: Next Gate Verification Note
+            # Track peak Call/Put gate lots in session_state to detect sudden unwinding
+            peak_ce_key = f"peak_ce_lots_{idx}_{int(up_gate)}"
+            peak_pe_key = f"peak_pe_lots_{idx}_{int(dn_gate)}"
+            prev_peak_ce = st.session_state.get(peak_ce_key, up_gate_lots)
+            prev_peak_pe = st.session_state.get(peak_pe_key, dn_gate_lots)
+
+            st.session_state[peak_ce_key] = max(prev_peak_ce, up_gate_lots)
+            st.session_state[peak_pe_key] = max(prev_peak_pe, dn_gate_lots)
+
+            ce_unwind_drop = up_gate_lots - st.session_state[peak_ce_key]
+            pe_unwind_drop = dn_gate_lots - st.session_state[peak_pe_key]
+
+            alert_msgs = []
+            if ce_unwind_drop <= -3000 or up_gate_lots <= -3000:
+                alert_msgs.append(f"🚨 **CALL WALL UNWINDING ALERT:** `{int(up_gate)} CE` dropped `{ce_unwind_drop:+,} lots` — Exit Put trades immediately!")
+            if pe_unwind_drop <= -3000 or dn_gate_lots <= -3000:
+                alert_msgs.append(f"🚨 **PUT WALL UNWINDING ALERT:** `{int(dn_gate)} PE` dropped `{pe_unwind_drop:+,} lots` — Support breaking, exit Call trades!")
+
             gate_note = (
-                f"**{int(up_gate)} CE Gate:** {up_gate_oich:+,} OI ({'Unwinding/Open' if up_gate_oich <= 0 else 'Resistance Wall'}) | "
-                f"**{int(dn_gate)} PE Gate:** {dn_gate_oich:+,} OI ({'Weakening/Open' if dn_gate_oich <= 0 else 'Support Wall'})"
+                f"**{int(up_gate)} CE Gate:** {up_gate_lots:+,} lots ({'Unwinding/Open' if up_gate_lots <= 0 else 'Resistance Wall'}) | "
+                f"**{int(dn_gate)} PE Gate:** {dn_gate_lots:+,} lots ({'Weakening/Open' if dn_gate_lots <= 0 else 'Support Wall'})"
             )
 
             # Display Metrics & Action Card
             k1, k2, k3, k4 = st.columns(4)
-            k1.metric(f"ATM {int(atm)} CE oich", f"{atm_ce_oich:+,}", delta="Trapped" if atm_ce_oich < 0 else "Writing", delta_color="inverse")
-            k2.metric(f"ATM {int(atm)} PE oich", f"{atm_pe_oich:+,}", delta="Trapped" if atm_pe_oich < 0 else "Writing", delta_color="normal")
+            k1.metric(f"ATM {int(atm)} CE Lots", f"{round(atm_ce_oich / lot_size):+,}", delta="Trapped" if atm_ce_oich < 0 else "Writing", delta_color="inverse")
+            k2.metric(f"ATM {int(atm)} PE Lots", f"{round(atm_pe_oich / lot_size):+,}", delta="Trapped" if atm_pe_oich < 0 else "Writing", delta_color="normal")
             k3.metric(f"ATM Straddle LTP", f"₹{atm_straddle_ltp}", delta=f"{straddle_diff:+.2f}")
             k4.metric("Active Battleground", f"{int(dn_gate)} – {int(up_gate)}")
 
             box_fn(f"**{verdict}** — {action}\n\n• **LTP Rule:** {straddle_note}\n• **Gate Check:** {gate_note}")
+
+            for msg in alert_msgs:
+                st.toast(msg, icon="🚨")
+                st.error(msg)
             
             # Step 4: Interactive Strike Range Selector + Automated Battleground Table
             view_mode = st.radio(
