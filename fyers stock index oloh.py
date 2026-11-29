@@ -1085,15 +1085,18 @@ with tab_bt:
     with b1:
         selected_date = st.date_input("Select Historical Trading Date", value=datetime.now().date() - timedelta(days=1), max_value=datetime.now().date())
     with b2:
-        fno_count = len(set(FNO_SYMBOLS))
-        bt_universe = st.selectbox(
-        "Scan Universe",
-        (
-            f"All {fno_count} F&O Stocks + 6 Indices (~16s)",
-            "Indices Only (Nifty, Sensex, BankNifty, FinNifty, Midcap, Bankex — ~1s)",
-            "Top 40 Liquid F&O + 6 Indices (~6s)",
-        ),
-    )
+    fno_count = len(set(FNO_SYMBOLS))
+    # In tab_live:
+    with st.spinner(f"Scanning Indices, Option Chains & {fno_count} F&O Stocks..."):
+    # In tab_bt:
+    bt_universe = st.selectbox(
+    "Scan Universe",
+    (
+        f"All {fno_count} F&O Stocks + 6 Indices (~16s)",
+        "Indices Only (Nifty, Sensex, BankNifty, FinNifty, Midcap, Bankex — ~1s)",
+        "Top 40 Liquid F&O + 6 Indices (~6s)",
+    ),
+)
     with b3:
         bt_orb = st.selectbox("ORB Confirmation", (5, 15), format_func=lambda m: f"{m}-Min ORB")
 
