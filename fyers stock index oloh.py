@@ -1024,7 +1024,7 @@ with tab_live:
             st.rerun()
 
     orb_mins_live = 5 if "5-Min" in orb_timeframe else 15
-    with st.spinner("Scanning Indices, Option Chains & 148 F&O Stocks..."):
+    with st.spinner("Scanning Indices, Option Chains & 149 F&O Stocks..."):
         df_idx, idx_summary = scan_live_indices(FYERS_TOKEN, orb_mins_live, idx_lots, nearest_opts)
         df_results, source_note, total_fno = run_pure_fyers_scanner(stock_lots, nearest_opts)
 
@@ -1082,7 +1082,7 @@ with tab_bt:
     with b1:
         selected_date = st.date_input("Select Historical Trading Date", value=datetime.now().date() - timedelta(days=1), max_value=datetime.now().date())
     with b2:
-        bt_universe = st.selectbox("Scan Universe", ("All 148 F&O Stocks + 6 Indices (~16s)", "Indices Only (Nifty, Sensex, BankNifty, FinNifty, Midcap, Bankex — ~1s)", "Top 40 Liquid F&O + 6 Indices (~6s)"))
+        bt_universe = st.selectbox("Scan Universe", ("All 149 F&O Stocks + 6 Indices (~16s)", "Indices Only (Nifty, Sensex, BankNifty, FinNifty, Midcap, Bankex — ~1s)", "Top 40 Liquid F&O + 6 Indices (~6s)"))
     with b3:
         bt_orb = st.selectbox("ORB Confirmation", (5, 15), format_func=lambda m: f"{m}-Min ORB")
 
