@@ -327,7 +327,8 @@ with tab_live:
 
             if all([c_opt, c_strk, c_chg]):
                 if c_sym:
-                    df_blk = df_blk[df_blk[c_sym].isin(CFG[idx]["syms"])]
+                    syms_list = INDEX_CFG[idx]["syms"] if "INDEX_CFG" in globals() else [idx]
+                    df_blk = df_blk[df_blk[c_sym].isin(syms_list)]
                 if c_exp:
                     df_blk[c_exp] = pd.to_datetime(df_blk[c_exp], errors="coerce")
                     if skip_expired:
