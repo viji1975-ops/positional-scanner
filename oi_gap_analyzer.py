@@ -180,7 +180,7 @@ with tab_live:
 
             # --- SUB-TAB 1: LIVE 9:30 AM RECORDER & SPOT SIMULATOR ---
             with tab_sim_live:
-                sim_c1, sim_c2 = st.columns()
+                sim_c1, sim_c2 = st.columns(2)
                 with sim_c1:
                     use_sim = st.checkbox("🧪 Override Live Spot to Simulate 9:30 AM", value=False, key=f"sim_930_{idx}")
                     sim_spot = st.number_input(
