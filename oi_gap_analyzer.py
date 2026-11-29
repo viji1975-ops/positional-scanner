@@ -2,6 +2,7 @@ import glob
 import io
 import os
 import urllib.parse
+import numpy as np
 import pandas as pd
 import streamlit as st
 from bhavcopy_analytics import (
