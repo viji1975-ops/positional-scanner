@@ -135,7 +135,16 @@ FNO_SYMBOLS = (
     "UNITDSPR", "MFSL", "COFORGE", "LTIM", "MPHASIS", "PERSISTENT", "GLAND",
     "JINDALSTEL", "SAIL", "NMDC", "VEDL", "JSWENERGY", "OFSS", "AARTIIND",
     "PIIND", "UPL", "CGPOWER", "BHEL", "GODREJIND", "ANANDRATHI", "HYUNDAI", "BLUESTARCO", 
-    "JIOFIN", "VBL"
+    "JIOFIN", "VBL", "360ONE", "ABCAPITAL", "ACUTAAS", "AMBER", "ANGELONE", "APARINDS", "APLAPOLLO", "ASTRAL",
+    "ATHERENERG", "BANKINDIA", "BDL", "BSE", "CAMS", "CDSL", "COCHINSHIP", "COROMANDEL",
+    "CUB", "DATAPATTNS", "DELHIVERY", "ENRIN", "ETERNAL", "FORCEMOT", "FORTIS", "GLENMARK",
+    "GMRAIRPORT", "GODFRYPHLP", "GVT&D", "HINDZINC", "INDIANB", "INOXWIND", "JUBLFOOD", "KALYANKJIL",
+    "KARURVYSYA", "KAYNES", "KEI", "KFINTECH", "KPITTECH", "LAURUSLABS", "LICI", "LODHA",
+    "MAHABANK", "MANKIND", "MAZDOCK", "MCX", "MOTILALOFS", "NAM-INDIA", "NATIONALUM", "NAUKRI",
+    "NAVINFLUOR", "NBCC", "NYKAA", "OIL", "PAGEIND", "PATANJALI", "PAYTM", "PETRONET",
+    "PGEL", "PHOENIXLTD", "PIDILITIND", "POLICYBZR", "POWERINDIA", "PREMIERENE", "RADICO", "SAGILITY",
+    "SBICARD", "SOLARINDS", "SONACOMS", "SRF", "SUPREMEIND", "SUZLON", "SWIGGY", "SYRMA",
+    "TATAELXSI", "TIINDIA", "UJJIVANSFB", "UNIONBANK", "UNOMINDA", "VMM", "WAAREEENER", "YESBANK"
 )
 
 DEFAULT_LOT_SIZES = {
@@ -169,7 +178,28 @@ DEFAULT_LOT_SIZES = {
     "JINDALSTEL": 625, "SAIL": 4700, "NMDC": 6750, "VEDL": 1150, "JSWENERGY": 1000,
     "OFSS": 75, "AARTIIND": 1325, "PIIND": 175, "UPL": 1355, "CGPOWER": 850,
     "BHEL": 2625, "GODREJIND": 500, "ANANDRATHI": 150, "HYUNDAI": 275,
-    "BLUESTARCO": 325, "JIOFin": 2350, "VB": 1275
+    "BLUESTARCO": 325, "JIOFin": 2350, "VBL": 1275, "360ONE": 500, "ABCAPITAL": 1550, 
+    "ACUTAAS": 150, "AMBER": 100, "ANGELONE": 2500, "APARINDS": 50, "APLAPOLLO": 350, 
+    "ASTRAL": 425, "ATHERENERG": 375, "BANKINDIA": 5200, "BDL": 425, "BSE": 200,
+    "CAMS": 825, "CDSL": 475, "COCHINSHIP": 400, "COROMANDEL": 300,
+    "CUB": 2325, "DATAPATTNS": 125, "DELHIVERY": 2075, "ENRIN": 175,
+    "ETERNAL": 2425, "FORCEMOT": 25, "FORTIS": 775, "GLENMARK": 375,
+    "GMRAIRPORT": 6975, "GODFRYPHLP": 275, "GVT&D": 125, "HINDZINC": 1225,
+    "INDIANB": 1000, "INOXWIND": 6400, "JUBLFOOD": 1250, "KALYANKJIL": 1350,
+    "KARURVYSYA": 1550, "KAYNES": 150, "KEI": 175, "KFINTECH": 575,
+    "KPITTECH": 775, "LAURUSLABS": 425, "LICI": 1400, "LODHA": 625,
+    "MAHABANK": 6500, "MANKIND": 250, "MAZDOCK": 225, "MCX": 225,
+    "MOTILALOFS": 775, "NAM-INDIA": 625, "NATIONALUM": 1875, "NAUKRI": 550,
+    "NAVINFLUOR": 75, "NBCC": 6500, "NYKAA": 3125, "OIL": 1400,
+    "PAGEIND": 20, "PATANJALI": 1075, "PAYTM": 725, "PETRONET": 1900,
+    "PGEL": 950, "PHOENIXLTD": 350, "PIDILITIND": 500, "POLICYBZR": 350,
+    "POWERINDIA": 25, "PREMIERENE": 650, "RADICO": 150, "SAGILITY": 12000,
+    "SBICARD": 800, "SOLARINDS": 25, "SONACOMS": 1225, "SRF": 200,
+    "SUPREMEIND": 175, "SUZLON": 12700, "SWIGGY": 1825, "SYRMA": 325,
+    "TATAELXSI": 125, "TIINDIA": 200, "UJJIVANSFB": 8000, "UNIONBANK": 4425,
+    "UNOMINDA": 550, "VMM": 4850, "WAAREEENER": 175, "YESBANK": 31100
+}
+
 }
 @st.cache_data(ttl=21600, show_spinner=False)
 def get_fyers_masters():
@@ -1026,7 +1056,7 @@ with tab_live:
             st.rerun()
 
     orb_mins_live = 5 if "5-Min" in orb_timeframe else 15
-    with st.spinner("Scanning Indices, Option Chains & 152 F&O Stocks..."):
+    with st.spinner("Scanning Indices, Option Chains & 232 F&O Stocks..."):
         df_idx, idx_summary = scan_live_indices(FYERS_TOKEN, orb_mins_live, idx_lots, nearest_opts)
         df_results, source_note, total_fno = run_pure_fyers_scanner(stock_lots, nearest_opts)
 
@@ -1084,7 +1114,7 @@ with tab_bt:
     with b1:
         selected_date = st.date_input("Select Historical Trading Date", value=datetime.now().date() - timedelta(days=1), max_value=datetime.now().date())
     with b2:
-        bt_universe = st.selectbox("Scan Universe", ("All 152 F&O Stocks + 6 Indices (~16s)", "Indices Only (Nifty, Sensex, BankNifty, FinNifty, Midcap, Bankex — ~1s)", "Top 40 Liquid F&O + 6 Indices (~6s)"))
+        bt_universe = st.selectbox("Scan Universe", ("All 232 F&O Stocks + 6 Indices (~16s)", "Indices Only (Nifty, Sensex, BankNifty, FinNifty, Midcap, Bankex — ~1s)", "Top 40 Liquid F&O + 6 Indices (~6s)"))
     with b3:
         bt_orb = st.selectbox("ORB Confirmation", (5, 15), format_func=lambda m: f"{m}-Min ORB")
 
