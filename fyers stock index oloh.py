@@ -171,11 +171,12 @@ DEFAULT_LOT_SIZES = {
 }
 @st.cache_data(ttl=21600, show_spinner=False)
 def get_fyers_masters():
-    """Fetches stock lot sizes, index lot sizes, and nearest-expiry option contracts from Fyers CSV masters."""
+    """Fetches all active F&O stocks, lot sizes, and nearest-expiry option contracts from Fyers CSV masters."""
     stock_lots = dict(DEFAULT_LOT_SIZES)
     idx_lots = {k: v["lot"] for k, v in INDEX_CONFIG.items()}
     csv_to_idx = {v["csv_sym"]: k for k, v in INDEX_CONFIG.items()}
     opt_raw = {}
+    live_fno_stocks = set()
     now_epoch = int(time.time()) - 3600
 
     for csv_url in (
@@ -190,18 +191,19 @@ def get_fyers_masters():
                 cols = line.split(",")
                 if len(cols) < 17:
                     continue
-                inst_type = cols.__getitem__(2).strip()
+                inst_type = cols[2].strip()
                 if inst_type not in ("OPTSTK", "OPTIDX"):
                     continue
-                lot_val = int(float(cols.__getitem__(3).strip()))
-                expiry_ts = int(float(cols.__getitem__(8).strip()))
-                fyers_sym = cols.__getitem__(9).strip()
-                u_sym = cols.__getitem__(13).strip()
-                strike = round(float(cols.__getitem__(15).strip()), 2)
-                opt_type = cols.__getitem__(16).strip()
+                lot_val = int(float(cols[3].strip()))
+                expiry_ts = int(float(cols[8].strip()))
+                fyers_sym = cols[9].strip()
+                u_sym = cols[13].strip()
+                strike = round(float(cols[15].strip()), 2)
+                opt_type = cols[16].strip()
 
-                if inst_type == "OPTSTK" and u_sym in stock_lots and lot_val > 0:
+                if inst_type == "OPTSTK" and u_sym and lot_val > 0:
                     stock_lots[u_sym] = lot_val
+                    live_fno_stocks.add(u_sym)
                 elif inst_type == "OPTIDX" and u_sym in csv_to_idx and lot_val > 0:
                     idx_lots[csv_to_idx[u_sym]] = lot_val
 
@@ -212,10 +214,11 @@ def get_fyers_masters():
 
     nearest_opts = {}
     for u_sym, contracts in opt_raw.items():
-        min_exp = min(c.__getitem__(0) for c in contracts)
-        nearest_opts[u_sym] = {(c.__getitem__(1), c.__getitem__(2)): c.__getitem__(3) for c in contracts if c.__getitem__(0) == min_exp}
+        min_exp = min(c[0] for c in contracts)
+        nearest_opts[u_sym] = {(c[1], c[2]): c[3] for c in contracts if c[0] == min_exp}
 
-    return stock_lots, idx_lots, nearest_opts
+    active_symbols = tuple(sorted(live_fno_stocks)) if live_fno_stocks else FNO_SYMBOLS
+    return stock_lots, idx_lots, nearest_opts, active_symbols
 
 def get_stock_strike_step(ltp):
     if ltp < 100: return 1
@@ -587,8 +590,8 @@ def scan_live_indices(auth_token, orb_mins, idx_lots, nearest_opts):
     if not df_out.empty:
         df_out = df_out.sort_values(by=["_align_rank", "_orb_ok"], ascending=[False, False]).drop(columns=["_align_rank", "_orb_ok"])
     return df_out, live_summary
-def run_pure_fyers_scanner(stock_lots, nearest_opts):
-    symbols = sorted(set(FNO_SYMBOLS))
+def run_pure_fyers_scanner(stock_lots, nearest_opts active_symbols):
+    symbols = sorted(set(active_symbols))
     total_fno = len(symbols)
     if not FYERS_TOKEN:
         return pd.DataFrame(), "Paste your Fyers AppID & JWT Access Token in the sidebar", total_fno
@@ -1016,7 +1019,8 @@ def style_scanner_table(df):
 # --- Main App UI ---
 st.subheader("📊 Fyers NSE/BSE Indices & F&O Triple-Aligned Open=High / Open=Low Scanner")
 
-stock_lots, idx_lots, nearest_opts = get_fyers_masters()
+stock_lots, idx_lots, nearest_opts, active_symbols = get_fyers_masters()
+fno_count = len(active_symbols)
 tab_live, tab_bt = st.tabs(("📡 Live Intraday Scanner", "📈 Strategy Backtester"))
 
 with tab_live:
@@ -1027,9 +1031,9 @@ with tab_live:
             st.rerun()
 
     orb_mins_live = 5 if "5-Min" in orb_timeframe else 15
-    with st.spinner("Scanning Indices, Option Chains & 149 F&O Stocks..."):
+    with st.spinner(f"Scanning Indices, Option Chains & {fno_count} F&O Stocks..."):
         df_idx, idx_summary = scan_live_indices(FYERS_TOKEN, orb_mins_live, idx_lots, nearest_opts)
-        df_results, source_note, total_fno = run_pure_fyers_scanner(stock_lots, nearest_opts)
+        df_results, source_note, total_fno = run_pure_fyers_scanner(stock_lots, nearest_opts, active_symbols)
 
     with col_info:
         st.caption(f"Scanned **6 Indices + {total_fno} F&O Stocks** | Mode: **{source_note}**")
@@ -1085,18 +1089,14 @@ with tab_bt:
     with b1:
         selected_date = st.date_input("Select Historical Trading Date", value=datetime.now().date() - timedelta(days=1), max_value=datetime.now().date())
     with b2:
-    fno_count = len(set(FNO_SYMBOLS))
-    # In tab_live:
-    with st.spinner(f"Scanning Indices, Option Chains & {fno_count} F&O Stocks..."):
-    # In tab_bt:
-    bt_universe = st.selectbox(
-    "Scan Universe",
-    (
-        f"All {fno_count} F&O Stocks + 6 Indices (~16s)",
-        "Indices Only (Nifty, Sensex, BankNifty, FinNifty, Midcap, Bankex — ~1s)",
-        "Top 40 Liquid F&O + 6 Indices (~6s)",
-    ),
-)
+        bt_universe = st.selectbox(
+            "Scan Universe",
+            (
+                f"All {fno_count} F&O Stocks + 6 Indices (~20s)",
+                "Indices Only (Nifty, Sensex, BankNifty, FinNifty, Midcap, Bankex — ~1s)",
+                "Top 40 Liquid F&O + 6 Indices (~6s)",
+            ),
+        )
     with b3:
         bt_orb = st.selectbox("ORB Confirmation", (5, 15), format_func=lambda m: f"{m}-Min ORB")
 
@@ -1106,8 +1106,15 @@ with tab_bt:
         else:
             date_str = selected_date.strftime("%Y-%m-%d")
             idx_list = list(INDEX_CONFIG.keys())
-            test_items = idx_list if "Indices Only" in bt_universe else (idx_list + sorted(set(FNO_SYMBOLS))[:40] if "Top 40" in bt_universe else idx_list + sorted(set(FNO_SYMBOLS)))
-            df_replay = run_date_replay(test_items, date_str, bt_orb, FYERS_TOKEN, stock_lots, idx_lots, nearest_opts)
+            test_items = (
+                idx_list
+                if "Indices Only" in bt_universe
+                else (
+                    idx_list + sorted(set(FNO_SYMBOLS))[:40]
+                    if "Top 40" in bt_universe
+                    else idx_list + list(active_symbols)
+                )
+            )
 
             if df_replay.empty:
                 st.info(f"No exact 0.00% Open=High or Open=Low matches found on **{date_str}**.")
