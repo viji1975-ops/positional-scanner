@@ -265,8 +265,8 @@ with tab_live:
                                 s_p = float(r[b_strk])
                                 e_cls = float(r[b_cls])
                                 nxt_match = next_eod[(next_eod[b_opt] == o_t) & (next_eod[b_strk] == s_p)]
-                                nxt_chg_lots = int(round(nxt_match[b_chg].iloc / lot_size)) if not nxt_match.empty else 0
-                                nxt_cls = float(nxt_match[b_cls].iloc) if not nxt_match.empty else e_cls
+                                nxt_chg_lots = int(round(nxt_match[b_chg].iloc[0] / lot_size)) if not nxt_match.empty else 0
+                                nxt_cls = float(nxt_match[b_cls].iloc[0]) if not nxt_match.empty else e_cls
 
                                 is_trapped = (o_t == "PE" and bt_930_spot < s_p) or (o_t == "CE" and bt_930_spot > s_p)
                                 status_930 = "🔥 TRAPPED AT 9:30 AM" if is_trapped else ("🔻 BREAKING DOWN" if nxt_chg_lots <= -3000 else ("🛡️ DEFENDING" if nxt_chg_lots >= 3000 else "⚪ NEUTRAL"))
