@@ -178,7 +178,10 @@ def get_fyers_masters():
     opt_raw = {}
     now_epoch = int(time.time()) - 3600
 
-    for csv_url in ("https://fyers.in", "https://fyers.in"):
+    for csv_url in (
+        "https://fyers.in",
+        "https://fyers.in",
+    ):
         try:
             res = requests.get(csv_url, timeout=15)
             if res.status_code != 200:
@@ -1082,7 +1085,15 @@ with tab_bt:
     with b1:
         selected_date = st.date_input("Select Historical Trading Date", value=datetime.now().date() - timedelta(days=1), max_value=datetime.now().date())
     with b2:
-        bt_universe = st.selectbox("Scan Universe", ("All 149 F&O Stocks + 6 Indices (~16s)", "Indices Only (Nifty, Sensex, BankNifty, FinNifty, Midcap, Bankex — ~1s)", "Top 40 Liquid F&O + 6 Indices (~6s)"))
+        fno_count = len(set(FNO_SYMBOLS))
+        bt_universe = st.selectbox(
+        "Scan Universe",
+        (
+            f"All {fno_count} F&O Stocks + 6 Indices (~16s)",
+            "Indices Only (Nifty, Sensex, BankNifty, FinNifty, Midcap, Bankex — ~1s)",
+            "Top 40 Liquid F&O + 6 Indices (~6s)",
+        ),
+    )
     with b3:
         bt_orb = st.selectbox("ORB Confirmation", (5, 15), format_func=lambda m: f"{m}-Min ORB")
 
