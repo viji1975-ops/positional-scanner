@@ -17,7 +17,7 @@ st.set_page_config(page_title="NSE/BSE OI & Gap Scanner", layout="wide")
 st.title("📊 NSE & BSE 3-Mode OI & Institutional Scanner (Live • EOD • Combined)")
 
 INDEX_CONFIG = {
-    "NIFTY": {"syms": ["NIFTY"], "step": 50, "lot": 75, "fyers": "NSE:NIFTY50-INDEX", "spot": 25720.0},
+    "NIFTY": {"syms": ["NIFTY"], "step": 50, "lot": 65, "fyers": "NSE:NIFTY50-INDEX", "spot": 25720.0},
     "BANKNIFTY": {"syms": ["BANKNIFTY"], "step": 100, "lot": 30, "fyers": "NSE:NIFTYBANK-INDEX", "spot": 63350.0},
     "FINNIFTY": {"syms": ["FINNIFTY"], "step": 50, "lot": 65, "fyers": "NSE:FINNIFTY-INDEX", "spot": 24500.0},
     "MIDCPNIFTY": {"syms": ["MIDCPNIFTY"], "step": 25, "lot": 120, "fyers": "NSE:MIDCPNIFTY-INDEX", "spot": 12800.0},
