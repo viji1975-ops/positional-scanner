@@ -200,7 +200,6 @@ DEFAULT_LOT_SIZES = {
     "UNOMINDA": 550, "VMM": 4850, "WAAREEENER": 175, "YESBANK": 31100
 }
 
-}
 @st.cache_data(ttl=21600, show_spinner=False)
 def get_fyers_masters():
     """Fetches stock lot sizes, index lot sizes, and nearest-expiry option contracts from Fyers CSV masters."""
