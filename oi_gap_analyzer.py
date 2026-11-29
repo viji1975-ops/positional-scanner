@@ -146,7 +146,7 @@ with tab_live:
         m3.metric("Live Call Wall", f"{int(res_wall)} CE")
         m4.metric("Live Put Wall", f"{int(sup_wall)} PE")
 
-        if not trapped_ce.empty:
+        if not trapped_ce.empty and live_pcr > 0.90:
             call_sq = True
             st.success(f"🚀 LIVE CALL SQUEEZE ({idx}): Unwinding confirmed at {trapped_ce.index.tolist()[:4]}. Best Strike: **{int(atm - step)} CE**")
         if not trapped_pe.empty and live_pcr < 0.85:
