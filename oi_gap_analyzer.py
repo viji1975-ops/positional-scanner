@@ -221,9 +221,22 @@ with tab_live:
             k4.metric("Active Battleground", f"{int(dn_gate)} – {int(up_gate)}")
 
             box_fn(f"**{verdict}** — {action}\n\n• **LTP Rule:** {straddle_note}\n• **Gate Check:** {gate_note}")
+            
+            # Step 4: Interactive Strike Range Selector + Automated Battleground Table
+            view_mode = st.radio(
+                "Select Battleground Strike Range:",
+                options=[
+                    "⚡ Tight Scalping (±2 Strikes / ±100 pts)",
+                    "🎯 Standard Intraday (±4 Strikes / ±200 pts)",
+                    "🔭 Wider Positional (±6 Strikes / ±300 pts)",
+                ],
+                index=1,
+                horizontal=True,
+                key=f"atm_range_{idx}",
+            )
+            span = 2 if "±2" in view_mode else (6 if "±6" in view_mode else 4)
 
-            # Step 4: Automated Strike-by-Strike Signal Table (ATM ± 4 Strikes)
-            battle_strikes = [s for s in ce_live.index if (atm - 4 * step) <= s <= (atm + 4 * step)]
+            battle_strikes = [s for s in ce_live.index if (atm - span * step) <= s <= (atm + span * step)]
             diag_rows = []
             for s in sorted(battle_strikes):
                 c_oich = int(ce_live.loc[s, "oich"])
@@ -242,7 +255,7 @@ with tab_live:
 
                 diag_rows.append({
                     "Strike": int(s),
-                    "Zone": "ATM" if s == atm else ("Support Side" if s < atm else "Resistance Side"),
+                    "Zone": "📍 ATM" if s == atm else ("🛡️ Support Side" if s < atm else "🧱 Resistance Side"),
                     "CE LTP": c_ltp,
                     "CE oich": c_oich,
                     "PE LTP": p_ltp,
@@ -250,7 +263,7 @@ with tab_live:
                     "Automated Market Signal": sig,
                 })
             st.dataframe(pd.DataFrame(diag_rows), hide_index=True, use_container_width=True)
-
+            
         # Original Call & Put Option Chain Tables (Auto-centered around ATM ± 6 strikes)
         c1, c2 = st.columns(2)
         cols = [c for c in ["ltp", "prev_eod_oi", "oi", "oich", "volume"] if c in lc_df.columns]
