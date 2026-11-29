@@ -173,6 +173,48 @@ with tab_live:
 with tab_eod:
     if eod_master is not None:
         render_bhavcopy_section(eod_master, idx, live_price, skip_expired, part_csv)
+
+        # --- FIXED MULTI-DAY EOD OI & WRITER BREAKEVEN (PAIN) TABLE ---
+        st.divider()
+        st.subheader(f"✅ Corrected {idx} EOD OI & Writer Breakeven (Fixed Put Avg_Prem)")
+        df_fix = eod_master.copy()
+        if skip_expired and "expiry" in df_fix.columns:
+            df_fix = df_fix[pd.to_datetime(df_fix["expiry"]) >= pd.Timestamp.today().normalize()]
+        if not df_fix.empty and "expiry" in df_fix.columns:
+            near_exp = sorted(df_fix["expiry"].unique())[0]
+            df_fix = df_fix[df_fix["expiry"] == near_exp].copy()
+
+            # Use pure option close price weighted by positive OI change (avoids turnover notional inflation)
+            df_fix["prem_val"] = df_fix["close"] * df_fix["oi_chg"].clip(lower=0)
+            pain = df_fix.groupby(["opt_type", "strike"], as_index=False).agg(
+                EOD_OI=("oi", "last"),
+                MultiDay_Chg=("oi_chg", "sum"),
+                EOD_Cls=("close", "last"),
+                Total_Prem=("prem_val", "sum"),
+            )
+            pain["Avg_Prem"] = np.where(
+                pain["MultiDay_Chg"] > 0,
+                pain["Total_Prem"] / pain["MultiDay_Chg"],
+                pain["EOD_Cls"],
+            ).round(2)
+            pain["Writer_BE"] = np.where(
+                pain["opt_type"] == "CE",
+                pain["strike"] + pain["Avg_Prem"],
+                pain["strike"] - pain["Avg_Prem"],
+            ).round(1)
+            pain["Live_Status"] = np.where(
+                pain["opt_type"] == "CE",
+                np.where(live_price > pain["Writer_BE"], "❌ In Pain", "✅ Safe"),
+                np.where(live_price < pain["Writer_BE"], "❌ In Pain", "✅ Safe"),
+            )
+            show_cols = ["strike", "EOD_OI", "MultiDay_Chg", "EOD_Cls", "Avg_Prem", "Writer_BE", "Live_Status"]
+            c_ce, c_pe = st.columns(2)
+            with c_ce:
+                st.markdown(f"**Call (CE) Corrected Pain (Exp: {near_exp})**")
+                st.dataframe(pain[pain["opt_type"] == "CE"].sort_values("EOD_OI", ascending=False).head(10)[show_cols], hide_index=True)
+            with c_pe:
+                st.markdown(f"**Put (PE) Corrected Pain (Exp: {near_exp})**")
+                st.dataframe(pain[pain["opt_type"] == "PE"].sort_values("EOD_OI", ascending=False).head(10)[show_cols], hide_index=True)
     else:
         st.info("Upload 20–25 NSE (.zip) or BSE (.csv) Bhavcopies above to view EOD positional & institutional analysis.")
 
