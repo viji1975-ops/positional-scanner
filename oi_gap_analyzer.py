@@ -155,7 +155,136 @@ with tab_live:
             st.error(f"🔻 LIVE PUT SQUEEZE ({idx}): Unwinding confirmed at {trapped_pe.index.tolist()[:4]}. Best Strike: **{int(atm + step)} PE**")
         if not call_sq and not put_sq:
             st.info(f"No confirmed live squeeze. Resistance: **{int(res_wall)} CE** | Support: **{int(sup_wall)} PE**")
+    
+        # ==============================================================================
+        # ⏰ 9:30 AM OPENING SNAPSHOT RECORDER & HISTORICAL EOD REPLAY BACKTESTER
+        # ==============================================================================
+        from datetime import datetime
+        import pytz
 
+        ist_now = datetime.now(pytz.timezone("Asia/Kolkata"))
+        snap_key = f"snap_0930_{idx}_{ist_now.strftime('%Y%m%d')}"
+
+        # 1. Auto-capture real 9:30 AM snapshot during live market hours (9:29 - 9:32 AM IST)
+        if ist_now.hour == 9 and 29 <= ist_now.minute <= 32 and snap_key not in st.session_state:
+            st.session_state[snap_key] = {
+                "time": ist_now.strftime("%H:%M:%S IST"),
+                "spot": live_price,
+                "atm": atm,
+                "ce": ce_live.copy(),
+                "pe": pe_live.copy(),
+            }
+
+        with st.expander("⏰ 9:30 AM Opening Snapshot Recorder & Historical Day Backtester", expanded=False):
+            tab_sim_live, tab_backtest_eod = st.tabs(["🧪 Live 9:30 AM Recorder & Spot Simulator", "⏪ Backtest Previous EOD Days"])
+
+            # --- SUB-TAB 1: LIVE 9:30 AM RECORDER & SPOT SIMULATOR ---
+            with tab_sim_live:
+                sim_c1, sim_c2 = st.columns()
+                with sim_c1:
+                    use_sim = st.checkbox("🧪 Override Live Spot to Simulate 9:30 AM", value=False, key=f"sim_930_{idx}")
+                    sim_spot = st.number_input(
+                        "Simulated 9:30 AM Spot Price:",
+                        value=float(round(live_price + 150, 1)),
+                        step=float(step),
+                        key=f"sim_spot_{idx}",
+                    )
+                with sim_c2:
+                    if snap_key in st.session_state:
+                        s930 = st.session_state[snap_key]
+                        st.success(f"✅ **Real 9:30 AM Snapshot Saved** at `{s930['time']}` | Spot: **{s930['spot']}** | ATM: **{int(s930['atm'])}**")
+                        if st.checkbox("Show Saved 9:30 AM ATM Chain", key=f"view_930_{idx}"):
+                            st.dataframe(
+                                s930["ce"][["ltp", "oich"]].join(s930["pe"][["ltp", "oich"]], lsuffix="_CE", rsuffix="_PE").loc[
+                                    [s for s in s930["ce"].index if abs(s - s930["atm"]) <= 2 * step]
+                                ]
+                            )
+                    else:
+                        st.info("ℹ️ **Auto-Recorder Armed:** Keep the app open at **9:30 AM IST** during market hours to freeze and save the exact 9:30 AM option chain.")
+
+                if use_sim:
+                    live_price = sim_spot
+                    atm = round(live_price / step) * step
+                    st.warning(f"🧪 **SIMULATION ACTIVE:** Engines below are now evaluating as if 9:30 AM Spot was **{live_price}** (ATM: **{int(atm)}**).")
+
+            # --- SUB-TAB 2: BACKTEST ANY PREVIOUS DAY FROM UPLOADED EOD BHAVCOPIES ---
+            with tab_backtest_eod:
+                if eod_master is not None:
+                    bt_df = eod_master.copy()
+                    def _bt_pick(cols):
+                        for c in cols:
+                            if c in bt_df.columns:
+                                return c
+                        return None
+
+                    b_dt = _bt_pick(["date", "TradDt", "TIMESTAMP"])
+                    b_sym = _bt_pick(["symbol", "TckrSymb", "SYMBOL"])
+                    b_exp = _bt_pick(["expiry", "Expiry", "XpryDt", "EXPIRY_DT"])
+                    b_opt = _bt_pick(["opt_type", "OptnTp", "OPTION_TYP"])
+                    b_strk = _bt_pick(["strike", "StrkPric", "STRIKE_PR"])
+                    b_chg = _bt_pick(["oi_chg", "ChngInOpnIntrst", "CHG_IN_OI"])
+                    b_cls = _bt_pick(["close", "ClsPric", "CLOSE"])
+
+                    if all([b_dt, b_opt, b_strk, b_chg, b_cls]):
+                        if b_sym:
+                            bt_df = bt_df[bt_df[b_sym].isin(INDEX_CFG[idx]["syms"] if "INDEX_CFG" in globals() else [idx])]
+                        bt_df[b_dt] = pd.to_datetime(bt_df[b_dt], errors="coerce")
+                        avail_dates = sorted(bt_df[b_dt].dropna().unique())
+
+                        if len(avail_dates) >= 2:
+                            date_labels = [pd.Timestamp(d).strftime("%d %b %Y") for d in avail_dates[:-1]]
+                            sel_label = st.selectbox("Select EOD Signal Date (Pre-Market Baseline):", options=date_labels, index=len(date_labels) - 1, key=f"bt_dt_{idx}")
+                            sig_dt = avail_dates[date_labels.index(sel_label)]
+                            next_dt = avail_dates[date_labels.index(sel_label) + 1]
+
+                            bt_930_spot = st.number_input(
+                                f"Enter {pd.Timestamp(next_dt).strftime('%d %b')} Morning (9:30 AM) Spot Price to Test:",
+                                value=float(live_price),
+                                step=float(step),
+                                key=f"bt_spot_{idx}",
+                            )
+
+                            # Filter EOD blocks from selected signal date & next day's actual EOD outcome
+                            day_eod = bt_df[bt_df[b_dt] == sig_dt].copy()
+                            next_eod = bt_df[bt_df[b_dt] == next_dt].copy()
+                            if b_exp:
+                                day_eod[b_exp] = pd.to_datetime(day_eod[b_exp], errors="coerce")
+                                near_e = day_eod[day_eod[b_exp] >= sig_dt][b_exp].min()
+                                day_eod = day_eod[day_eod[b_exp] == near_e]
+                                next_eod[b_exp] = pd.to_datetime(next_eod[b_exp], errors="coerce")
+                                next_eod = next_eod[next_eod[b_exp] == near_e]
+
+                            pos_eod = day_eod[day_eod[b_chg] > 0].copy()
+                            med_e = pos_eod[b_chg].median() if not pos_eod.empty else 1
+                            pos_eod["Surge"] = (pos_eod[b_chg] / max(med_e, 1)).round(1)
+                            top_bt = pos_eod[pos_eod["Surge"] >= 3.0].sort_values("Surge", ascending=False).head(10)
+
+                            bt_rows = []
+                            for _, r in top_bt.iterrows():
+                                o_t = str(r[b_opt]).strip()
+                                s_p = float(r[b_strk])
+                                e_cls = float(r[b_cls])
+                                nxt_match = next_eod[(next_eod[b_opt] == o_t) & (next_eod[b_strk] == s_p)]
+                                nxt_chg_lots = int(round(nxt_match[b_chg].iloc / lot_size)) if not nxt_match.empty else 0
+                                nxt_cls = float(nxt_match[b_cls].iloc) if not nxt_match.empty else e_cls
+
+                                is_trapped = (o_t == "PE" and bt_930_spot < s_p) or (o_t == "CE" and bt_930_spot > s_p)
+                                status_930 = "🔥 TRAPPED AT 9:30 AM" if is_trapped else ("🔻 BREAKING DOWN" if nxt_chg_lots <= -3000 else ("🛡️ DEFENDING" if nxt_chg_lots >= 3000 else "⚪ NEUTRAL"))
+                                bt_rows.append({
+                                    "Strike": f"{int(s_p)} {o_t}",
+                                    "EOD Surge": f"{r['Surge']}x",
+                                    "Blue Line (Prev Cls)": e_cls,
+                                    "Status at 9:30 AM Spot": status_930,
+                                    "Actual Day Lots Chg": f"{nxt_chg_lots:+,}",
+                                    "Actual Day End Cls": nxt_cls,
+                                })
+                            st.caption(f"Backtest Replay: **{pd.Timestamp(sig_dt).strftime('%d %b')} EOD Signals** tested against **{pd.Timestamp(next_dt).strftime('%d %b')}** (9:30 AM Spot: **{bt_930_spot}**)")
+                            st.dataframe(pd.DataFrame(bt_rows), hide_index=True, use_container_width=True)
+                        else:
+                            st.info("Upload at least 2 days of EOD Bhavcopy files to unlock multi-day historical backtesting.")
+                else:
+                    st.info("Upload EOD Bhavcopy files above to backtest previous trading days.")
+        
         # ==============================================================================
         # ⚡ AUTOMATED 10-SECOND ATM BREAKOUT & INTRADAY DIRECTION ENGINE
         # ==============================================================================
