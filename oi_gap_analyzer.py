@@ -247,18 +247,19 @@ with tab_live:
                 st.error(msg)
             
             # Step 4: Interactive Strike Range Selector + Automated Battleground Table
+            range_map = {
+                "⚡ Tight Scalping (±2 Strikes / ±100 pts)": 2,
+                "🎯 Standard Intraday (±4 Strikes / ±200 pts)": 4,
+                "🔭 Wider Positional (±6 Strikes / ±300 pts)": 6,
+            }
             view_mode = st.radio(
                 "Select Battleground Strike Range:",
-                options=[
-                    "⚡ Tight Scalping (±2 Strikes / ±100 pts)",
-                    "🎯 Standard Intraday (±4 Strikes / ±200 pts)",
-                    "🔭 Wider Positional (±6 Strikes / ±300 pts)",
-                ],
+                options=list(range_map.keys()),
                 index=1,
                 horizontal=True,
                 key=f"atm_range_{idx}",
             )
-            span = 2 if "±2" in view_mode else (6 if "±6" in view_mode else 4)
+            span = range_map[view_mode]
 
             battle_strikes = [s for s in ce_live.index if (atm - span * step) <= s <= (atm + span * step)]
             diag_rows = []
