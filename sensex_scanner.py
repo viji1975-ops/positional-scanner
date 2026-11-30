@@ -9,6 +9,11 @@ from fyers_apiv3 import fyersModel
 st.set_page_config(page_title="SENSEX O=L / O=H Scanner", layout="wide")
 st.title("📊 SENSEX 5-Min Open=Low vs. Open=High Divergence Scanner")
 
+# ==========================================
+# SCAN BUTTON AT THE VERY TOP (ALWAYS VISIBLE)
+# ==========================================
+scan_clicked = st.button("🚀 Scan 5-Min Candles", type="primary")
+
 if "fyers_token" not in st.session_state:
     st.session_state["fyers_token"] = ""
 
@@ -16,8 +21,7 @@ if "fyers_token" not in st.session_state:
 def format_fyers_expiry(exp_date: date, is_monthly: bool = False) -> str:
     yy = exp_date.strftime("%y")
     if is_monthly:
-        mmm = exp_date.strftime("%b").upper()
-        return f"{yy}{mmm}"
+        return f"{yy}{exp_date.strftime('%b').upper()}"
     month_map = {
         1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6",
         7: "7", 8: "8", 9: "9", 10: "O", 11: "N", 12: "D"
@@ -53,10 +57,10 @@ with st.sidebar:
                     try:
                         raw = redirected_input.strip()
                         if "auth_code=" in raw:
-                            after_key = raw.split("auth_code=", 1)[1]
-                            auth_code = after_key.split("&", 1)[0]
+                            after_key = raw.split("auth_code=", 1)
+                            auth_code = after_key.split("&", 1)
                         else:
-                            auth_code = raw.split("&", 1)[0]
+                            auth_code = raw.split("&", 1)
 
                         session.set_token(auth_code)
                         token_resp = session.generate_token()
@@ -182,8 +186,8 @@ def run_scanner():
                 debug_log.append(f"Strike {strike} not found in Upstox master")
                 progress.progress((idx + 1) / len(strikes))
                 continue
-            ce_key = ce_row.iloc[0]["instrument_key"]
-            pe_key = pe_row.iloc[0]["instrument_key"]
+            ce_key = ce_row.iloc["instrument_key"]
+            pe_key = pe_row.iloc["instrument_key"]
             ce_df, ce_raw = fetch_upstox_5m_candles(ce_key, upstox_access_token, scan_date)
             pe_df, pe_raw = fetch_upstox_5m_candles(pe_key, upstox_access_token, scan_date)
             if ce_df.empty or pe_df.empty:
@@ -221,6 +225,3 @@ def run_scanner():
                     "CE Signal": f"OH ({row['ce_chg_%']:+.2f}%)",
                     "PE Signal": f"OL ({row['pe_chg_%']:+.2f}%)",
                     "CE Open/Close": f"{row['open_ce']} → {row['close_ce']}",
-                    "PE Open/Close": f"{row['open_pe']} → {row['close_pe']}",
-                    "CE Vol": int(row["volume_ce"]),
-                })
