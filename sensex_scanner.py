@@ -25,9 +25,6 @@ def format_fyers_expiry(exp_date: date, is_monthly: bool = False) -> str:
     return f"{yy}{month_map[exp_date.month]}{exp_date.strftime('%d')}"
 
 
-# ==========================================
-# SIDEBAR: BROKER & TOKEN CONFIGURATION
-# ==========================================
 with st.sidebar:
     st.header("1. Select Broker API")
     broker = st.selectbox("Broker", ["Fyers API v3", "Upstox API v2"])
@@ -37,10 +34,7 @@ with st.sidebar:
 
         with st.expander("🔑 Generate Fyers Access Token"):
             fyers_secret_key = st.text_input("Fyers Secret Key", type="password")
-            fyers_redirect_uri = st.text_input(
-                "Redirect URI (must match Fyers App Dashboard)",
-                value="https://127.0.0.1"
-            )
+            fyers_redirect_uri = st.text_input("Redirect URI", value="https://127.0.0.1")
 
             if fyers_client_id and fyers_secret_key and fyers_redirect_uri:
                 session = fyersModel.SessionModel(
@@ -53,10 +47,7 @@ with st.sidebar:
                 auth_url = session.generate_authcode()
                 st.markdown(f"**Step 1:** [👉 Click Here to Login to Fyers]({auth_url})")
 
-                redirected_input = st.text_input(
-                    "Step 2: Paste Full Redirect URL (or auth_code)",
-                    placeholder="https://127.0.0..."
-                )
+                redirected_input = st.text_input("Step 2: Paste Full Redirect URL")
 
                 if st.button("Generate & Apply Token"):
                     try:
@@ -76,7 +67,7 @@ with st.sidebar:
                         else:
                             st.error(f"Token Error: {token_resp}")
                     except Exception as e:
-                        st.error(f"Failed to extract auth_code: {e}")
+                        st.error(f"Error: {e}")
 
         fyers_access_token = st.text_input(
             "Fyers Access Token",
@@ -102,9 +93,6 @@ with st.sidebar:
 strikes = [center_strike + (i * 100) for i in range(-strike_range, strike_range + 1)]
 
 
-# ==========================================
-# DATA FETCHERS (UPSTOX & FYERS)
-# ==========================================
 @st.cache_data(ttl=3600)
 def load_upstox_bse_instruments():
     url = "https://upstox.com"
@@ -119,7 +107,6 @@ def load_upstox_bse_instruments():
 def fetch_upstox_5m_candles(instrument_key, token, target_date):
     today_str = datetime.now().strftime("%Y-%m-%d")
     target_str = target_date.strftime("%Y-%m-%d")
-
     headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
     if target_str == today_str:
         url = f"https://upstox.com{instrument_key}/1minute"
@@ -167,9 +154,6 @@ def fetch_fyers_5m_candles(symbol, client_id, token, target_date):
     return df[["open", "high", "low", "close", "volume"]], res
 
 
-# ==========================================
-# MAIN SCANNER FUNCTION
-# ==========================================
 def run_scanner():
     signals = []
     debug_log = []
@@ -195,7 +179,7 @@ def run_scanner():
             ce_row = sub[sub["instrument_type"] == "CE"]
             pe_row = sub[sub["instrument_type"] == "PE"]
             if ce_row.empty or pe_row.empty:
-                debug_log.append(f"Strike {strike} not found in Upstox master for {upstox_expiry_date}")
+                debug_log.append(f"Strike {strike} not found in Upstox master")
                 progress.progress((idx + 1) / len(strikes))
                 continue
             ce_key = ce_row.iloc[0]["instrument_key"]
@@ -227,4 +211,15 @@ def run_scanner():
                     "CE Open/Close": f"{row['open_ce']} → {row['close_ce']}",
                     "PE Open/Close": f"{row['open_pe']} → {row['close_pe']}",
                     "CE Vol": int(row["volume_ce"]),
+                    "PE Vol": int(row["volume_pe"])
                 })
+            elif ce_oh and pe_ol:
+                signals.append({
+                    "Signal Time": ts.strftime("%H:%M"),
+                    "Strike": strike,
+                    "Setup": "CE O=H | PE O=L",
+                    "CE Signal": f"OH ({row['ce_chg_%']:+.2f}%)",
+                    "PE Signal": f"OL ({row['pe_chg_%']:+.2f}%)",
+                    "CE Open/Close": f"{row['open_ce']} → {row['close_ce']}",
+                    "PE Open/Close": f"{row['open_pe']} → {row['close_pe']}",
+                    "CE Vol": int(row["volume_ce"]),
