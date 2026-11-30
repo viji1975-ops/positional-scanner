@@ -227,3 +227,4 @@ def run_scanner():
                     "CE Open/Close": f"{row['open_ce']} → {row['close_ce']}",
                     "PE Open/Close": f"{row['open_pe']} → {row['close_pe']}",
                     "CE Vol": int(row["volume_ce"]),
+                })
