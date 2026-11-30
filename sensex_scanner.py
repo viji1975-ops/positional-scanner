@@ -52,15 +52,15 @@ with st.sidebar:
                 st.markdown(f"**Step 1:** [👉 Click Here to Login to Fyers]({auth_url})")
 
                 redirected_input = st.text_input("Step 2: Paste Full Redirect URL")
-
+                
                 if st.button("Generate & Apply Token"):
                     try:
                         raw = redirected_input.strip()
-                        if "auth_code=" in raw:
-                            after_key = raw.split("auth_code=", 1)
-                            auth_code = after_key.split("&", 1)
+                        match = re.search(r"auth_code=([^&]+)", raw)
+                        if match:
+                            auth_code = match.group(1)
                         else:
-                            auth_code = raw.split("&", 1)
+                            auth_code = re.sub(r"&.*$", "", raw)
 
                         session.set_token(auth_code)
                         token_resp = session.generate_token()
