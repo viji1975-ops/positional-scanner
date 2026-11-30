@@ -225,3 +225,4 @@ def run_scanner():
                     "CE Signal": f"OH ({row['ce_chg_%']:+.2f}%)",
                     "PE Signal": f"OL ({row['pe_chg_%']:+.2f}%)",
                     "CE Open/Close": f"{row['open_ce']} → {row['close_ce']}",
+                })
