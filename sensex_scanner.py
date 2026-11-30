@@ -3,14 +3,40 @@ import pandas as pd
 import requests
 import gzip
 import json
-from datetime import datetime, timedelta
+import urllib.parse
+from datetime import datetime, date
 from fyers_apiv3 import fyersModel
 
 st.set_page_config(page_title="SENSEX O=L / O=H Scanner", layout="wide")
 st.title("📊 SENSEX 5-Min Open=Low vs. Open=High Divergence Scanner")
 
+# Initialize session state to store generated Fyers Access Token
+if "fyers_token" not in st.session_state:
+    st.session_state["fyers_token"] = ""
+
+
 # ==========================================
-# SIDEBAR: BROKER & SCANNER CONFIGURATION
+# HELPER: FORMAT FYERS EXPIRY (WEEKLY & MONTHLY)
+# ==========================================
+def format_fyers_expiry(exp_date: date, is_monthly: bool = False) -> str:
+    yy = exp_date.strftime("%y")
+    if is_monthly:
+        # Monthly format: YY + MMM (e.g., 26DEC)
+        mmm = exp_date.strftime("%b").upper()
+        return f"{yy}{mmm}"
+    else:
+        # Weekly format: YY + M(1-9, O, N, D) + DD (e.g., 26D03)
+        month_map = {
+            1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6",
+            7: "7", 8: "8", 9: "9", 10: "O", 11: "N", 12: "D"
+        }
+        m_code = month_map[exp_date.month]
+        dd = exp_date.strftime("%d")
+        return f"{yy}{m_code}{dd}"
+
+
+# ==========================================
+# SIDEBAR: BROKER & TOKEN CONFIGURATION
 # ==========================================
 with st.sidebar:
     st.header("1. Select Broker API")
@@ -18,26 +44,82 @@ with st.sidebar:
 
     if broker == "Fyers API v3":
         fyers_client_id = st.text_input("Fyers App ID (e.g., XXXXX-100)")
-        fyers_access_token = st.text_input("Fyers Access Token", type="password")
-        fyers_expiry_code = st.text_input(
-            "Fyers Expiry Code (YY + M + DD)", 
-            value="26D03",
-            help="Format: YY + MonthCode (1-9, O, N, D) + DD. Example: 26D03 for 03 Dec 2026"
+
+        # --- Built-in Fyers Token Generator ---
+        with st.expander("🔑 Generate Fyers Access Token"):
+            fyers_secret_key = st.text_input("Fyers Secret Key", type="password")
+            fyers_redirect_uri = st.text_input(
+                "Redirect URI (must match Fyers App Dashboard)",
+                value="https://fyers.in"
+            )
+
+            if fyers_client_id and fyers_secret_key and fyers_redirect_uri:
+                session = fyersModel.SessionModel(
+                    client_id=fyers_client_id,
+                    secret_key=fyers_secret_key,
+                    redirect_uri=fyers_redirect_uri,
+                    response_type="code",
+                    grant_type="authorization_code"
+                )
+                auth_url = session.generate_authcode()
+                st.markdown(f"**Step 1:** [👉 Click Here to Login to Fyers]({auth_url})")
+
+                redirected_input = st.text_input(
+                    "Step 2: Paste Full Redirect URL (or just auth_code)",
+                    placeholder="https://...?s=ok&code=200&auth_code=eyJ..."
+                )
+
+                if st.button("Generate & Apply Token"):
+                    try:
+                        if "auth_code=" in redirected_input:
+                            parsed = urllib.parse.urlparse(redirected_input)
+                            auth_code = urllib.parse.parse_qs(parsed.query)["auth_code"]
+                        else:
+                            auth_code = redirected_input.strip()
+
+                        session.set_token(auth_code)
+                        token_resp = session.generate_token()
+
+                        if token_resp.get("s") == "ok" and "access_token" in token_resp:
+                            st.session_state["fyers_token"] = token_resp["access_token"]
+                            st.success("✅ Token generated and applied!")
+                        else:
+                            st.error(f"Token Error: {token_resp}")
+                    except Exception as e:
+                        st.error(f"Failed to extract auth_code: {e}")
+            else:
+                st.info("Enter App ID, Secret Key, and Redirect URI above to get your login link.")
+
+        fyers_access_token = st.text_input(
+            "Fyers Access Token",
+            value=st.session_state["fyers_token"],
+            type="password"
         )
     else:
         upstox_access_token = st.text_input("Upstox Access Token", type="password")
-        upstox_expiry_date = st.text_input(
-            "Upstox Expiry Date (YYYY-MM-DD)", 
-            value="2026-12-03"
-        )
 
-    st.header("2. Strike & Condition Settings")
+    st.header("2. Expiry & Strike Settings")
+    expiry_date = st.date_input(
+        "Option Expiry Date",
+        value=date(2026, 12, 3),
+        help="Pick the contract expiry date from the calendar"
+    )
+    is_monthly_expiry = st.checkbox(
+        "Monthly Expiry Contract (e.g., 26DEC)",
+        value=False,
+        help="Check this ONLY if the selected date is the final monthly expiry of the month"
+    )
+
+    fyers_expiry_code = format_fyers_expiry(expiry_date, is_monthly_expiry)
+    upstox_expiry_date = expiry_date.strftime("%Y-%m-%d")
+    st.caption(f"Symbol Code: Fyers `{fyers_expiry_code}` | Upstox `{upstox_expiry_date}`")
+
     center_strike = st.number_input("Center Strike (ATM)", value=83300, step=100)
     strike_range = st.slider("Plus/Minus Strikes (e.g. 5 = 11 strikes)", 1, 10, 5)
     tolerance = st.number_input(
-        "Tick Tolerance (₹)", 
-        value=0.05, 
-        step=0.05, 
+        "Tick Tolerance (₹)",
+        value=0.05,
+        step=0.05,
         format="%.2f",
         help="0.00 = Exact Open==Low/High. 0.05 or 0.10 allows 1-2 ticks slip."
     )
@@ -56,17 +138,15 @@ def load_upstox_bse_instruments():
     resp = requests.get(url)
     data = json.loads(gzip.decompress(resp.content).decode("utf-8"))
     df = pd.DataFrame(data)
-    # Filter only SENSEX Options
     df = df[(df["segment"] == "BSE_FO") & (df["name"] == "SENSEX")]
     df["expiry_str"] = pd.to_datetime(df["expiry"], unit="ms").dt.strftime("%Y-%m-%d")
     return df
 
 
 def fetch_upstox_5m_candles(instrument_key, token, target_date):
-    # Upstox v2 intraday endpoint supports 1minute; resample to 5minute for exact alignment
     today_str = datetime.now().strftime("%Y-%m-%d")
     target_str = target_date.strftime("%Y-%m-%d")
-    
+
     headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
     if target_str == today_str:
         url = f"https://upstox.com{instrument_key}/1minute"
@@ -82,7 +162,7 @@ def fetch_upstox_5m_candles(instrument_key, token, target_date):
     df["timestamp"] = pd.to_datetime(df["timestamp"])
     df = df.sort_values("timestamp").set_index("timestamp")
 
-    # Resample 1-minute candles into 5-minute OHLCV candles
+    # Resample 1-minute candles into 5-minute OHLCV bars
     df_5m = df.resample("5min").agg({
         "open": "first",
         "high": "max",
@@ -141,9 +221,10 @@ def run_scanner():
             ce_row = sub[sub["instrument_type"] == "CE"]
             pe_row = sub[sub["instrument_type"] == "PE"]
             if ce_row.empty or pe_row.empty:
+                progress.progress((idx + 1) / len(strikes))
                 continue
-            ce_df = fetch_upstox_5m_candles(ce_row.iloc[0]["instrument_key"], upstox_access_token, scan_date)
-            pe_df = fetch_upstox_5m_candles(pe_row.iloc[0]["instrument_key"], upstox_access_token, scan_date)
+            ce_df = fetch_upstox_5m_candles(ce_row.iloc["instrument_key"], upstox_access_token, scan_date)
+            pe_df = fetch_upstox_5m_candles(pe_row.iloc["instrument_key"], upstox_access_token, scan_date)
 
         if ce_df.empty or pe_df.empty:
             progress.progress((idx + 1) / len(strikes))
@@ -157,60 +238,3 @@ def run_scanner():
         for ts, row in merged.iterrows():
             ce_ol = abs(row["open_ce"] - row["low_ce"]) <= tolerance
             ce_oh = abs(row["open_ce"] - row["high_ce"]) <= tolerance
-            pe_ol = abs(row["open_pe"] - row["low_pe"]) <= tolerance
-            pe_oh = abs(row["open_pe"] - row["high_pe"]) <= tolerance
-
-            # Condition 1: CE Open=Low AND PE Open=High (Bullish Call / Bearish Put)
-            if ce_ol and pe_oh:
-                signals.append({
-                    "Signal Time": ts.strftime("%H:%M"),
-                    "Strike": strike,
-                    "Setup": "CE O=L  |  PE O=H",
-                    "CE Signal": f"OL ({row['ce_chg_%']:+.2f}%)",
-                    "PE Signal": f"OH ({row['pe_chg_%']:+.2f}%)",
-                    "CE Open/Close": f"{row['open_ce']} → {row['close_ce']}",
-                    "PE Open/Close": f"{row['open_pe']} → {row['close_pe']}",
-                    "CE Vol": int(row["volume_ce"]),
-                    "PE Vol": int(row["volume_pe"])
-                })
-
-            # Condition 2: CE Open=High AND PE Open=Low (Bearish Call / Bullish Put)
-            elif ce_oh and pe_ol:
-                signals.append({
-                    "Signal Time": ts.strftime("%H:%M"),
-                    "Strike": strike,
-                    "Setup": "CE O=H  |  PE O=L",
-                    "CE Signal": f"OH ({row['ce_chg_%']:+.2f}%)",
-                    "PE Signal": f"OL ({row['pe_chg_%']:+.2f}%)",
-                    "CE Open/Close": f"{row['open_ce']} → {row['close_ce']}",
-                    "PE Open/Close": f"{row['open_pe']} → {row['close_pe']}",
-                    "CE Vol": int(row["volume_ce"]),
-                    "PE Vol": int(row["volume_pe"])
-                })
-
-        progress.progress((idx + 1) / len(strikes))
-
-    return pd.DataFrame(signals)
-
-
-# ==========================================
-# DISPLAY OUTPUT TABLE & MATRIX VIEW
-# ==========================================
-if st.button("🚀 Scan 5-Min Candles", type="primary"):
-    result_df = run_scanner()
-
-    if result_df.empty:
-        st.warning("No matching Open=Low / Open=High pairs found for the selected date and tolerance.")
-    else:
-        st.success(f"Found {len(result_df)} matching divergence signals across {len(strikes)} strikes!")
-
-        # Tab 1: Detailed Signal Log Table
-        # Tab 2: Matrix Grid View (Matching your TradingView Screenshot)
-        tab1, tab2 = st.tabs(["📋 Detailed Signal Table", "🟩 Strike × Time Matrix Grid"])
-
-        with tab1:
-            st.dataframe(result_df.sort_values(["Signal Time", "Strike"]), use_container_width=True)
-
-        with tab2:
-            matrix_df = result_df.pivot(index="Strike", columns="Signal Time", values="Setup").fillna("-")
-            st.dataframe(matrix_df, use_container_width=True)
