@@ -68,14 +68,16 @@ with st.sidebar:
                     "Step 2: Paste Full Redirect URL (or just auth_code)",
                     placeholder="https://...?s=ok&code=200&auth_code=eyJ..."
                 )
-
+                
                 if st.button("Generate & Apply Token"):
                     try:
-                        if "auth_code=" in redirected_input:
-                            parsed = urllib.parse.urlparse(redirected_input)
-                            auth_code = urllib.parse.parse_qs(parsed.query)["auth_code"]
+                        raw = redirected_input.strip()
+                        if "auth_code=" in raw:
+                            # Extract strictly between 'auth_code=' and the next '&'
+                            auth_code = raw.split("auth_code=")[1].split("&")[0]
                         else:
-                            auth_code = redirected_input.strip()
+                            # Strip '&state=...' if user copied from the middle of the URL
+                            auth_code = raw.split("&")[0]
 
                         session.set_token(auth_code)
                         token_resp = session.generate_token()
