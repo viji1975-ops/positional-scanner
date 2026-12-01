@@ -83,11 +83,11 @@ def scan_single_stock(symbol, instrument_key, token, tol):
     today_str = datetime.now().strftime("%Y-%m-%d")
     from_date_str = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
 
-    base_url = "https://upstox.com"
+    base_url = "https://api.upstox.com/v3/historical-candle"
     url_intra = f"{base_url}/intraday/{encoded_key}/minutes/15"
     url_hist_15m = f"{base_url}/{encoded_key}/minutes/15/{today_str}/{from_date_str}"
     url_hist_day = f"{base_url}/{encoded_key}/days/1/{today_str}/{from_date_str}"
-    
+
     headers = {
         "Accept": "application/json",
         "Authorization": f"Bearer {token}"
