@@ -9,6 +9,8 @@ st.set_page_config(page_title="NSE F&O OHL Ultimate Scanner Pro", layout="wide")
 st.sidebar.header("🔑 Upstox Configuration")
 access_token = st.sidebar.text_input("Daily Upstox Access Token", type="password").strip()
 tolerance_pct = st.sidebar.number_input("OHL Tolerance (%)", min_value=0.0, max_value=1.0, value=0.0, step=0.05) / 100
+timeframe = st.sidebar.selectbox("Candle Timeframe", ["5m", "15m"], index=0)
+tf_minutes = "5" if timeframe == "5m" else "15"
 pattern_filter = st.sidebar.multiselect("Filter Patterns", ["Open=Low", "Open=High"], default=["Open=Low", "Open=High"])
 status_filter = st.sidebar.multiselect("Filter Status", ["Active", "Breached ❌"], default=["Active", "Breached ❌"])
 
@@ -78,14 +80,14 @@ for item in FNO_RAW.split():
         sym, isin = item.split(":")
         ALL_FNO_STOCKS[f"NSE:{sym}"] = f"NSE_EQ|{isin}"
 
-def scan_single_stock(symbol, instrument_key, token, tol):
+def scan_single_stock(symbol, instrument_key, token, tol, tf_minutes):
     encoded_key = requests.utils.quote(instrument_key)
     today_str = datetime.now().strftime("%Y-%m-%d")
     from_date_str = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
 
     base_url = "https://api.upstox.com/v3/historical-candle"
-    url_intra = f"{base_url}/intraday/{encoded_key}/minutes/15"
-    url_hist_15m = f"{base_url}/{encoded_key}/minutes/15/{today_str}/{from_date_str}"
+    url_intra = f"{base_url}/intraday/{encoded_key}/minutes/{tf_minutes}"
+    url_hist_15m = f"{base_url}/{encoded_key}/minutes/{tf_minutes}/{today_str}/{from_date_str}"
     url_hist_day = f"{base_url}/{encoded_key}/days/1/{today_str}/{from_date_str}"
 
     headers = {
@@ -236,7 +238,7 @@ last_api_debug = ""
 unauthorized = False
 
 with ThreadPoolExecutor(max_workers=20) as executor:
-    futures = {executor.submit(scan_single_stock, sym, key, access_token, tolerance_pct): sym for sym, key in ALL_FNO_STOCKS.items()}
+    futures = {executor.submit(scan_single_stock, sym, key, access_token, tolerance_pct, tf_minutes): sym for sym, key in ALL_FNO_STOCKS.items()}
     completed = 0
     total = len(futures)
     for future in as_completed(futures):
