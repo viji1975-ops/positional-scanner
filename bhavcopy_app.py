@@ -233,6 +233,77 @@ def get_strikes(day_fo, sym, spot, opt_tp, high_px=None, low_px=None, trade_dt=N
         "PCR": pcr,
         "Next_Target": target_px
     }
+def build_straddle_and_shift(day_fo, prev_fo, sym, spot, trade_dt):
+    opts = day_fo[
+        (day_fo["TckrSymb"].astype(str).str.strip() == sym) &
+        (day_fo["OptnTp"].isin(["CE", "PE"])) &
+        (day_fo["XpryDt"] > trade_dt)
+    ].copy()
+    if opts.empty:
+        return None
+
+    exp = opts["XpryDt"].min()
+    sub = opts[opts["XpryDt"] == exp].copy()
+    ce = sub[sub["OptnTp"] == "CE"].copy()
+    pe = sub[sub["OptnTp"] == "PE"].copy()
+    if ce.empty or pe.empty:
+        return None
+
+    # 1. ATM Straddle & Expected Move
+    all_strikes = sorted(set(ce["StrkPric"]).intersection(set(pe["StrkPric"])))
+    if not all_strikes:
+        return None
+    atm_k = min(all_strikes, key=lambda s: abs(s - spot))
+    ce_atm_row = ce[ce["StrkPric"] == atm_k].iloc[0]
+    pe_atm_row = pe[pe["StrkPric"] == atm_k].iloc[0]
+
+    straddle_px = round(float(ce_atm_row["ClsPric"] + pe_atm_row["ClsPric"]), 2)
+    prev_straddle = float(ce_atm_row["PrvsClsgPric"] + pe_atm_row["PrvsClsgPric"])
+    straddle_chg_pct = round(((straddle_px - prev_straddle) / prev_straddle) * 100, 2) if prev_straddle > 0 else 0.0
+    exp_move_pct = round((straddle_px / spot) * 100, 2) if spot > 0 else 0.0
+
+    # 2. Current OI Walls
+    ce_wall = ce.loc[ce["OpnIntrst"].idxmax(), "StrkPric"]
+    pe_wall = pe.loc[pe["OpnIntrst"].idxmax(), "StrkPric"]
+    fmt_k = lambda k: int(k) if float(k).is_integer() else round(float(k), 2)
+
+    # 3. Multi-Day OI Wall Shift & Short-Squeeze Alert (vs T-1 Bhavcopy)
+    wall_shift = "Need 2+ Days"
+    squeeze_alert = "—"
+    if not prev_fo.empty:
+        p_sub = prev_fo[
+            (prev_fo["TckrSymb"].astype(str).str.strip() == sym) &
+            (prev_fo["XpryDt"] == exp) &
+            (prev_fo["OptnTp"].isin(["CE", "PE"]))
+        ]
+        p_ce = p_sub[p_sub["OptnTp"] == "CE"]
+        p_pe = p_sub[p_sub["OptnTp"] == "PE"]
+        if not p_ce.empty and not p_pe.empty:
+            prev_ce_wall = p_ce.loc[p_ce["OpnIntrst"].idxmax(), "StrkPric"]
+            prev_pe_wall = p_pe.loc[p_pe["OpnIntrst"].idxmax(), "StrkPric"]
+            ce_dir = "⬆️" if ce_wall > prev_ce_wall else ("⬇️" if ce_wall < prev_ce_wall else "➡️")
+            pe_dir = "⬆️" if pe_wall > prev_pe_wall else ("⬇️" if pe_wall < prev_pe_wall else "➡️")
+            wall_shift = f"Res {fmt_k(prev_ce_wall)}{ce_dir}{fmt_k(ce_wall)} | Sup {fmt_k(prev_pe_wall)}{pe_dir}{fmt_k(pe_wall)}"
+
+    # Short-Squeeze: Price up > 15% with OI unwinding (ChngInOpnIntrst < 0) on high-OI strikes
+    sub["Opt_Chg%"] = np.where(sub["PrvsClsgPric"] > 0, ((sub["ClsPric"] - sub["PrvsClsgPric"]) / sub["PrvsClsgPric"]) * 100, 0.0)
+    sq = sub[(sub["Opt_Chg%"] >= 15.0) & (sub["ChngInOpnIntrst"] < 0) & (sub["OpnIntrst"] > sub["OpnIntrst"].median())]
+    if not sq.empty:
+        top_sq = sq.sort_values("Opt_Chg%", ascending=False).iloc[0]
+        squeeze_alert = f"🔥 {fmt_k(top_sq['StrkPric'])} {top_sq['OptnTp']} (+{top_sq['Opt_Chg%']:.0f}%, OI {int(top_sq['ChngInOpnIntrst']):,})"
+
+    return {
+        "Symbol": sym,
+        "Expiry": exp,
+        "Spot": round(float(spot), 2),
+        "ATM_Strike": fmt_k(atm_k),
+        "Straddle_₹": straddle_px,
+        "Straddle_Chg%": straddle_chg_pct,
+        "Expected_Move%": f"±{exp_move_pct}%",
+        "Expected_Range": f"{round(spot - straddle_px, 1)} – {round(spot + straddle_px, 1)}",
+        "OI_Wall_Shift (T-1 → T)": wall_shift,
+        "Writer_Squeeze_Trap": squeeze_alert
+    }
 
 c1, c2, c3 = st.columns(3)
 bse_files = c1.file_uploader("1. Upload BSE Bhavcopy (.csv/.zip)", type=["csv", "zip"], accept_multiple_files=True)
@@ -257,6 +328,9 @@ if bse_files or nse_files:
         dt = st.selectbox("📅 Select Date", sorted(eq_df["TradDt"].unique(), reverse=True))
         d_eq = eq_df[eq_df["TradDt"] == dt].copy()
         d_fo = fo_df[fo_df["TradDt"] == dt].copy() if not fo_df.empty else pd.DataFrame()
+        all_dts_sorted = sorted(eq_df["TradDt"].unique())
+        prev_dt = all_dts_sorted[all_dts_sorted.index(dt) - 1] if all_dts_sorted.index(dt) > 0 else None
+        prev_fo = fo_df[fo_df["TradDt"] == prev_dt].copy() if (prev_dt and not fo_df.empty) else pd.DataFrame()
 
         segment = st.radio(
             "🧭 Select Market Segment",
@@ -384,6 +458,32 @@ if bse_files or nse_files:
                     st.warning("No active Index Futures (IDF) rows found in the uploaded F&O Bhavcopy for this date.")
             else:
                 st.warning("Please upload NSE F&O Bhavcopy files to view Index setups.")
+                    st.divider()
+                    st.subheader(f"📐 Index ATM Straddle Expected Move, OI Wall Shift & Squeeze Alerts ({dt})")
+                    idx_adv_rows = [
+                        res for _, r in near_idx.iterrows()
+                        if (res := build_straddle_and_shift(active_fo, prev_fo, r["TckrSymb"], r["ClsPric"], dt)) is not None
+                    ]
+                    if idx_adv_rows:
+                        idx_adv_df = pd.DataFrame(idx_adv_rows)
+                        st.dataframe(idx_adv_df, use_container_width=True, hide_index=True)
+
+                        # One-Click CSV & TradingView Watchlist Export for Indices
+                        e1, e2 = st.columns(2)
+                        e1.download_button(
+                            "📥 Download Index Straddle & OI Shift (CSV)",
+                            data=idx_adv_df.to_csv(index=False).encode("utf-8"),
+                            file_name=f"NSE_Indices_Analysis_{dt}.csv",
+                            mime="text/csv"
+                        )
+                        tv_idx_list = ",".join([f"NSE:{s}" for s in idx_adv_df["Symbol"].unique()])
+                        e2.download_button(
+                            "📺 Export Index Watchlist (TradingView .txt)",
+                            data=tv_idx_list.encode("utf-8"),
+                            file_name=f"TV_Indices_Watchlist_{dt}.txt",
+                            mime="text/plain"
+                        )
+                
             st.stop()
 
         # SEGMENT 2: STOCKS SCANNER
@@ -605,6 +705,47 @@ if bse_files or nse_files:
                         use_container_width=True,
                         hide_index=True
                     )
+            # SECTION 5C: STOCK ATM STRADDLE EXPECTED MOVE, OI WALL SHIFT & SQUEEZE TRACKER
+            st.divider()
+            st.subheader(f"📐 F&O Stocks ATM Straddle Expected Move, OI Wall Shift & Squeeze Alerts ({dt})")
+            scan_focus_syms = list(dict.fromkeys(
+                coil_bull["Sym"].tolist() + coil_bear["Sym"].tolist() +
+                bull["Sym"].tolist() + bear["Sym"].tolist() + top_fo_syms[:15]
+            ))
+            stk_adv_rows = []
+            for sym in scan_focus_syms:
+                sp_vals = d_eq.loc[d_eq["Sym"] == sym, "Close"].values
+                if len(sp_vals) == 0:
+                    continue
+                res = build_straddle_and_shift(active_stock_fo, prev_fo, sym, float(sp_vals[0]), dt)
+                if res is not None:
+                    stk_adv_rows.append(res)
+
+            if stk_adv_rows:
+                stk_adv_df = pd.DataFrame(stk_adv_rows)
+                st.dataframe(stk_adv_df, use_container_width=True, hide_index=True)
+
+                # One-Click CSV & TradingView Watchlist Export for F&O Stocks
+                s_exp1, s_exp2 = st.columns(2)
+                s_exp1.download_button(
+                    "📥 Download F&O Stocks Straddle & Squeeze Report (CSV)",
+                    data=stk_adv_df.to_csv(index=False).encode("utf-8"),
+                    file_name=f"NSE_FO_Stocks_Analysis_{dt}.csv",
+                    mime="text/csv"
+                )
+                tv_stk_symbols = list(dict.fromkeys(
+                    coil_bull["Sym"].tolist() + coil_bear["Sym"].tolist() +
+                    bull["Sym"].tolist() + bear["Sym"].tolist()
+                ))
+                if not tv_stk_symbols:
+                    tv_stk_symbols = stk_adv_df["Symbol"].tolist()
+                tv_stk_txt = ",".join([f"NSE:{s}" for s in tv_stk_symbols])
+                s_exp2.download_button(
+                    "📺 Export Scanner Picks Watchlist (TradingView .txt)",
+                    data=tv_stk_txt.encode("utf-8"),
+                    file_name=f"TV_Stocks_Watchlist_{dt}.txt",
+                    mime="text/plain"
+                )
 
         # SECTION 6: MULTI-DAY CUMULATIVE TREND
         st.divider()
