@@ -336,24 +336,37 @@ if bse_files or nse_files:
                     def build_idx_plan(row):
                         op = float(row["Today_Open_915"])
                         if op <= 0:
-                            return pd.Series(["⏳ Enter 9:15 Open", "—", "—", "—"])
+                            return pd.Series(["⏳ Enter 9:15 Open", "—", "—", "—", "—"])
                         gap_pct = ((op - row["Prev_Close"]) / row["Prev_Close"]) * 100
-                        if op > row["CE_R1"]:
-                            return pd.Series([f"🟢 BUY CE (Gap {gap_pct:+.2f}% > R1)", f"{op:.2f} (15m High)", f"{row['CE_R1']:.2f} (or Pivot {row['Pivot']:.2f})", f"{row['CE_R2']:.2f} (R2)"])
+                        idx_nm = row["Index"]
+
+                        ce_info = get_strikes(active_fo, idx_nm, row["Prev_Close"], "CE", trade_dt=dt)
+                        pe_info = get_strikes(active_fo, idx_nm, row["Prev_Close"], "PE", trade_dt=dt)
+                        ce_pick = f"{ce_info['At-The-Money']} | {ce_info['1-Step Out-Of-The-Money']}"
+                        pe_pick = f"{pe_info['At-The-Money']} | {pe_info['1-Step Out-Of-The-Money']}"
+
+                        if op > row["CE_R2"]:
+                            tgt = round(row["CE_R1"] + (row["CE_R2"] - row["CE_R1"]) * 2, 2)
+                            return pd.Series([f"🟢 BIG GAP-UP: BUY CE ({gap_pct:+.2f}%)", ce_pick, f"Break above 15m High (Open: {op:.2f})", f"Below {row['CE_R2']:.2f} (R2)", f"{tgt:.2f} (R3)"])
+                        elif op > row["CE_R1"]:
+                            return pd.Series([f"🟢 BUY CE ({gap_pct:+.2f}% > R1)", ce_pick, f"Break above 15m High (Open: {op:.2f})", f"Below {row['CE_R1']:.2f} (R1)", f"{row['CE_R2']:.2f} (R2)"])
+                        elif op < row["PE_S2"]:
+                            tgt = round(row["PE_S1"] - (row["PE_S1"] - row["PE_S2"]) * 2, 2)
+                            return pd.Series([f"🔴 BIG GAP-DOWN: BUY PE ({gap_pct:+.2f}%)", pe_pick, f"Break below 15m Low (Open: {op:.2f})", f"Above {row['PE_S2']:.2f} (S2)", f"{tgt:.2f} (S3)"])
                         elif op < row["PE_S1"]:
-                            return pd.Series([f"🔴 BUY PE (Gap {gap_pct:+.2f}% < S1)", f"{op:.2f} (15m Low)", f"{row['PE_S1']:.2f} (or Pivot {row['Pivot']:.2f})", f"{row['PE_S2']:.2f} (S2)"])
+                            return pd.Series([f"🔴 BUY PE ({gap_pct:+.2f}% < S1)", pe_pick, f"Break below 15m Low (Open: {op:.2f})", f"Above {row['PE_S1']:.2f} (S1)", f"{row['PE_S2']:.2f} (S2)"])
                         elif op >= row["Prev_Close"]:
-                            return pd.Series(["🟡 Watch CE Breakout", f"Above {row['CE_R1']:.2f} (R1)", f"{row['Prev_Close']:.2f} (Prev Close)", f"{row['CE_R2']:.2f} (R2)"])
+                            return pd.Series(["🟡 Neutral-Bullish (Wait R1)", ce_pick, f"Index crosses above {row['CE_R1']:.2f} (R1)", f"Below {row['Prev_Close']:.2f} (Prev Close)", f"{row['CE_R2']:.2f} (R2)"])
                         else:
-                            return pd.Series(["🟠 Watch PE Breakdown", f"Below {row['PE_S1']:.2f} (S1)", f"{row['Prev_Close']:.2f} (Prev Close)", f"{row['PE_S2']:.2f} (S2)"])
+                            return pd.Series(["🟠 Neutral-Bearish (Wait S1)", pe_pick, f"Index drops below {row['PE_S1']:.2f} (S1)", f"Above {row['Prev_Close']:.2f} (Prev Close)", f"{row['PE_S2']:.2f} (S2)"])
 
-                    edited_open[["Intraday_Action", "Entry_Zone", "Stop_Loss", "Target"]] = edited_open.apply(build_idx_plan, axis=1)
+                    edited_open[["Intraday_Action", "Option_Strike_To_Buy", "Index_Entry_Trigger", "Index_Stop_Loss", "Index_Target"]] = edited_open.apply(build_idx_plan, axis=1)
                     if (edited_open["Today_Open_915"] > 0).any():
-                        st.dataframe(edited_open[edited_open["Today_Open_915"] > 0][["Index", "Prev_Close", "Today_Open_915", "Intraday_Action", "Entry_Zone", "Stop_Loss", "Target"]], use_container_width=True, hide_index=True)
-
-                    st.success("🟢 Index CALL (CE) Strikes, OI Walls & Gamma Watch (Next Active Expiry)")
-                    ce_rows = [{"Index": r["TckrSymb"], "Close": r["ClsPric"], "Chg%": round(r["Chg%"], 2), "OI_Signal": r["OI_Signal"], **get_strikes(active_fo, r["TckrSymb"], r["ClsPric"], "CE", r["HghPric"], r["LwPric"], dt)} for _, r in near_idx.iterrows()]
-                    st.dataframe(pd.DataFrame(ce_rows), use_container_width=True, hide_index=True)
+                        st.dataframe(
+                            edited_open[edited_open["Today_Open_915"] > 0][["Index", "Prev_Close", "Today_Open_915", "Intraday_Action", "Option_Strike_To_Buy", "Index_Entry_Trigger", "Index_Stop_Loss", "Index_Target"]],
+                            use_container_width=True,
+                            hide_index=True
+                        )
 
                     st.error("🔴 Index PUT (PE) Strikes, OI Walls & Gamma Watch (Next Active Expiry)")
                     pe_rows = [{"Index": r["TckrSymb"], "Close": r["ClsPric"], "Chg%": round(r["Chg%"], 2), "OI_Signal": r["OI_Signal"], **get_strikes(active_fo, r["TckrSymb"], r["ClsPric"], "PE", r["HghPric"], r["LwPric"], dt)} for _, r in near_idx.iterrows()]
