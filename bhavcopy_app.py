@@ -662,7 +662,7 @@ if bse_files or nse_files:
             st.info("No bullish momentum breakouts detected today.")
 
         st.markdown("### ⚡ Mode 3: Option-Chain Institutional Accumulation (ATM + OTM Buying & Opposite Writing)")
-        opt_breakouts = scan_option_chain_breakouts(d_fo, d_eq, dt, min_turnover_cr=10.0)
+        opt_breakouts = scan_option_chain_breakouts(d_fo, d_eq, dt, min_turnover_cr=100.0)
         if not opt_breakouts.empty:
             st.dataframe(opt_breakouts, use_container_width=True, hide_index=True)
             st.download_button(
