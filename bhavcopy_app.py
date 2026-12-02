@@ -754,9 +754,6 @@ if bse_files or nse_files:
                 st.info("No wall-aligned stocks met the strict Top-4 sniper criteria today.")
             # --- INTEGRATED FYERS LIVE BREAKOUT ALERT PANEL ---
             st.markdown("#### 📡 Fyers Live 09:15 AM – 10:00 AM Breakout Monitor")
-            with st.expander("🔌 Connect Fyers API & Run Live Breakout Scanner", expanded=False):
-            # --- INTEGRATED FYERS LIVE BREAKOUT ALERT PANEL ---
-            st.markdown("#### 📡 Fyers Live 09:15 AM – 10:00 AM Breakout Monitor")
             with st.expander("🔌 Run Live Breakout Scanner (Uses Sidebar Fyers Login)", expanded=True):
                 fyers_client_id = st.session_state.get("fyers_client_id", "")
                 fyers_token = st.session_state.get("fyers_access_token", "")
