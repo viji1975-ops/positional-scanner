@@ -832,12 +832,12 @@ if bse_files or nse_files:
                      key=f"fy_scope_{dt}"
                     )
             
-                    if watch_choice.startswith("🏆") and not master_df.empty:
-                        active_watch_df = master_df
-                    elif watch_choice.startswith("🎯") and not top4_sniper.empty:
-                        active_watch_df = top4_sniper
-                    else:
-                        active_watch_df = opt_breakouts
+                if watch_choice.startswith("🏆") and not master_df.empty:
+                    active_watch_df = master_df
+                elif watch_choice.startswith("🎯") and not top4_sniper.empty:
+                    active_watch_df = top4_sniper
+                else:
+                    active_watch_df = opt_breakouts
 
                 b_col1, b_col2 = st.columns([1, 3])
                 check_now = b_col1.button("🔄 Fetch Live Prices & Check Breakouts", key=f"fy_btn_{dt}")
