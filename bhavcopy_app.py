@@ -362,6 +362,10 @@ if bse_files or nse_files:
 
                     edited_open[["Intraday_Action", "Option_Strike_To_Buy", "Index_Entry_Trigger", "Index_Stop_Loss", "Index_Target"]] = edited_open.apply(build_idx_plan, axis=1)
                     if (edited_open["Today_Open_915"] > 0).any():
+                        st.dataframe(
+                            edited_open[edited_open["Today_Open_915"] > 0][["Index", "Prev_Close", "Today_Open_915", "EOD_Inst_Bias", "Nearest_Inst_Wall", "Intraday_Action", "Option_Strike_To_Buy", "Index_Entry_Trigger", "Index_Stop_Loss", "Index_Target"]],
+                            use_container_width=True, hide_index=True
+                        )
                     # 9:15 AM MORNING OPEN TRIGGER, ENTRY, STOP-LOSS & TARGET + EOD INSTITUTIONAL BIAS
                     st.divider()
                     st.subheader("⏱️ 9:15 AM Morning Open Trigger, Entry, Stop-Loss & Target (Indices)")
