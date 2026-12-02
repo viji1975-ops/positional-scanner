@@ -44,6 +44,7 @@ SECTORS = {
     "MRF": "Auto & Ancillaries", "BALKRISIND": "Auto & Ancillaries", "APOLLOTYRE": "Auto & Ancillaries",
     "EXIDEIND": "Auto & Ancillaries", "ARE&M": "Auto & Ancillaries", "SONACOMS": "Auto & Ancillaries",
     "TIINDIA": "Auto & Ancillaries", "UNOMINDA": "Auto & Ancillaries", "SUNDRMFAST": "Auto & Ancillaries",
+    "FORCEMOT": "Auto & Ancillaries",
     "SUNPHARMA": "Pharma & Healthcare", "CIPLA": "Pharma & Healthcare", "DRREDDY": "Pharma & Healthcare",
     "DIVISLAB": "Pharma & Healthcare", "APOLLOHOSP": "Pharma & Healthcare", "LUPIN": "Pharma & Healthcare",
     "AUROPHARMA": "Pharma & Healthcare", "TORNTPHARM": "Pharma & Healthcare", "ZYDUSLIFE": "Pharma & Healthcare",
@@ -213,6 +214,49 @@ def get_strikes(day_fo, sym, spot, opt_tp, high_px=None, low_px=None, trade_dt=N
     gamma_flag = f"⚡ Gamma Blast Watch ({dte}d)" if (dte <= gamma_window and dist_pct <= 0.015) else (f"🎯 Near OI Wall ({dist_pct*100:.1f}%)" if dist_pct <= 0.015 else "—")
     target_px = round((2 * ((high_px + low_px + spot) / 3.0) - (low_px if opt_tp == "CE" else high_px)), 2) if (high_px is not None and low_px is not None) else np.nan
     return {"At-The-Money": fmt(sub.loc[atm_i]), "1-Step Out-Of-The-Money": fmt(sub.loc[otm_i]), "Highest OI Buildup Strike": f"{fmt(sub.loc[oi_i])} ({int(sub.loc[oi_i]['ChngInOpnIntrst']):+,} OI)", "OI_Wall": f"{wall_strike} {opt_tp}", "Gamma_Watch": gamma_flag, "PCR": pcr, "Next_Target": target_px}
+def scan_option_chain_breakouts(d_fo, d_eq, trade_dt, min_turnover_cr=10.0):
+    if d_fo.empty or "OptnTp" not in d_fo.columns:
+        return pd.DataFrame()
+    sto = d_fo[(d_fo["XpryDt"] > trade_dt) & (d_fo["OptnTp"].isin(["CE", "PE"])) & (d_fo.get("FinInstrmTp", "STO") == "STO")].copy()
+    if sto.empty:
+        return pd.DataFrame()
+    sto["TckrSymb"] = sto["TckrSymb"].astype(str).str.strip()
+    sto["Chg%"] = np.where(sto["PrvsClsgPric"] > 0, ((sto["ClsPric"] - sto["PrvsClsgPric"]) / sto["PrvsClsgPric"]) * 100, 0.0)
+    sto["Cr"] = sto["TtlTrfVal"] / 1e7
+    spot_map = dict(zip(d_eq["Sym"], d_eq["Close"]))
+    results = []
+    for sym, grp in sto.groupby("TckrSymb"):
+        spot = spot_map.get(sym)
+        if not spot or spot <= 0:
+            continue
+        near_exp = grp["XpryDt"].min()
+        sub = grp[grp["XpryDt"] == near_exp]
+        strikes = sorted(sub["StrkPric"].unique())
+        if len(strikes) < 3:
+            continue
+        atm_idx = int(np.argmin([abs(s - spot) for s in strikes]))
+        if atm_idx == 0 or atm_idx >= len(strikes) - 1:
+            continue
+        atm_k, otm_ce_k, otm_pe_k = strikes[atm_idx], strikes[atm_idx + 1], strikes[atm_idx - 1]
+        fmt_k = lambda k: int(k) if float(k).is_integer() else round(float(k), 2)
+        get_leg = lambda k, tp: sub[(sub["StrkPric"] == k) & (sub["OptnTp"] == tp)].iloc[0] if not sub[(sub["StrkPric"] == k) & (sub["OptnTp"] == tp)].empty else None
+        atm_ce, otm_ce, atm_pe, otm_pe = get_leg(atm_k, "CE"), get_leg(otm_ce_k, "CE"), get_leg(atm_k, "PE"), get_leg(otm_pe_k, "PE")
+        if any(x is None for x in [atm_ce, otm_ce, atm_pe, otm_pe]):
+            continue
+        is_buy = lambda r: (r["Chg%"] > 2.0) and (r["ChngInOpnIntrst"] > 0)
+        is_write = lambda r: (r["Chg%"] < -2.0) and (r["ChngInOpnIntrst"] > 0)
+        if is_buy(atm_ce) and is_buy(otm_ce) and is_write(atm_pe):
+            ce_cr = round(float(atm_ce["Cr"] + otm_ce["Cr"]), 2)
+            oi_jump = (otm_ce["ChngInOpnIntrst"] / max(float(otm_ce["OpnIntrst"] - otm_ce["ChngInOpnIntrst"]), 1.0)) * 100
+            if ce_cr >= min_turnover_cr and oi_jump >= 15.0:
+                results.append({"Sym": sym, "Expiry": near_exp, "Spot": round(float(spot), 2), "Bias": "🟢 BULLISH", "Support_Wall": fmt_k(atm_k), "Trigger_Level": fmt_k(otm_ce_k), "Recommended_Strike": f"{fmt_k(otm_ce_k)} CE @ ₹{otm_ce['ClsPric']:.2f}", "Opt_Turnover_Cr": ce_cr, "OTM_OI_Chg": int(otm_ce["ChngInOpnIntrst"]), "OTM_OI_Jump%": round(oi_jump, 1), "Conviction_Score": round(ce_cr * (oi_jump / 100.0), 2)})
+        if is_buy(atm_pe) and is_buy(otm_pe) and is_write(atm_ce):
+            pe_cr = round(float(atm_pe["Cr"] + otm_pe["Cr"]), 2)
+            oi_jump = (otm_pe["ChngInOpnIntrst"] / max(float(otm_pe["OpnIntrst"] - otm_pe["ChngInOpnIntrst"]), 1.0)) * 100
+            if pe_cr >= min_turnover_cr and oi_jump >= 15.0:
+                results.append({"Sym": sym, "Expiry": near_exp, "Spot": round(float(spot), 2), "Bias": "🔴 BEARISH", "Support_Wall": fmt_k(atm_k), "Trigger_Level": fmt_k(otm_pe_k), "Recommended_Strike": f"{fmt_k(otm_pe_k)} PE @ ₹{otm_pe['ClsPric']:.2f}", "Opt_Turnover_Cr": pe_cr, "OTM_OI_Chg": int(otm_pe["ChngInOpnIntrst"]), "OTM_OI_Jump%": round(oi_jump, 1), "Conviction_Score": round(pe_cr * (oi_jump / 100.0), 2)})
+    out = pd.DataFrame(results)
+    return out.sort_values("Conviction_Score", ascending=False).reset_index(drop=True) if not out.empty else out
 def build_straddle_and_shift(day_fo, prev_fo, sym, spot, trade_dt):
     opts = day_fo[(day_fo["TckrSymb"].astype(str).str.strip() == sym) & (day_fo["OptnTp"].isin(["CE", "PE"])) & (day_fo["XpryDt"] > trade_dt)].copy()
     if opts.empty:
@@ -621,6 +665,19 @@ if bse_files or nse_files:
                 mime="application/json"
             )
         else:
+            st.info("No bearish momentum breakdowns detected today.")
+
+        st.markdown("### ⚡ Mode 3: Option-Chain Institutional Accumulation (ATM + OTM Buying & Opposite Writing)")
+        opt_breakouts = scan_option_chain_breakouts(d_fo, d_eq, dt, min_turnover_cr=10.0)
+        if not opt_breakouts.empty:
+            st.dataframe(opt_breakouts, use_container_width=True, hide_index=True)
+            st.download_button(
+                "🤖 Export Fyers Morning Auto-Trigger Watchlist (.json)",
+                data=opt_breakouts.to_json(orient="records", indent=2).encode("utf-8"),
+                file_name=f"fyers_watchlist_{dt}.json",
+                mime="application/json"
+            )
+        else:
             st.info("No institutional option-chain breakout setups detected for this date.")
 
         # LIVE 9:15 AM MORNING OPEN TRIGGER, ENTRY, STOP-LOSS & TARGET FOR SHORTLISTED STOCKS
@@ -634,9 +691,16 @@ if bse_files or nse_files:
                 piv_s = round((r["High"] + r["Low"] + r["Close"]) / 3.0, 2)
                 stk_candidates.append({"Stock": r["Sym"], "Scanner_Setup": label, "Prev_Close": round(float(r["Close"]), 2), "Today_Open_915": 0.0, "Pivot": piv_s, "CE_R1": round(2 * piv_s - r["Low"], 2), "CE_R2": round(piv_s + (r["High"] - r["Low"]), 2), "PE_S1": round(2 * piv_s - r["High"], 2), "PE_S2": round(piv_s - (r["High"] - r["Low"]), 2)})
 
+        if not opt_breakouts.empty:
+            for _, r_opt in opt_breakouts.iterrows():
+                eq_match = d_eq[d_eq["Sym"] == r_opt["Sym"]]
+                if not eq_match.empty:
+                    rm = eq_match.iloc[0]
+                    piv_s = round((rm["High"] + rm["Low"] + rm["Close"]) / 3.0, 2)
+                    opt_lbl = "⚡ Option-Chain Bull (CE)" if "BULLISH" in r_opt["Bias"] else "⚡ Option-Chain Bear (PE)"
+                    stk_candidates.append({"Stock": rm["Sym"], "Scanner_Setup": opt_lbl, "Prev_Close": round(float(rm["Close"]), 2), "Today_Open_915": 0.0, "Pivot": piv_s, "CE_R1": round(2 * piv_s - rm["Low"], 2), "CE_R2": round(piv_s + (rm["High"] - rm["Low"]), 2), "PE_S1": round(2 * piv_s - rm["High"], 2), "PE_S2": round(piv_s - (rm["High"] - rm["Low"]), 2)})
+
         if stk_candidates:
-            stk_open_df = pd.DataFrame(stk_candidates).drop_duplicates(subset=["Stock"], keep="first")
-            edited_stk_open = st.data_editor(stk_open_df, disabled=["Stock", "Scanner_Setup", "Prev_Close", "Pivot", "CE_R1", "CE_R2", "PE_S1", "PE_S2"], use_container_width=True, hide_index=True, key=f"stk_morning_open_{dt}")
 
             def build_stk_plan(row):
                 op = float(row["Today_Open_915"])
