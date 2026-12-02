@@ -367,7 +367,9 @@ if bse_files or nse_files:
                             use_container_width=True,
                             hide_index=True
                         )
-
+                    st.success("🟢 Index CALL (CE) Strikes, OI Walls & Gamma Watch (Next Active Expiry)")
+                    ce_rows = [{"Index": r["TckrSymb"], "Close": r["ClsPric"], "Chg%": round(r["Chg%"], 2), "OI_Signal": r["OI_Signal"], **get_strikes(active_fo, r["TckrSymb"], r["ClsPric"], "CE", r["HghPric"], r["LwPric"], dt)} for _, r in near_idx.iterrows()]
+                    st.dataframe(pd.DataFrame(ce_rows), use_container_width=True, hide_index=True)
                     st.error("🔴 Index PUT (PE) Strikes, OI Walls & Gamma Watch (Next Active Expiry)")
                     pe_rows = [{"Index": r["TckrSymb"], "Close": r["ClsPric"], "Chg%": round(r["Chg%"], 2), "OI_Signal": r["OI_Signal"], **get_strikes(active_fo, r["TckrSymb"], r["ClsPric"], "PE", r["HghPric"], r["LwPric"], dt)} for _, r in near_idx.iterrows()]
                     st.dataframe(pd.DataFrame(pe_rows), use_container_width=True, hide_index=True)
