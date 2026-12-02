@@ -825,19 +825,21 @@ if bse_files or nse_files:
                  fyers_client_id = st.session_state.get("fyers_client_id", "")
                  fyers_token = st.session_state.get("fyers_access_token", "")
 
-                 watch_choice = st.radio(
-                     "Select Watchlist Scope",
-                     ["🏆 Master Watchlist (Sniper + Squeeze)", "🎯 Top-4 High-Momentum", "⚡ All Mode 3 Stocks"],
-                     horizontal=True,
-                     key=f"fy_scope_{dt}"
-                    )
-            
-            if watch_choice.startswith("🏆") and not master_df.empty:
-                active_watch_df = master_df
-            elif watch_choice.startswith("🎯") and not top4_sniper.empty:
-                active_watch_df = top4_sniper
-            else:
-                active_watch_df = opt_breakouts
+             watch_choice = st.radio(
+                 "Select Watchlist Scope",
+                 ["🏆 Master Watchlist (Sniper + Squeeze)", "🎯 Top-4 High-Momentum", "⚡ All Mode 3 Stocks"],
+                 horizontal=True,
+                 key=f"fy_scope_{dt}"
+             )
+
+             if "Master Watchlist" in watch_choice:
+                 active_watch_df = master_df if not master_df.empty else opt_breakouts
+             elif "Top-4" in watch_choice:
+                 active_watch_df = top4_sniper if not top4_sniper.empty else opt_breakouts
+             else:
+                 active_watch_df = opt_breakouts
+
+             st.caption(f"📋 Active Watchlist Queue ({len(active_watch_df)} stocks): {', '.join(active_watch_df['Sym'].tolist())}")
 
                 b_col1, b_col2, b_col3 = st.columns([1.2, 2.2, 0.8])
                 if b_col1.button("🔄 Fetch Live Prices & Check Breakouts", key=f"fy_btn_{dt}"):
