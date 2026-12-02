@@ -362,10 +362,88 @@ if bse_files or nse_files:
 
                     edited_open[["Intraday_Action", "Option_Strike_To_Buy", "Index_Entry_Trigger", "Index_Stop_Loss", "Index_Target"]] = edited_open.apply(build_idx_plan, axis=1)
                     if (edited_open["Today_Open_915"] > 0).any():
+                    # 9:15 AM MORNING OPEN TRIGGER, ENTRY, STOP-LOSS & TARGET + EOD INSTITUTIONAL BIAS
+                    st.divider()
+                    st.subheader("⏱️ 9:15 AM Morning Open Trigger, Entry, Stop-Loss & Target (Indices)")
+                    st.caption("Type today's 9:15 AM Open price in 'Today_Open_915' to get automatic CE / PE Entry, SL, and Target:")
+
+                    def get_idx_inst_summary(fo_data, idx_sym):
+                        sub_i = fo_data[(fo_data["FinInstrmTp"] == "IDO") & (fo_data["TckrSymb"].astype(str).str.strip() == idx_sym) & (fo_data["OptnTp"].isin(["CE", "PE"]))].copy()
+                        if sub_i.empty:
+                            return "N/A", "N/A"
+                        near_e = sub_i["XpryDt"].min()
+                        sub_i = sub_i[sub_i["XpryDt"] == near_e].copy()
+                        sub_i["Chg%"] = np.where(sub_i["PrvsClsgPric"] > 0, ((sub_i["ClsPric"] - sub_i["PrvsClsgPric"]) / sub_i["PrvsClsgPric"]) * 100, 0.0)
+                        top10 = sub_i.sort_values("TtlTrfVal", ascending=False).head(10)
+                        ce_wr = ((top10["OptnTp"] == "CE") & (top10["Chg%"] < 0) & (top10["ChngInOpnIntrst"] > 0)).sum()
+                        pe_wr = ((top10["OptnTp"] == "PE") & (top10["Chg%"] < 0) & (top10["ChngInOpnIntrst"] > 0)).sum()
+                        bias = f"🔴 Bearish ({ce_wr} CE vs {pe_wr} PE Writing)" if ce_wr > pe_wr else (f"🟢 Bullish ({pe_wr} PE vs {ce_wr} CE Writing)" if pe_wr > ce_wr else f"🟡 Balanced ({ce_wr} CE / {pe_wr} PE)")
+
+                        fmt_s = lambda x: int(x) if float(x).is_integer() else round(float(x), 2)
+                        ce_w_df = top10[(top10["OptnTp"] == "CE") & (top10["ChngInOpnIntrst"] > 0)]
+                        pe_w_df = top10[(top10["OptnTp"] == "PE") & (top10["ChngInOpnIntrst"] > 0)]
+                        ce_wall_s = f"{fmt_s(ce_w_df.sort_values('TtlTrfVal', ascending=False).iloc[0]['StrkPric'])} CE" if not ce_w_df.empty else "—"
+                        pe_wall_s = f"{fmt_s(pe_w_df.sort_values('TtlTrfVal', ascending=False).iloc[0]['StrkPric'])} PE" if not pe_w_df.empty else "—"
+                        return bias, f"Sup: {pe_wall_s} | Res: {ce_wall_s}"
+
+                    inst_meta = {sym: get_idx_inst_summary(active_fo, sym) for sym in near_idx["TckrSymb"]}
+
+                    piv_base = near_idx[["TckrSymb", "ClsPric", "HghPric", "LwPric"]].copy()
+                    piv_base["Piv"] = ((piv_base["HghPric"] + piv_base["LwPric"] + piv_base["ClsPric"]) / 3.0).round(2)
+                    piv_base["CE_R1"] = (2 * piv_base["Piv"] - piv_base["LwPric"]).round(2)
+                    piv_base["CE_R2"] = (piv_base["Piv"] + (piv_base["HghPric"] - piv_base["LwPric"])).round(2)
+                    piv_base["PE_S1"] = (2 * piv_base["Piv"] - piv_base["HghPric"]).round(2)
+                    piv_base["PE_S2"] = (piv_base["Piv"] - (piv_base["HghPric"] - piv_base["LwPric"])).round(2)
+
+                    open_input_df = pd.DataFrame({
+                        "Index": piv_base["TckrSymb"],
+                        "Prev_Close": piv_base["ClsPric"].round(2),
+                        "Today_Open_915": [0.0] * len(piv_base),
+                        "EOD_Inst_Bias": [inst_meta[s][0] for s in piv_base["TckrSymb"]],
+                        "Nearest_Inst_Wall": [inst_meta[s][1] for s in piv_base["TckrSymb"]],
+                        "Pivot": piv_base["Piv"],
+                        "CE_R1": piv_base["CE_R1"], "CE_R2": piv_base["CE_R2"],
+                        "PE_S1": piv_base["PE_S1"], "PE_S2": piv_base["PE_S2"]
+                    })
+
+                    edited_open = st.data_editor(
+                        open_input_df,
+                        disabled=["Index", "Prev_Close", "EOD_Inst_Bias", "Nearest_Inst_Wall", "Pivot", "CE_R1", "CE_R2", "PE_S1", "PE_S2"],
+                        use_container_width=True, hide_index=True, key=f"morning_open_editor_{dt}"
+                    )
+
+                    def build_idx_plan(row):
+                        op = float(row["Today_Open_915"])
+                        if op <= 0:
+                            return pd.Series(["⏳ Enter 9:15 Open", "—", "—", "—", "—"])
+                        gap_pct = ((op - row["Prev_Close"]) / row["Prev_Close"]) * 100
+                        idx_nm = row["Index"]
+
+                        ce_info = get_strikes(active_fo, idx_nm, op, "CE", trade_dt=dt)
+                        pe_info = get_strikes(active_fo, idx_nm, op, "PE", trade_dt=dt)
+                        ce_pick = f"{ce_info['At-The-Money']} | {ce_info['1-Step Out-Of-The-Money']}"
+                        pe_pick = f"{pe_info['At-The-Money']} | {pe_info['1-Step Out-Of-The-Money']}"
+
+                        if op > row["CE_R2"]:
+                            tgt = round(row["CE_R1"] + (row["CE_R2"] - row["CE_R1"]) * 2, 2)
+                            return pd.Series([f"🟢 BIG GAP-UP: BUY CE ({gap_pct:+.2f}%)", ce_pick, f"Break above 15m High (Open: {op:.2f})", f"Below {row['CE_R2']:.2f} (R2)", f"{tgt:.2f} (R3)"])
+                        elif op > row["CE_R1"]:
+                            return pd.Series([f"🟢 BUY CE ({gap_pct:+.2f}% > R1)", ce_pick, f"Break above 15m High (Open: {op:.2f})", f"Below {row['CE_R1']:.2f} (R1)", f"{row['CE_R2']:.2f} (R2)"])
+                        elif op < row["PE_S2"]:
+                            tgt = round(row["PE_S1"] - (row["PE_S1"] - row["PE_S2"]) * 2, 2)
+                            return pd.Series([f"🔴 BIG GAP-DOWN: BUY PE ({gap_pct:+.2f}%)", pe_pick, f"Break below 15m Low (Open: {op:.2f})", f"Above {row['PE_S2']:.2f} (S2)", f"{tgt:.2f} (S3)"])
+                        elif op < row["PE_S1"]:
+                            return pd.Series([f"🔴 BUY PE ({gap_pct:+.2f}% < S1)", pe_pick, f"Break below 15m Low (Open: {op:.2f})", f"Above {row['PE_S1']:.2f} (S1)", f"{row['PE_S2']:.2f} (S2)"])
+                        elif op >= row["Prev_Close"]:
+                            return pd.Series(["🟡 Neutral-Bullish (Wait R1)", ce_pick, f"Index crosses above {row['CE_R1']:.2f} (R1)", f"Below {row['Prev_Close']:.2f} (Prev Close)", f"{row['CE_R2']:.2f} (R2)"])
+                        else:
+                            return pd.Series(["🟠 Neutral-Bearish (Wait S1)", pe_pick, f"Index drops below {row['PE_S1']:.2f} (S1)", f"Above {row['Prev_Close']:.2f} (Prev Close)", f"{row['PE_S2']:.2f} (S2)"])
+
+                    edited_open[["Intraday_Action", "Option_Strike_To_Buy", "Index_Entry_Trigger", "Index_Stop_Loss", "Index_Target"]] = edited_open.apply(build_idx_plan, axis=1)
+                    if (edited_open["Today_Open_915"] > 0).any():
                         st.dataframe(
-                            edited_open[edited_open["Today_Open_915"] > 0][["Index", "Prev_Close", "Today_Open_915", "Intraday_Action", "Option_Strike_To_Buy", "Index_Entry_Trigger", "Index_Stop_Loss", "Index_Target"]],
-                            use_container_width=True,
-                            hide_index=True
+                            edited_open[edited_open["Today_Open_915"] > 0][["Index", "Prev_Close", "Today_Open_915", "EOD_Inst_Bias", "Nearest_Inst_Wall", "Intraday_Action", "Option_Strike_To_Buy", "Index_Entry_Trigger", "Index_Stop_Loss", "Index_Target"]],
+                            use_container_width=True, hide_index=True
                         )
                     st.success("🟢 Index CALL (CE) Strikes, OI Walls & Gamma Watch (Next Active Expiry)")
                     ce_rows = [{"Index": r["TckrSymb"], "Close": r["ClsPric"], "Chg%": round(r["Chg%"], 2), "OI_Signal": r["OI_Signal"], **get_strikes(active_fo, r["TckrSymb"], r["ClsPric"], "CE", r["HghPric"], r["LwPric"], dt)} for _, r in near_idx.iterrows()]
