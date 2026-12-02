@@ -334,7 +334,9 @@ if bse_files or nse_files:
             horizontal=True
         )
 
-        # SEGMENT 1: INDICES SCANNER
+        # ==============================================================================
+        # SEGMENT 1: INDICES SCANNER (FULL PARITY WITH STOCKS)
+        # ==============================================================================
         if segment.startswith("🏛️ Indices"):
             st.subheader(f"🏛️ F&O Indices EOD & Weekly Gamma Scanner ({dt})")
             if not d_fo.empty and "FinInstrmTp" in d_fo.columns:
@@ -345,6 +347,8 @@ if bse_files or nse_files:
                     idx_futs["TckrSymb"] = idx_futs["TckrSymb"].astype(str).str.strip()
                     near_idx = idx_futs.sort_values(["TckrSymb", "XpryDt"]).drop_duplicates("TckrSymb", keep="first").copy()
                     near_idx["Chg%"] = ((near_idx["ClsPric"] - near_idx["PrvsClsgPric"]) / near_idx["PrvsClsgPric"]) * 100
+                    near_idx["Cr"] = near_idx["TtlTrfVal"] / 1e7
+                    near_idx["CLV"] = np.where((near_idx["HghPric"] - near_idx["LwPric"]) > 0, (near_idx["ClsPric"] - near_idx["LwPric"]) / (near_idx["HghPric"] - near_idx["LwPric"]), 0.5)
                     near_idx["OI_Signal"] = np.where(
                         (near_idx["Chg%"] > 0) & (near_idx["ChngInOpnIntrst"] > 0), "🟢 Long Buildup",
                         np.where((near_idx["Chg%"] < 0) & (near_idx["ChngInOpnIntrst"] > 0), "🔴 Short Buildup",
@@ -352,7 +356,7 @@ if bse_files or nse_files:
                     )
 
                     st.markdown("**1️⃣ Index Futures EOD Summary**")
-                    cols_f = ["TckrSymb", "XpryDt", "ClsPric", "Chg%", "TtlTradgVol", "OpnIntrst", "ChngInOpnIntrst", "OI_Signal"]
+                    cols_f = ["TckrSymb", "XpryDt", "ClsPric", "Chg%", "CLV", "TtlTradgVol", "Cr", "OpnIntrst", "ChngInOpnIntrst", "OI_Signal"]
                     ren_f = {"TckrSymb": "Index", "XpryDt": "Fut_Expiry", "ClsPric": "Close", "TtlTradgVol": "Volume", "OpnIntrst": "OI", "ChngInOpnIntrst": "OI_Chg"}
                     st.dataframe(near_idx[cols_f].rename(columns=ren_f), use_container_width=True, hide_index=True)
 
@@ -383,10 +387,14 @@ if bse_files or nse_files:
                             sub_chain = chain[chain["Strk_Int"].isin(picked_strikes)].sort_values(["Strk_Int", "OptnTp"]).copy()
                             sub_chain["Chg%"] = np.where(sub_chain["PrvsClsgPric"] > 0, ((sub_chain["ClsPric"] - sub_chain["PrvsClsgPric"]) / sub_chain["PrvsClsgPric"]) * 100, 0.0)
                             sub_chain["Cr"] = sub_chain["TtlTrfVal"] / 1e7
-                            cols_c = ["TckrSymb", "Strk_Int", "OptnTp", "ClsPric", "Chg%", "TtlTradgVol", "Cr", "OpnIntrst", "ChngInOpnIntrst"]
+                            sub_chain["Activity"] = np.where(
+                                (sub_chain["Chg%"] > 0) & (sub_chain["ChngInOpnIntrst"] > 0), "🟢 Option Buying",
+                                np.where((sub_chain["Chg%"] < 0) & (sub_chain["ChngInOpnIntrst"] > 0), "🔴 Option Writing",
+                                np.where(sub_chain["Chg%"] > 0, "🟡 Short Covering", "🟠 Long Unwinding"))
+                            )
+                            cols_c = ["TckrSymb", "Strk_Int", "OptnTp", "ClsPric", "Chg%", "TtlTradgVol", "Cr", "OpnIntrst", "ChngInOpnIntrst", "Activity"]
                             ren_c = {"TckrSymb": "Index", "Strk_Int": "Strike", "OptnTp": "Type", "ClsPric": "Close", "TtlTradgVol": "Volume", "OpnIntrst": "OI", "ChngInOpnIntrst": "OI_Chg"}
                             st.dataframe(sub_chain[cols_c].rename(columns=ren_c), use_container_width=True, hide_index=True)
-
                     st.divider()
                     st.subheader(f"🏦 Institutional Turnover & OI Activity in Index Strikes ({dt})")
                     all_ido = active_fo[(active_fo["FinInstrmTp"] == "IDO") & (active_fo["OptnTp"].isin(["CE", "PE"]))].copy()
@@ -414,11 +422,77 @@ if bse_files or nse_files:
                             ren_i = {"TckrSymb": "Index", "XpryDt": "Expiry", "Strk_Int": "Strike", "OptnTp": "Type", "ClsPric": "Close", "TtlTradgVol": "Volume", "OpnIntrst": "OI", "ChngInOpnIntrst": "OI_Chg"}
                             st.dataframe(top_per_idx[cols_i].rename(columns=ren_i), use_container_width=True, hide_index=True)
 
+                    # INDEX OPTION WALLS, MAX PAIN & EXPIRY RISK (PARITY WITH STOCKS)
+                    st.divider()
+                    st.subheader(f"🧱 Index Option Walls, Max Pain & Expiry Risk ({dt})")
+                    idx_wall_rows = []
+                    for _, r in near_idx.iterrows():
+                        sym_i = r["TckrSymb"]
+                        spot_i = float(r["ClsPric"])
+                        sub_opt_i = active_fo[(active_fo["FinInstrmTp"] == "IDO") & (active_fo["TckrSymb"].astype(str).str.strip() == sym_i) & (active_fo["OptnTp"].isin(["CE", "PE"]))].copy()
+                        if sub_opt_i.empty:
+                            continue
+                        near_exp_w = sub_opt_i["XpryDt"].min()
+                        exp_df_i = sub_opt_i[sub_opt_i["XpryDt"] == near_exp_w]
+                        dte_i = (pd.to_datetime(near_exp_w) - pd.to_datetime(dt)).days
+                        ce_i, pe_i = exp_df_i[exp_df_i["OptnTp"] == "CE"], exp_df_i[exp_df_i["OptnTp"] == "PE"]
+                        if ce_i.empty or pe_i.empty:
+                            continue
+                        res_k = ce_i.loc[ce_i["OpnIntrst"].idxmax(), "StrkPric"]
+                        sup_k = pe_i.loc[pe_i["OpnIntrst"].idxmax(), "StrkPric"]
+                        strikes_i = sorted(exp_df_i["StrkPric"].unique())
+                        min_p, mp_strike = float("inf"), strikes_i[0]
+                        for s in strikes_i:
+                            pain = ((s - ce_i["StrkPric"]).clip(lower=0) * ce_i["OpnIntrst"]).sum() + ((pe_i["StrkPric"] - s).clip(lower=0) * pe_i["OpnIntrst"]).sum()
+                            if pain < min_p:
+                                min_p, mp_strike = pain, s
+                        idx_wall_rows.append({
+                            "Index": sym_i, "Expiry": near_exp_w, "Spot": round(spot_i, 2),
+                            "Support_Wall (Max PE OI)": sup_k, "Resistance_Wall (Max CE OI)": res_k,
+                            "Max_Pain": mp_strike, "Days_to_Expiry": dte_i,
+                            "Theta_Alert": "⚠️ High Decay (Use ATM)" if dte_i <= 2 else "✅ Safe Time Value"
+                        })
+                    if idx_wall_rows:
+                        st.dataframe(pd.DataFrame(idx_wall_rows), use_container_width=True, hide_index=True)
+
+                    # INDEX ATM STRADDLE, OI WALL SHIFT & SQUEEZE ALERTS + EXPORT
                     st.divider()
                     st.subheader(f"📐 Index ATM Straddle Expected Move, OI Wall Shift & Squeeze Alerts ({dt})")
-                    idx_adv_rows = [res for _, r in near_idx.iterrows() if (res := build_straddle_and_shift(active_fo, prev_fo, r["TckrSymb"], r["ClsPric"], dt)) is not None]
+                    idx_adv_rows = []
+                    for _, r in near_idx.iterrows():
+                        res = build_straddle_and_shift(active_fo, prev_fo, r["TckrSymb"], float(r["ClsPric"]), dt)
+                        if res is not None:
+                            idx_adv_rows.append(res)
                     if idx_adv_rows:
                         idx_adv_df = pd.DataFrame(idx_adv_rows)
+                        st.dataframe(idx_adv_df, use_container_width=True, hide_index=True)
+                        e1, e2 = st.columns(2)
+                        e1.download_button("📥 Download Index Straddle & OI Shift (CSV)", data=idx_adv_df.to_csv(index=False).encode("utf-8"), file_name=f"NSE_Indices_Analysis_{dt}.csv", mime="text/csv")
+                        tv_idx_list = ",".join([f"NSE:{s}" for s in idx_adv_df["Symbol"].unique()])
+                        e2.download_button("📺 Export Index Watchlist (TradingView .txt)", data=tv_idx_list.encode("utf-8"), file_name=f"TV_Indices_Watchlist_{dt}.txt", mime="text/plain")
+                    else:
+                        st.info("No active Index Options (IDO) rows found to compute ATM Straddle.")
+
+                    # FULL-PERIOD INDEX POSITIONAL TREND (PARITY WITH STOCKS)
+                    if len(all_dts_sorted) > 1 and not fo_df.empty and "FinInstrmTp" in fo_df.columns:
+                        st.divider()
+                        first_dt_i, last_dt_i = all_dts_sorted[0], all_dts_sorted[-1]
+                        st.subheader(f"📆 Full-Period Index Positional Trend ({first_dt_i} to {last_dt_i})")
+                        all_idf = fo_df[fo_df["FinInstrmTp"] == "IDF"].copy()
+                        all_idf["TckrSymb"] = all_idf["TckrSymb"].astype(str).str.strip()
+                        near_all_idf = all_idf.sort_values(["TradDt", "TckrSymb", "XpryDt"]).drop_duplicates(["TradDt", "TckrSymb"], keep="first")
+                        s_idx = near_all_idf[near_all_idf["TradDt"] == first_dt_i][["TckrSymb", "ClsPric"]].rename(columns={"TckrSymb": "Index", "ClsPric": "Start_Close"})
+                        e_idx = near_all_idf[near_all_idf["TradDt"] == last_dt_i][["TckrSymb", "ClsPric"]].rename(columns={"TckrSymb": "Index", "ClsPric": "End_Close"})
+                        v_idx = near_all_idf.groupby("TckrSymb", as_index=False)["TtlTradgVol"].mean().rename(columns={"TckrSymb": "Index", "TtlTradgVol": "Avg_Daily_Vol"})
+                        idx_period = e_idx.merge(s_idx, on="Index").merge(v_idx, on="Index")
+                        idx_period["Period_Return%"] = ((idx_period["End_Close"] - idx_period["Start_Close"]) / idx_period["Start_Close"]) * 100
+                        st.dataframe(idx_period.sort_values("Period_Return%", ascending=False), use_container_width=True, hide_index=True)
+                else:
+                    st.warning("No active Index Futures (IDF) rows found in the uploaded F&O Bhavcopy for this date.")
+            else:
+                st.warning("Please upload NSE F&O Bhavcopy files to view Index setups.")
+            st.stop()
+
         # SEGMENT 2: STOCKS SCANNER
         if not d_fo.empty and "FinInstrmTp" in d_fo.columns:
             futs = d_fo[d_fo["FinInstrmTp"] == "STF"].groupby("TckrSymb", as_index=False)["ChngInOpnIntrst"].sum()
