@@ -649,11 +649,6 @@ if bse_files or nse_files:
         else:
             st.info("No bullish momentum breakouts detected today.")
 
-        st.error("🔴 Momentum SELL (PE)")
-        if not bear.empty:
-            st.dataframe(pd.concat([bear[["Sym", "Close", "Chg%", "Vol_Spike", "OI_Signal", "Sector_Check"]], pd.DataFrame([get_strikes(d_fo, r["Sym"], r["Close"], "PE", r["High"], r["Low"], dt) for _, r in bear.iterrows()])], axis=1), use_container_width=True, hide_index=True)
-        else:
-            st.info("No bearish momentum breakdowns detected today.")
         st.markdown("### ⚡ Mode 3: Option-Chain Institutional Accumulation (ATM + OTM Buying & Opposite Writing)")
         opt_breakouts = scan_option_chain_breakouts(d_fo, d_eq, dt, min_turnover_cr=10.0)
         if not opt_breakouts.empty:
@@ -662,15 +657,9 @@ if bse_files or nse_files:
                 "🤖 Export Fyers Morning Auto-Trigger Watchlist (.json)",
                 data=opt_breakouts.to_json(orient="records", indent=2).encode("utf-8"),
                 file_name=f"fyers_watchlist_{dt}.json",
-                mime="application/json"
+                mime="application/json",
+                key=f"fyers_json_dl_{dt}"
             )
-        else:
-            st.info("No bearish momentum breakdowns detected today.")
-
-        st.markdown("### ⚡ Mode 3: Option-Chain Institutional Accumulation (ATM + OTM Buying & Opposite Writing)")
-        opt_breakouts = scan_option_chain_breakouts(d_fo, d_eq, dt, min_turnover_cr=10.0)
-        if not opt_breakouts.empty:
-            st.dataframe(opt_breakouts, use_container_width=True, hide_index=True)
         else:
             st.info("No institutional option-chain breakout setups detected for this date.")
 
@@ -695,6 +684,8 @@ if bse_files or nse_files:
                     stk_candidates.append({"Stock": rm["Sym"], "Scanner_Setup": opt_lbl, "Prev_Close": round(float(rm["Close"]), 2), "Today_Open_915": 0.0, "Pivot": piv_s, "CE_R1": round(2 * piv_s - rm["Low"], 2), "CE_R2": round(piv_s + (rm["High"] - rm["Low"]), 2), "PE_S1": round(2 * piv_s - rm["High"], 2), "PE_S2": round(piv_s - (rm["High"] - rm["Low"]), 2)})
 
         if stk_candidates:
+            stk_open_df = pd.DataFrame(stk_candidates).drop_duplicates(subset=["Stock"], keep="first")
+            edited_stk_open = st.data_editor(stk_open_df, disabled=["Stock", "Scanner_Setup", "Prev_Close", "Pivot", "CE_R1", "CE_R2", "PE_S1", "PE_S2"], use_container_width=True, hide_index=True, key=f"stk_morning_open_{dt}")
 
             def build_stk_plan(row):
                 op = float(row["Today_Open_915"])
@@ -703,8 +694,6 @@ if bse_files or nse_files:
                 gap_pct = ((op - row["Prev_Close"]) / row["Prev_Close"]) * 100
                 stk_nm = row["Stock"]
                 is_bull_setup = "CE" in row["Scanner_Setup"]
-
-                # Fetch recommended CE or PE strikes from d_fo
                 opt_side = "CE" if is_bull_setup else "PE"
                 s_info = get_strikes(d_fo, stk_nm, op, opt_side, trade_dt=dt)
                 strike_pick = f"{s_info['At-The-Money']} | {s_info['1-Step Out-Of-The-Money']}"
@@ -727,12 +716,7 @@ if bse_files or nse_files:
                     return pd.Series(["🟠 Watch PE Breakdown", strike_pick, f"Stock drops below {row['PE_S1']:.2f} (S1)", f"Above {row['Prev_Close']:.2f} (Prev Close)", f"{row['PE_S2']:.2f} (S2)"])
 
             edited_stk_open[["Morning_Action", "Option_Strike_To_Buy", "Stock_Entry_Trigger", "Stock_Stop_Loss", "Stock_Target"]] = edited_stk_open.apply(build_stk_plan, axis=1)
-            if (edited_stk_open["Today_Open_915"] > 0).any():
-                st.dataframe(
-                    edited_stk_open[edited_stk_open["Today_Open_915"] > 0][["Stock", "Scanner_Setup", "Prev_Close", "Today_Open_915", "Morning_Action", "Option_Strike_To_Buy", "Stock_Entry_Trigger", "Stock_Stop_Loss", "Stock_Target"]],
-                    use_container_width=True,
-                    hide_index=True
-                )
+
         else:
             st.info("No Mode 1 or Mode 2 stocks shortlisted for this date.")
         all_syms = sorted(d_eq["Sym"].unique())
