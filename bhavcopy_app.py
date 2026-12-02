@@ -458,33 +458,33 @@ if bse_files or nse_files:
                     st.warning("No active Index Futures (IDF) rows found in the uploaded F&O Bhavcopy for this date.")
             else:
                 st.warning("Please upload NSE F&O Bhavcopy files to view Index setups.")
-                    st.divider()
-                    st.subheader(f"📐 Index ATM Straddle Expected Move, OI Wall Shift & Squeeze Alerts ({dt})")
-                    idx_adv_rows = [
-                        res for _, r in near_idx.iterrows()
-                        if (res := build_straddle_and_shift(active_fo, prev_fo, r["TckrSymb"], r["ClsPric"], dt)) is not None
-                    ]
-                    if idx_adv_rows:
-                        idx_adv_df = pd.DataFrame(idx_adv_rows)
-                        st.dataframe(idx_adv_df, use_container_width=True, hide_index=True)
+                st.divider()
+                st.subheader(f"📐 Index ATM Straddle Expected Move, OI Wall Shift & Squeeze Alerts ({dt})")
+                idx_adv_rows = [
+                    res for _, r in near_idx.iterrows()
+                    if (res := build_straddle_and_shift(active_fo, prev_fo, r["TckrSymb"], r["ClsPric"], dt)) is not None
+                ]
+                if idx_adv_rows:
+                    idx_adv_df = pd.DataFrame(idx_adv_rows)
+                    st.dataframe(idx_adv_df, use_container_width=True, hide_index=True)
 
-                        # One-Click CSV & TradingView Watchlist Export for Indices
-                        e1, e2 = st.columns(2)
-                        e1.download_button(
-                            "📥 Download Index Straddle & OI Shift (CSV)",
-                            data=idx_adv_df.to_csv(index=False).encode("utf-8"),
-                            file_name=f"NSE_Indices_Analysis_{dt}.csv",
-                            mime="text/csv"
-                        )
-                        tv_idx_list = ",".join([f"NSE:{s}" for s in idx_adv_df["Symbol"].unique()])
-                        e2.download_button(
-                            "📺 Export Index Watchlist (TradingView .txt)",
-                            data=tv_idx_list.encode("utf-8"),
-                            file_name=f"TV_Indices_Watchlist_{dt}.txt",
-                            mime="text/plain"
-                        )
-                
-            st.stop()
+                    # One-Click CSV & TradingView Watchlist Export for Indices
+                    e1, e2 = st.columns(2)
+                    e1.download_button(
+                        "📥 Download Index Straddle & OI Shift (CSV)",
+                        data=idx_adv_df.to_csv(index=False).encode("utf-8"),
+                        file_name=f"NSE_Indices_Analysis_{dt}.csv",
+                        mime="text/csv"
+                    )
+                    tv_idx_list = ",".join([f"NSE:{s}" for s in idx_adv_df["Symbol"].unique()])
+                    e2.download_button(
+                        "📺 Export Index Watchlist (TradingView .txt)",
+                        data=tv_idx_list.encode("utf-8"),
+                        file_name=f"TV_Indices_Watchlist_{dt}.txt",
+                        mime="text/plain"
+                    )
+            
+        st.stop()
 
         # SEGMENT 2: STOCKS SCANNER
         if not d_fo.empty and "FinInstrmTp" in d_fo.columns:
