@@ -339,7 +339,6 @@ if bse_files or nse_files:
                                 use_container_width=True,
                                 hide_index=True
                                                             )
-
                     st.divider()
                     st.subheader(f"🏦 Institutional Turnover & OI Activity in Index Strikes ({dt})")
                     all_ido = active_fo[(active_fo["FinInstrmTp"] == "IDO") & (active_fo["OptnTp"].isin(["CE", "PE"]))].copy()
@@ -349,25 +348,38 @@ if bse_files or nse_files:
                         nearest_exp_map = all_ido.groupby("TckrSymb")["XpryDt"].min().to_dict()
                         all_ido = all_ido[all_ido["XpryDt"] == all_ido["TckrSymb"].map(nearest_exp_map)].copy()
 
-                        all_ido["Cr"] = all_ido["TtlTrfVal"] / 1e7
-                        all_ido["Chg%"] = np.where(all_ido["PrvsClsgPric"] > 0, ((all_ido["ClsPric"] - all_ido["PrvsClsgPric"]) / all_ido["PrvsClsgPric"]) * 100, 0.0)
-                        all_ido["Strk_Int"] = all_ido["StrkPric"].apply(lambda x: int(x) if float(x).is_integer() else round(float(x), 2))
-                        all_ido["Activity"] = np.where(
-                            (all_ido["Chg%"] > 0) & (all_ido["ChngInOpnIntrst"] > 0), "🟢 Option Buying",
-                            np.where((all_ido["Chg%"] < 0) & (all_ido["ChngInOpnIntrst"] > 0), "🔴 Option Writing",
-                            np.where(all_ido["Chg%"] > 0, "🟡 Short Covering", "🟠 Long Unwinding"))
+                        avail_inst_indices = sorted(all_ido["TckrSymb"].unique())
+                        core_defaults = [i for i in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"] if i in avail_inst_indices]
+                        sel_inst_indices = st.multiselect(
+                            "Select Indices to View Top 10 Strikes by Turnover",
+                            options=avail_inst_indices,
+                            default=core_defaults if core_defaults else avail_inst_indices,
+                            key=f"inst_idx_filter_{dt}"
                         )
 
-                        top_per_idx = (
-                            all_ido.sort_values("Cr", ascending=False)
-                            .groupby("TckrSymb", as_index=False)
-                            .head(5)
-                            .sort_values(["TckrSymb", "Cr"], ascending=[True, False])
-                        )
+                        if sel_inst_indices:
+                            all_ido = all_ido[all_ido["TckrSymb"].isin(sel_inst_indices)].copy()
+                            all_ido["Cr"] = all_ido["TtlTrfVal"] / 1e7
+                            all_ido["Chg%"] = np.where(all_ido["PrvsClsgPric"] > 0, ((all_ido["ClsPric"] - all_ido["PrvsClsgPric"]) / all_ido["PrvsClsgPric"]) * 100, 0.0)
+                            all_ido["Strk_Int"] = all_ido["StrkPric"].apply(lambda x: int(x) if float(x).is_integer() else round(float(x), 2))
+                            all_ido["Activity"] = np.where(
+                                (all_ido["Chg%"] > 0) & (all_ido["ChngInOpnIntrst"] > 0), "🟢 Option Buying",
+                                np.where((all_ido["Chg%"] < 0) & (all_ido["ChngInOpnIntrst"] > 0), "🔴 Option Writing",
+                                np.where(all_ido["Chg%"] > 0, "🟡 Short Covering", "🟠 Long Unwinding"))
+                            )
 
-                        cols_i = ["TckrSymb", "XpryDt", "Strk_Int", "OptnTp", "ClsPric", "Chg%", "TtlTradgVol", "Cr", "OpnIntrst", "ChngInOpnIntrst", "Activity"]
-                        rename_i = {"TckrSymb": "Index", "XpryDt": "Expiry", "Strk_Int": "Strike", "OptnTp": "Type", "ClsPric": "Close", "TtlTradgVol": "Volume", "OpnIntrst": "OI", "ChngInOpnIntrst": "OI_Chg"}
-                        st.dataframe(top_per_idx[cols_i].rename(columns=rename_i), use_container_width=True, hide_index=True)
+                            top_per_idx = (
+                                all_ido.sort_values("Cr", ascending=False)
+                                .groupby("TckrSymb", as_index=False)
+                                .head(10)
+                                .sort_values(["TckrSymb", "Cr"], ascending=[True, False])
+                            )
+
+                            cols_i = ["TckrSymb", "XpryDt", "Strk_Int", "OptnTp", "ClsPric", "Chg%", "TtlTradgVol", "Cr", "OpnIntrst", "ChngInOpnIntrst", "Activity"]
+                            rename_i = {"TckrSymb": "Index", "XpryDt": "Expiry", "Strk_Int": "Strike", "OptnTp": "Type", "ClsPric": "Close", "TtlTradgVol": "Volume", "OpnIntrst": "OI", "ChngInOpnIntrst": "OI_Chg"}
+                            st.dataframe(top_per_idx[cols_i].rename(columns=rename_i), use_container_width=True, hide_index=True)
+                        else:
+                            st.info("Select at least one index above to view institutional strike activity.")
                 else:
                     st.warning("No active Index Futures (IDF) rows found in the uploaded F&O Bhavcopy for this date.")
             else:
