@@ -671,12 +671,6 @@ if bse_files or nse_files:
         opt_breakouts = scan_option_chain_breakouts(d_fo, d_eq, dt, min_turnover_cr=10.0)
         if not opt_breakouts.empty:
             st.dataframe(opt_breakouts, use_container_width=True, hide_index=True)
-
-                "🤖 Export Fyers Morning Auto-Trigger Watchlist (.json)",
-                data=opt_breakouts.to_json(orient="records", indent=2).encode("utf-8"),
-                file_name=f"fyers_watchlist_{dt}.json",
-                mime="application/json"
-            )
         else:
             st.info("No institutional option-chain breakout setups detected for this date.")
 
