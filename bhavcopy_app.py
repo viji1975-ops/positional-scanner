@@ -672,8 +672,30 @@ if bse_files or nse_files:
                 mime="application/json",
                 key=f"fyers_json_dl_{dt}"
             )
-        else:
-            st.info("No institutional option-chain breakout setups detected for this date.")
+            st.markdown("#### 🎯 Top-4 High-Momentum Breakout Picks (Wall-Aligned & OTM OI Surge)")
+            sniper_df = opt_breakouts.copy()
+            sniper_df["Trigger_Dist%"] = ((sniper_df["Trigger_Level"] - sniper_df["Spot"]).abs() / sniper_df["Spot"] * 100).round(2)
+            wall_ok = (
+                (sniper_df["Bias"].str.contains("BULLISH") & (sniper_df["Spot"] > sniper_df["Support_Wall"])) |
+                (sniper_df["Bias"].str.contains("BEARISH") & (sniper_df["Spot"] < sniper_df["Support_Wall"]))
+            )
+            top4_sniper = sniper_df[wall_ok & (sniper_df["Trigger_Dist%"] <= 1.5) & (sniper_df["OTM_OI_Jump%"] >= 100.0)].copy()
+            if top4_sniper.empty:
+                top4_sniper = sniper_df[wall_ok & (sniper_df["Trigger_Dist%"] <= 1.5)].copy()
+
+            if not top4_sniper.empty:
+                top4_sniper["Momentum_Rank"] = (top4_sniper["OTM_OI_Jump%"] * np.log1p(top4_sniper["Opt_Turnover_Cr"])).round(1)
+                top4_sniper = top4_sniper.sort_values("Momentum_Rank", ascending=False).head(4).reset_index(drop=True)
+                st.dataframe(top4_sniper, use_container_width=True, hide_index=True)
+                st.download_button(
+                    "🎯 Export Top-4 Sniper Watchlist for Fyers (.json)",
+                    data=top4_sniper.to_json(orient="records", indent=2).encode("utf-8"),
+                    file_name=f"fyers_top4_sniper_{dt}.json",
+                    mime="application/json",
+                    key=f"fyers_top4_dl_{dt}"
+                )
+            else:
+                st.info("No wall-aligned stocks met the strict Top-4 sniper criteria today.")
 
         # LIVE 9:15 AM MORNING OPEN TRIGGER, ENTRY, STOP-LOSS & TARGET FOR SHORTLISTED STOCKS
         st.divider()
