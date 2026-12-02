@@ -129,6 +129,49 @@ def load_all(bse_blobs, nse_blobs):
     for name, raw in nse_blobs:
         for df in read_upload(pd.io.common.BytesIO(raw), name):
             has_fo = "OptnTp" in df.columns or (
+                "FinInstrmTp" in df.columns and
+                df["FinInstrmTp"].astype(str).isin(["STF", "STO", "IDF", "IDO"]).any()
+            )
+            if has_fo:
+                if "FinInstrmTp" in df.columns:
+                    df = df[df["FinInstrmTp"].astype(str).isin(["STF", "STO", "IDF", "IDO"])]
+                fo_list.append(df)
+            else:
+                df["Src"] = "NSE"
+                if "SctySrs" in df.columns:
+                    df = df[df["SctySrs"].astype(str).str.strip().isin(["EQ", "BE"])]
+                eq_list.append(df)
+
+    fo_df = pd.concat(fo_list, ignore_index=True) if fo_list else pd.DataFrame()
+    if not fo_df.empty:
+        fo_df["TradDt"] = pd.to_datetime(fo_df["TradDt"], format="mixed").dt.strftime("%Y-%m-%d")
+        fo_df["XpryDt"] = pd.to_datetime(fo_df["XpryDt"], format="mixed").dt.strftime("%Y-%m-%d")
+
+    if eq_list:
+        raw_eq = pd.concat(eq_list, ignore_index=True)
+        raw_eq["TradDt"] = pd.to_datetime(raw_eq["TradDt"], format="mixed").dt.strftime("%Y-%m-%d")
+        raw_eq["TckrSymb"] = raw_eq["TckrSymb"].astype(str).str.strip()
+        if "ISIN" in raw_eq.columns and not raw_eq[raw_eq["Src"] == "NSE"].empty:
+            m = raw_eq[raw_eq["Src"] == "NSE"][["ISIN", "TckrSymb"]].drop_duplicates("ISIN")
+            raw_eq["Sym"] = raw_eq["ISIN"].map(dict(zip(m["ISIN"], m["TckrSymb"]))).fillna(raw_eq["TckrSymb"])
+        else:
+            raw_eq["Sym"] = raw_eq["TckrSymb"]
+        eq_df = raw_eq.groupby(["TradDt", "Sym"], as_index=False).agg(
+            High=("HghPric", "max"), Low=("LwPric", "min"), Close=("ClsPric", "first"),
+            Prev=("PrvsClsgPric", "first"), Vol=("TtlTradgVol", "sum"), Val=("TtlTrfVal", "sum"),
+            Exch=("Src", lambda x: "+".join(sorted(set(x))))
+        )
+    elif not fo_df.empty:
+        stf = fo_df[fo_df["FinInstrmTp"] == "STF"].sort_values(["TradDt", "TckrSymb", "XpryDt"]).drop_duplicates(["TradDt", "TckrSymb"])
+        eq_df = pd.DataFrame({
+            "TradDt": stf["TradDt"].values, "Sym": stf["TckrSymb"].astype(str).str.strip().values,
+            "High": stf["HghPric"].values, "Low": stf["LwPric"].values, "Close": stf["ClsPric"].values,
+            "Prev": stf["PrvsClsgPric"].values, "Vol": stf["TtlTradgVol"].values, "Val": stf["TtlTrfVal"].values, "Exch": "NSE-FO"
+        })
+    else:
+        eq_df = pd.DataFrame()
+    return eq_df, fo_df
+                
 def get_strikes(day_fo, sym, spot, opt_tp, high_px=None, low_px=None, trade_dt=None):
     if day_fo.empty:
         return {
