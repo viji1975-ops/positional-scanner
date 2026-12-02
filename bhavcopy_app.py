@@ -752,20 +752,92 @@ if bse_files or nse_files:
                 )
             else:
                 st.info("No wall-aligned stocks met the strict Top-4 sniper criteria today.")
+            # --- UNIFIED MASTER MORNING WATCHLIST (SNIPER + MODE 3 STRADDLE SQUEEZE) ---
+            st.markdown("#### 🏆 Unified Master Morning Watchlist (Top Sniper + Mode 3 Straddle Squeeze)")
+            master_rows = []
+
+            # 1. Add Top Sniper Picks
+            if not top4_sniper.empty:
+                for _, r in top4_sniper.iterrows():
+                    master_rows.append({
+                        "Sym": r["Sym"],
+                        "Setup_Category": "🎯 Top Sniper Pick",
+                        "Spot": r["Spot"],
+                        "Bias": r["Bias"],
+                        "Support_Wall": r["Support_Wall"],
+                        "Trigger_Level": r["Trigger_Level"],
+                        "Recommended_Strike": r["Recommended_Strike"],
+                        "Opt_Turnover_Cr": r["Opt_Turnover_Cr"],
+                        "OTM_OI_Jump%": r["OTM_OI_Jump%"],
+                        "Squeeze_&_Wall_Confirm": f"Wall-Aligned ({r['Trigger_Dist%']}% to Trigger)"
+                    })
+
+            # 2. Cross-Check Mode 3 with Straddle Squeeze & OI Wall Shift
+            if not d_fo.empty and "OptnTp" in d_fo.columns:
+                active_m3_fo = d_fo[(d_fo["XpryDt"] > dt) & (d_fo["OptnTp"].isin(["CE", "PE"]))].copy()
+                for _, r3 in opt_breakouts.iterrows():
+                    if r3["Opt_Turnover_Cr"] < 300.0:
+                        continue
+                    strad_info = build_straddle_and_shift(active_m3_fo, prev_fo, r3["Sym"], float(r3["Spot"]), dt)
+                    if not strad_info:
+                        continue
+
+                    sq_txt = strad_info["Writer_Squeeze_Trap"]
+                    w_txt = strad_info["OI_Wall_Shift (T-1 → T)"]
+                    is_bull = "BULLISH" in r3["Bias"]
+
+                    # Confirm Bullish CE Squeeze / Upward Wall Shift OR Bearish PE Squeeze / Downward Wall Shift
+                    bull_confirm = is_bull and (("CE (" in sq_txt) or ("Res " in w_txt and "⬆️" in w_txt))
+                    bear_confirm = (not is_bull) and (("PE (" in sq_txt) or ("Sup " in w_txt and "⬇️" in w_txt))
+
+                    if bull_confirm or bear_confirm:
+                        confirm_note = f"{sq_txt if sq_txt != '—' else ''} | {w_txt}".strip(" |")
+                        master_rows.append({
+                            "Sym": r3["Sym"],
+                            "Setup_Category": "🔥 Mode 3 + Straddle Squeeze",
+                            "Spot": r3["Spot"],
+                            "Bias": r3["Bias"],
+                            "Support_Wall": r3["Support_Wall"],
+                            "Trigger_Level": r3["Trigger_Level"],
+                            "Recommended_Strike": r3["Recommended_Strike"],
+                            "Opt_Turnover_Cr": r3["Opt_Turnover_Cr"],
+                            "OTM_OI_Jump%": r3["OTM_OI_Jump%"],
+                            "Squeeze_&_Wall_Confirm": confirm_note
+                        })
+
+            if master_rows:
+                master_df = pd.DataFrame(master_rows).drop_duplicates(subset=["Sym"], keep="first").reset_index(drop=True)
+                st.dataframe(master_df, use_container_width=True, hide_index=True)
+                st.download_button(
+                    "🏆 Export Master Morning Watchlist (.json)",
+                    data=master_df.to_json(orient="records", indent=2).encode("utf-8"),
+                    file_name=f"fyers_master_watchlist_{dt}.json",
+                    mime="application/json",
+                    key=f"fyers_master_dl_{dt}"
+                )
+            else:
+                master_df = pd.DataFrame()
+                st.info("No combined Sniper or Straddle-Squeeze setups triggered today.")
+
             # --- INTEGRATED FYERS LIVE BREAKOUT ALERT PANEL ---
             st.markdown("#### 📡 Fyers Live 09:15 AM – 10:00 AM Breakout Monitor")
             with st.expander("🔌 Run Live Breakout Scanner (Uses Sidebar Fyers Login)", expanded=True):
                 fyers_client_id = st.session_state.get("fyers_client_id", "")
                 fyers_token = st.session_state.get("fyers_access_token", "")
 
-                watch_choice = st.radio(
-                    "Select Watchlist Scope",
-                    ["🎯 Top-4 High-Momentum", "⚡ All Mode 3 Stocks"],
-                    horizontal=True,
-                    key=f"fy_scope_{dt}"
-                )
+             watch_choice = st.radio(
+                 "Select Watchlist Scope",
+                 ["🏆 Master Watchlist (Sniper + Squeeze)", "🎯 Top-4 High-Momentum", "⚡ All Mode 3 Stocks"],
+                 horizontal=True,
+                 key=f"fy_scope_{dt}"
+             )
 
-                active_watch_df = top4_sniper if (watch_choice.startswith("🎯") and not top4_sniper.empty) else opt_breakouts
+             if watch_choice.startswith("🏆") and not master_df.empty:
+                 active_watch_df = master_df
+             elif watch_choice.startswith("🎯") and not top4_sniper.empty:
+                 active_watch_df = top4_sniper
+             else:
+                 active_watch_df = opt_breakouts
 
                 b_col1, b_col2 = st.columns([1, 3])
                 check_now = b_col1.button("🔄 Fetch Live Prices & Check Breakouts", key=f"fy_btn_{dt}")
