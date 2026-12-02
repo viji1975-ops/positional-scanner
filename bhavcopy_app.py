@@ -545,23 +545,40 @@ if bse_files or nse_files:
             def build_stk_plan(row):
                 op = float(row["Today_Open_915"])
                 if op <= 0:
-                    return pd.Series(["⏳ Enter 9:15 Open", "—", "—", "—"])
+                    return pd.Series(["⏳ Enter 9:15 Open", "—", "—", "—", "—"])
                 gap_pct = ((op - row["Prev_Close"]) / row["Prev_Close"]) * 100
+                stk_nm = row["Stock"]
                 is_bull_setup = "CE" in row["Scanner_Setup"]
-                if is_bull_setup and op > row["CE_R1"]:
-                    return pd.Series([f"🟢 CONFIRMED CE BUY (Gap {gap_pct:+.2f}% > R1)", f"{op:.2f} (15m High)", f"{row['CE_R1']:.2f} (or Pivot {row['Pivot']:.2f})", f"{row['CE_R2']:.2f} (R2)"])
-                elif not is_bull_setup and op < row["PE_S1"]:
-                    return pd.Series([f"🔴 CONFIRMED PE BUY (Gap {gap_pct:+.2f}% < S1)", f"{op:.2f} (15m Low)", f"{row['PE_S1']:.2f} (or Pivot {row['Pivot']:.2f})", f"{row['PE_S2']:.2f} (S2)"])
-                elif (is_bull_setup and op < row["PE_S1"]) or (not is_bull_setup and op > row["CE_R1"]):
-                    return pd.Series([f"⚠️ TRAP / SKIP (Gapped {gap_pct:+.2f}% against setup)", "Do Not Trade", "—", "—"])
-                elif is_bull_setup:
-                    return pd.Series(["🟡 Watch CE Breakout", f"Above {row['CE_R1']:.2f} (R1)", f"{row['Prev_Close']:.2f} (Prev Close)", f"{row['CE_R2']:.2f} (R2)"])
-                else:
-                    return pd.Series(["🟠 Watch PE Breakdown", f"Below {row['PE_S1']:.2f} (S1)", f"{row['Prev_Close']:.2f} (Prev Close)", f"{row['PE_S2']:.2f} (S2)"])
 
-            edited_stk_open[["Morning_Action", "Entry_Zone", "Stop_Loss", "Target"]] = edited_stk_open.apply(build_stk_plan, axis=1)
+                # Fetch recommended CE or PE strikes from d_fo
+                opt_side = "CE" if is_bull_setup else "PE"
+                s_info = get_strikes(d_fo, stk_nm, row["Prev_Close"], opt_side, trade_dt=dt)
+                strike_pick = f"{s_info['At-The-Money']} | {s_info['1-Step Out-Of-The-Money']}"
+
+                if is_bull_setup and op > row["CE_R2"]:
+                    r3 = round(row["CE_R1"] + (row["CE_R2"] - row["CE_R1"]) * 2, 2)
+                    return pd.Series([f"🟢 BIG GAP-UP: BUY CE ({gap_pct:+.2f}%)", strike_pick, f"Break above 15m High (Open: {op:.2f})", f"Below {row['CE_R2']:.2f} (R2)", f"{r3:.2f} (R3)"])
+                elif is_bull_setup and op > row["CE_R1"]:
+                    return pd.Series([f"🟢 CONFIRMED CE BUY ({gap_pct:+.2f}% > R1)", strike_pick, f"Break above 15m High (Open: {op:.2f})", f"Below {row['CE_R1']:.2f} (R1)", f"{row['CE_R2']:.2f} (R2)"])
+                elif not is_bull_setup and op < row["PE_S2"]:
+                    s3 = round(row["PE_S1"] - (row["PE_S1"] - row["PE_S2"]) * 2, 2)
+                    return pd.Series([f"🔴 BIG GAP-DOWN: BUY PE ({gap_pct:+.2f}%)", strike_pick, f"Break below 15m Low (Open: {op:.2f})", f"Above {row['PE_S2']:.2f} (S2)", f"{s3:.2f} (S3)"])
+                elif not is_bull_setup and op < row["PE_S1"]:
+                    return pd.Series([f"🔴 CONFIRMED PE BUY ({gap_pct:+.2f}% < S1)", strike_pick, f"Break below 15m Low (Open: {op:.2f})", f"Above {row['PE_S1']:.2f} (S1)", f"{row['PE_S2']:.2f} (S2)"])
+                elif (is_bull_setup and op < row["PE_S1"]) or (not is_bull_setup and op > row["CE_R1"]):
+                    return pd.Series([f"⚠️ TRAP / SKIP (Gapped {gap_pct:+.2f}% against setup)", "Do Not Trade", "—", "—", "—"])
+                elif is_bull_setup:
+                    return pd.Series(["🟡 Watch CE Breakout", strike_pick, f"Stock crosses above {row['CE_R1']:.2f} (R1)", f"Below {row['Prev_Close']:.2f} (Prev Close)", f"{row['CE_R2']:.2f} (R2)"])
+                else:
+                    return pd.Series(["🟠 Watch PE Breakdown", strike_pick, f"Stock drops below {row['PE_S1']:.2f} (S1)", f"Above {row['Prev_Close']:.2f} (Prev Close)", f"{row['PE_S2']:.2f} (S2)"])
+
+            edited_stk_open[["Morning_Action", "Option_Strike_To_Buy", "Stock_Entry_Trigger", "Stock_Stop_Loss", "Stock_Target"]] = edited_stk_open.apply(build_stk_plan, axis=1)
             if (edited_stk_open["Today_Open_915"] > 0).any():
-                st.dataframe(edited_stk_open[edited_stk_open["Today_Open_915"] > 0][["Stock", "Scanner_Setup", "Prev_Close", "Today_Open_915", "Morning_Action", "Entry_Zone", "Stop_Loss", "Target"]], use_container_width=True, hide_index=True)
+                st.dataframe(
+                    edited_stk_open[edited_stk_open["Today_Open_915"] > 0][["Stock", "Scanner_Setup", "Prev_Close", "Today_Open_915", "Morning_Action", "Option_Strike_To_Buy", "Stock_Entry_Trigger", "Stock_Stop_Loss", "Stock_Target"]],
+                    use_container_width=True,
+                    hide_index=True
+                )
         else:
             st.info("No Mode 1 or Mode 2 stocks shortlisted for this date.")
         all_syms = sorted(d_eq["Sym"].unique())
