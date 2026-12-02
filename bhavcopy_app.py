@@ -6,6 +6,62 @@ import numpy as np
 st.set_page_config(page_title="NSE & BSE Bhavcopy Scanner", layout="wide")
 st.title("📈 NSE + BSE Multi-Day Bhavcopy & Multi-Strike Options Scanner")
 
+with st.sidebar:
+    st.header("🔌 Fyers Broker Settings")
+    fy_client_id = st.text_input("Fyers App ID (Client ID)", value="D2B1MP5NVR-100", key="sb_fy_cid")
+
+    with st.expander("🔑 Generate Today's Fyers Access Token", expanded=True):
+        fy_secret = st.text_input("Fyers Secret ID", type="password", key="sb_fy_sec")
+        fy_redirect = st.text_input("Redirect URI", value="https://127.0.0.1", key="sb_fy_red")
+
+        if fy_client_id and fy_secret and fy_redirect:
+            try:
+                from fyers_apiv3 import fyersModel
+                from urllib.parse import urlparse, parse_qs
+
+                session_fy = fyersModel.SessionModel(
+                    client_id=fy_client_id.strip(),
+                    secret_key=fy_secret.strip(),
+                    redirect_uri=fy_redirect.strip(),
+                    response_type="code",
+                    grant_type="authorization_code"
+                )
+                auth_url = session_fy.generate_authcode()
+                st.markdown(f"**1.** [Click here to Login to Fyers]({auth_url})")
+                redir_input = st.text_input("2. Paste full redirected URL here:", key="sb_fy_url")
+
+                if st.button("Generate Access Token", key="sb_fy_gen_btn"):
+                    if "auth_code=" in redir_input:
+                        parsed = parse_qs(urlparse(redir_input.strip()).query)
+                        auth_code = parsed.get("auth_code", [None])[0]
+                    else:
+                        auth_code = redir_input.strip()
+
+                    if auth_code:
+                        session_fy.set_token(auth_code)
+                        tok_resp = session_fy.generate_token()
+                        if tok_resp.get("s") == "ok" and "access_token" in tok_resp:
+                            st.session_state["fyers_access_token"] = tok_resp["access_token"]
+                            st.session_state["fyers_client_id"] = fy_client_id.strip()
+                            st.success("✅ Token Generated & Saved!")
+                        else:
+                            st.error(f"Token Error: {tok_resp}")
+                    else:
+                        st.warning("Could not extract auth_code from the pasted URL.")
+            except Exception as e:
+                st.error(f"Fyers SDK Error: {e}")
+
+    manual_tok = st.text_input(
+        "Or Paste Access Token Directly",
+        value=st.session_state.get("fyers_access_token", ""),
+        type="password",
+        key="sb_fy_manual_tok"
+    )
+    if manual_tok:
+        st.session_state["fyers_access_token"] = manual_tok.strip()
+        st.session_state["fyers_client_id"] = fy_client_id.strip()
+
+
 SECTORS = {
     "HDFCBANK": "Banking & Finance", "ICICIBANK": "Banking & Finance", "SBIN": "Banking & Finance",
     "KOTAKBANK": "Banking & Finance", "AXISBANK": "Banking & Finance", "INDUSINDBK": "Banking & Finance",
@@ -699,10 +755,13 @@ if bse_files or nse_files:
             # --- INTEGRATED FYERS LIVE BREAKOUT ALERT PANEL ---
             st.markdown("#### 📡 Fyers Live 09:15 AM – 10:00 AM Breakout Monitor")
             with st.expander("🔌 Connect Fyers API & Run Live Breakout Scanner", expanded=False):
-                fc1, fc2, fc3 = st.columns([1.2, 1.5, 1.3])
-                fyers_client_id = fc1.text_input("Fyers App ID (e.g., XXXXX-100)", type="password", key=f"fy_cid_{dt}")
-                fyers_token = fc2.text_input("Fyers Daily Access Token", type="password", key=f"fy_tok_{dt}")
-                watch_choice = fc3.radio(
+            # --- INTEGRATED FYERS LIVE BREAKOUT ALERT PANEL ---
+            st.markdown("#### 📡 Fyers Live 09:15 AM – 10:00 AM Breakout Monitor")
+            with st.expander("🔌 Run Live Breakout Scanner (Uses Sidebar Fyers Login)", expanded=True):
+                fyers_client_id = st.session_state.get("fyers_client_id", "")
+                fyers_token = st.session_state.get("fyers_access_token", "")
+
+                watch_choice = st.radio(
                     "Select Watchlist Scope",
                     ["🎯 Top-4 High-Momentum", "⚡ All Mode 3 Stocks"],
                     horizontal=True,
