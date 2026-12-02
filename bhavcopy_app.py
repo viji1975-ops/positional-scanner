@@ -250,6 +250,50 @@ def build_straddle_and_shift(day_fo, prev_fo, sym, spot, trade_dt):
         top_sq = sq.sort_values("Opt_Chg%", ascending=False).iloc[0]
         squeeze_alert = f"🔥 {fmt_k(top_sq['StrkPric'])} {top_sq['OptnTp']} (+{top_sq['Opt_Chg%']:.0f}%, OI {int(top_sq['ChngInOpnIntrst']):,})"
     return {"Symbol": sym, "Expiry": exp, "Spot": round(float(spot), 2), "ATM_Strike": fmt_k(atm_k), "Straddle_₹": straddle_px, "Straddle_Chg%": straddle_chg_pct, "Expected_Move%": f"±{exp_move_pct}%", "Expected_Range": f"{round(spot - straddle_px, 1)} – {round(spot + straddle_px, 1)}", "OI_Wall_Shift (T-1 → T)": wall_shift, "Writer_Squeeze_Trap": squeeze_alert}
+def scan_option_chain_breakouts(d_fo, d_eq, trade_dt, min_turnover_cr=10.0):
+    if d_fo.empty or "OptnTp" not in d_fo.columns:
+        return pd.DataFrame()
+    sto = d_fo[(d_fo["XpryDt"] > trade_dt) & (d_fo["OptnTp"].isin(["CE", "PE"])) & (d_fo.get("FinInstrmTp", "STO") == "STO")].copy()
+    if sto.empty:
+        return pd.DataFrame()
+    sto["TckrSymb"] = sto["TckrSymb"].astype(str).str.strip()
+    sto["Chg%"] = np.where(sto["PrvsClsgPric"] > 0, ((sto["ClsPric"] - sto["PrvsClsgPric"]) / sto["PrvsClsgPric"]) * 100, 0.0)
+    sto["Cr"] = sto["TtlTrfVal"] / 1e7
+    spot_map = dict(zip(d_eq["Sym"], d_eq["Close"]))
+    results = []
+    for sym, grp in sto.groupby("TckrSymb"):
+        spot = spot_map.get(sym)
+        if not spot or spot <= 0:
+            continue
+        near_exp = grp["XpryDt"].min()
+        sub = grp[grp["XpryDt"] == near_exp]
+        strikes = sorted(sub["StrkPric"].unique())
+        if len(strikes) < 3:
+            continue
+        atm_idx = int(np.argmin([abs(s - spot) for s in strikes]))
+        if atm_idx == 0 or atm_idx >= len(strikes) - 1:
+            continue
+        atm_k, otm_ce_k, otm_pe_k = strikes[atm_idx], strikes[atm_idx + 1], strikes[atm_idx - 1]
+        fmt_k = lambda k: int(k) if float(k).is_integer() else round(float(k), 2)
+        get_leg = lambda k, tp: sub[(sub["StrkPric"] == k) & (sub["OptnTp"] == tp)].iloc[0] if not sub[(sub["StrkPric"] == k) & (sub["OptnTp"] == tp)].empty else None
+        atm_ce, otm_ce, atm_pe, otm_pe = get_leg(atm_k, "CE"), get_leg(otm_ce_k, "CE"), get_leg(atm_k, "PE"), get_leg(otm_pe_k, "PE")
+        if any(x is None for x in [atm_ce, otm_ce, atm_pe, otm_pe]):
+            continue
+        is_buy = lambda r: (r["Chg%"] > 2.0) and (r["ChngInOpnIntrst"] > 0)
+        is_write = lambda r: (r["Chg%"] < -2.0) and (r["ChngInOpnIntrst"] > 0)
+        if is_buy(atm_ce) and is_buy(otm_ce) and is_write(atm_pe):
+            ce_cr = round(float(atm_ce["Cr"] + otm_ce["Cr"]), 2)
+            oi_jump = (otm_ce["ChngInOpnIntrst"] / max(float(otm_ce["OpnIntrst"] - otm_ce["ChngInOpnIntrst"]), 1.0)) * 100
+            if ce_cr >= min_turnover_cr and oi_jump >= 15.0:
+                results.append({"Sym": sym, "Expiry": near_exp, "Spot": round(float(spot), 2), "Bias": "🟢 BULLISH", "Support_Wall": fmt_k(atm_k), "Trigger_Level": fmt_k(otm_ce_k), "Recommended_Strike": f"{fmt_k(otm_ce_k)} CE @ ₹{otm_ce['ClsPric']:.2f}", "Opt_Turnover_Cr": ce_cr, "OTM_OI_Chg": int(otm_ce["ChngInOpnIntrst"]), "OTM_OI_Jump%": round(oi_jump, 1), "Conviction_Score": round(ce_cr * (oi_jump / 100.0), 2)})
+        if is_buy(atm_pe) and is_buy(otm_pe) and is_write(atm_ce):
+            pe_cr = round(float(atm_pe["Cr"] + otm_pe["Cr"]), 2)
+            oi_jump = (otm_pe["ChngInOpnIntrst"] / max(float(otm_pe["OpnIntrst"] - otm_pe["ChngInOpnIntrst"]), 1.0)) * 100
+            if pe_cr >= min_turnover_cr and oi_jump >= 15.0:
+                results.append({"Sym": sym, "Expiry": near_exp, "Spot": round(float(spot), 2), "Bias": "🔴 BEARISH", "Support_Wall": fmt_k(atm_k), "Trigger_Level": fmt_k(otm_pe_k), "Recommended_Strike": f"{fmt_k(otm_pe_k)} PE @ ₹{otm_pe['ClsPric']:.2f}", "Opt_Turnover_Cr": pe_cr, "OTM_OI_Chg": int(otm_pe["ChngInOpnIntrst"]), "OTM_OI_Jump%": round(oi_jump, 1), "Conviction_Score": round(pe_cr * (oi_jump / 100.0), 2)})
+    out = pd.DataFrame(results)
+    return out.sort_values("Conviction_Score", ascending=False).reset_index(drop=True) if not out.empty else out
+    
 c1, c2, c3 = st.columns(3)
 bse_files = c1.file_uploader("1. Upload BSE Bhavcopy (.csv/.zip)", type=["csv", "zip"], accept_multiple_files=True)
 nse_files = c2.file_uploader("2. Upload NSE Bhavcopy Equity & F&O (.csv/.zip)", type=["csv", "zip"], accept_multiple_files=True)
@@ -566,6 +610,18 @@ if bse_files or nse_files:
             st.dataframe(pd.concat([bear[["Sym", "Close", "Chg%", "Vol_Spike", "OI_Signal", "Sector_Check"]], pd.DataFrame([get_strikes(d_fo, r["Sym"], r["Close"], "PE", r["High"], r["Low"], dt) for _, r in bear.iterrows()])], axis=1), use_container_width=True, hide_index=True)
         else:
             st.info("No bearish momentum breakdowns detected today.")
+        st.markdown("### ⚡ Mode 3: Option-Chain Institutional Accumulation (ATM + OTM Buying & Opposite Writing)")
+        opt_breakouts = scan_option_chain_breakouts(d_fo, d_eq, dt, min_turnover_cr=10.0)
+        if not opt_breakouts.empty:
+            st.dataframe(opt_breakouts, use_container_width=True, hide_index=True)
+            st.download_button(
+                "🤖 Export Fyers Morning Auto-Trigger Watchlist (.json)",
+                data=opt_breakouts.to_json(orient="records", indent=2).encode("utf-8"),
+                file_name=f"fyers_watchlist_{dt}.json",
+                mime="application/json"
+            )
+        else:
+            st.info("No institutional option-chain breakout setups detected for this date.")
 
         # LIVE 9:15 AM MORNING OPEN TRIGGER, ENTRY, STOP-LOSS & TARGET FOR SHORTLISTED STOCKS
         st.divider()
