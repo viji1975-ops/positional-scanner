@@ -340,8 +340,8 @@ if bse_files or nse_files:
                         gap_pct = ((op - row["Prev_Close"]) / row["Prev_Close"]) * 100
                         idx_nm = row["Index"]
 
-                        ce_info = get_strikes(active_fo, idx_nm, row["Prev_Close"], "CE", trade_dt=dt)
-                        pe_info = get_strikes(active_fo, idx_nm, row["Prev_Close"], "PE", trade_dt=dt)
+                        ce_info = get_strikes(active_fo, idx_nm, op, "CE", trade_dt=dt)
+                        pe_info = get_strikes(active_fo, idx_nm, op, "PE", trade_dt=dt)
                         ce_pick = f"{ce_info['At-The-Money']} | {ce_info['1-Step Out-Of-The-Money']}"
                         pe_pick = f"{pe_info['At-The-Money']} | {pe_info['1-Step Out-Of-The-Money']}"
 
@@ -565,7 +565,7 @@ if bse_files or nse_files:
 
                 # Fetch recommended CE or PE strikes from d_fo
                 opt_side = "CE" if is_bull_setup else "PE"
-                s_info = get_strikes(d_fo, stk_nm, row["Prev_Close"], opt_side, trade_dt=dt)
+                s_info = get_strikes(d_fo, stk_nm, op, opt_side, trade_dt=dt)
                 strike_pick = f"{s_info['At-The-Money']} | {s_info['1-Step Out-Of-The-Money']}"
 
                 if is_bull_setup and op > row["CE_R2"]:
