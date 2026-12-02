@@ -839,11 +839,15 @@ if bse_files or nse_files:
             else:
                 active_watch_df = opt_breakouts
 
-                b_col1, b_col2 = st.columns([1, 3])
-                check_now = b_col1.button("🔄 Fetch Live Prices & Check Breakouts", key=f"fy_btn_{dt}")
-                auto_poll = b_col2.checkbox("⏱️ Auto-Refresh every 10 seconds (Keep enabled between 09:15 AM – 10:00 AM)", key=f"fy_auto_{dt}")
+             b_col1, b_col2, b_col3 = st.columns([1.2, 2.2, 0.8])
+             if b_col1.button("🔄 Fetch Live Prices & Check Breakouts", key=f"fy_btn_{dt}"):
+                 st.session_state[f"fy_active_{dt}"] = True
+             auto_poll = b_col2.checkbox("⏱️ Auto-Refresh every 10 seconds (09:15 AM – 10:00 AM)", key=f"fy_auto_{dt}")
+             if b_col3.button("🛑 Stop", key=f"fy_stop_{dt}"):
+                 st.session_state[f"fy_active_{dt}"] = False
 
-                if check_now or auto_poll:
+             if st.session_state.get(f"fy_active_{dt}", False) or auto_poll:
+
                     if not fyers_client_id or not fyers_token:
                         st.warning("Please enter your Fyers App ID and Daily Access Token above.")
                     else:
