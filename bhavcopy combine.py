@@ -821,9 +821,9 @@ if bse_files or nse_files:
                                 status = "⏳ Waiting for 09:30 AM ORB"
                                 if ltp <= 0:
                                     status = "⚠️ No Live Quote"
-                                    if auto_poll:
-                                time.sleep(10)
-                                st.rerun()
+                                if auto_poll:
+                                    time.sleep(10)
+                                    st.rerun()
                         except Exception as e:
                             st.error(f"Fyers API Error: {e}")
 
