@@ -584,18 +584,18 @@ if bse_files or nse_files:
                         all_idf = fo_df[fo_df["FinInstrmTp"] == "IDF"].copy()
                         all_idf["TckrSymb"] = all_idf["TckrSymb"].astype(str).str.strip()
                         near_all_idf = all_idf.sort_values(["TradDt", "TckrSymb", "XpryDt"]).drop_duplicates(["TradDt", "TckrSymb"], keep="first")
-                                                near_all_idf = all_idf.sort_values(["TradDt", "TckrSymb", "XpryDt"]).drop_duplicates(["TradDt", "TckrSymb"], keep="first")
+                        near_all_idf = all_idf.sort_values(["TradDt", "TckrSymb", "XpryDt"]).drop_duplicates(["TradDt", "TckrSymb"], keep="first")
                         s_idx = near_all_idf[near_all_idf["TradDt"] == first_dt_i][["TckrSymb", "ClsPric"]].rename(columns={"TckrSymb": "Index", "ClsPric": "Start_Close"})
                         e_idx = near_all_idf[near_all_idf["TradDt"] == last_dt_i][["TckrSymb", "ClsPric"]].rename(columns={"TckrSymb": "Index", "ClsPric": "End_Close"})
                         v_idx = near_all_idf.groupby("TckrSymb", as_index=False)["TtlTradgVol"].mean().rename(columns={"TckrSymb": "Index", "TtlTradgVol": "Avg_Daily_Vol"})
                         idx_period = e_idx.merge(s_idx, on="Index").merge(v_idx, on="Index")
                         idx_period["Period_Return%"] = (((idx_period["End_Close"] - idx_period["Start_Close"]) / idx_period["Start_Close"]) * 100).round(2)
                         st.dataframe(idx_period.sort_values("Period_Return%", ascending=False), use_container_width=True, hide_index=True)
-                else:
-                    st.warning("No active Index Futures (IDF) rows found in the uploaded F&O Bhavcopy for this date.")
             else:
+                    st.warning("No active Index Futures (IDF) rows found in the uploaded F&O Bhavcopy for this date.")
+        else:
                 st.warning("Please upload NSE F&O Bhavcopy files to view Index setups.")
-            st.stop()
+        st.stop()
 
         # SEGMENT 2: STOCKS SCANNER
         if not d_fo.empty and "FinInstrmTp" in d_fo.columns:
