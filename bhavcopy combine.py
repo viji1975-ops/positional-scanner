@@ -821,6 +821,12 @@ if bse_files or nse_files:
                                 status = "⏳ Waiting for 09:30 AM ORB"
                                 if ltp <= 0:
                                     status = "⚠️ No Live Quote"
+                                    if auto_poll:
+                                time.sleep(10)
+                                st.rerun()
+                        except Exception as e:
+                            st.error(f"Fyers API Error: {e}")
+
         # LIVE 9:15 AM MORNING OPEN TRIGGER, ENTRY, STOP-LOSS & TARGET FOR SHORTLISTED STOCKS
         st.divider()
         st.subheader("⏱️ 9:15 AM Morning Open Trigger, Entry, Stop-Loss & Target (Shortlisted Stocks)")
