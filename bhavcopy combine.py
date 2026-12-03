@@ -775,57 +775,101 @@ if bse_files or nse_files:
                 auto_poll = b_col2.checkbox("⏱️ Auto-Refresh every 10 seconds (09:15 AM – 10:00 AM)", key=f"fy_auto_{dt}")
                 if b_col3.button("🛑 Stop", key=f"fy_stop_{dt}"):
                     st.session_state[f"fy_active_{dt}"] = False
+
                 if st.session_state.get(f"fy_active_{dt}", False) or auto_poll:
-
                     if not fyers_client_id or not fyers_token:
-                        st.warning("Please enter your Fyers App ID and Daily Access Token above.")
+                        st.warning("⚠️ Please enter your Fyers App ID and Daily Access Token in the left sidebar first.")
                     else:
-                        try:
-                            from fyers_apiv3 import fyersModel
-                            from datetime import datetime, time as dt_time
-                            import pytz, time
+                        with st.spinner("Fetching live quotes & 15m candles from Fyers..."):
+                            try:
+                                from fyers_apiv3 import fyersModel
+                                from datetime import datetime, time as dt_time
+                                import pytz, time
 
-                            fyers = fyersModel.FyersModel(client_id=fyers_client_id.strip(), is_async=False, token=fyers_token.strip(), log_path="")
-                            ist_now = datetime.now(pytz.timezone("Asia/Kolkata"))
-                            today_str = ist_now.strftime("%Y-%m-%d")
-                            now_t = ist_now.time()
+                                fyers = fyersModel.FyersModel(client_id=fyers_client_id.strip(), is_async=False, token=fyers_token.strip(), log_path="")
+                                ist_now = datetime.now(pytz.timezone("Asia/Kolkata"))
+                                today_str = ist_now.strftime("%Y-%m-%d")
+                                now_t = ist_now.time()
 
-                            fyers_syms = [f"NSE:{s}-EQ" for s in active_watch_df["Sym"].tolist()]
-                            q_resp = fyers.quotes({"symbols": ",".join(fyers_syms)})
+                                fyers_syms = [f"NSE:{s}-EQ" for s in active_watch_df["Sym"].tolist()]
+                                q_resp = fyers.quotes({"symbols": ",".join(fyers_syms)})
 
-                            ltp_map = {}
-                            if q_resp.get("s") == "ok":
-                                for item in q_resp.get("d", []):
-                                    v = item.get("v", {})
-                                    ltp_map[item.get("n")] = float(v.get("lp", 0.0))
+                                if q_resp.get("s") != "ok":
+                                    st.error(f"Fyers Quotes Error: {q_resp}")
 
-                            live_rows = []
-                            for _, r in active_watch_df.iterrows():
-                                sym = r["Sym"]
-                                fsym = f"NSE:{sym}-EQ"
-                                ltp = ltp_map.get(fsym, 0.0)
-                                bias = "BULLISH" if "BULLISH" in r["Bias"] else "BEARISH"
-                                wall = float(r["Support_Wall"])
-                                trig = float(r["Trigger_Level"])
+                                ltp_map = {}
+                                if q_resp.get("s") == "ok":
+                                    for item in q_resp.get("d", []):
+                                        v = item.get("v", {})
+                                        ltp_map[item.get("n")] = float(v.get("lp", 0.0))
 
-                                orh, orl = 0.0, 0.0
-                                hist_resp = fyers.history({
-                                    "symbol": fsym, "resolution": "15", "date_format": "1",
-                                    "range_from": today_str, "range_to": today_str, "cont_flag": "1"
-                                })
-                                candles = hist_resp.get("candles", [])
-                                if candles:
-                                    orh = float(candles[0][2])
-                                    orl = float(candles[0][3])
+                                live_rows = []
+                                for _, r in active_watch_df.iterrows():
+                                    sym = r["Sym"]
+                                    fsym = f"NSE:{sym}-EQ"
+                                    ltp = ltp_map.get(fsym, 0.0)
+                                    bias = "BULLISH" if "BULLISH" in r["Bias"] else "BEARISH"
+                                    wall = float(r["Support_Wall"])
+                                    trig = float(r["Trigger_Level"])
 
-                                status = "⏳ Waiting for 09:30 AM ORB"
-                                if ltp <= 0:
-                                    status = "⚠️ No Live Quote"
+                                    orh, orl = 0.0, 0.0
+                                    hist_resp = fyers.history({
+                                        "symbol": fsym, "resolution": "15", "date_format": "1",
+                                        "range_from": today_str, "range_to": today_str, "cont_flag": "1"
+                                    })
+                                    candles = hist_resp.get("candles", [])
+                                    if candles:
+                                        orh = float(candles[0][2])
+                                        orl = float(candles[0][3])
+
+                                    status = "⏳ Waiting for 09:30 AM ORB (or Market Closed)"
+                                    if ltp <= 0:
+                                        status = "⚠️ No Live Quote"
+                                    elif dt_time(9, 15) <= now_t < dt_time(9, 30):
+                                        status = f"📊 Building 15m Range (H: {orh:.2f} | L: {orl:.2f})"
+                                    elif orh > 0:
+                                        if bias == "BULLISH":
+                                            if ltp > orh and ltp > trig and ltp > wall:
+                                                status = f"🚀 INSTANT BREAKOUT! BUY {r['Recommended_Strike']}"
+                                            elif ltp < wall:
+                                                status = "❌ Below Support Wall"
+                                            else:
+                                                status = f"👀 Watching (Need > {max(orh, trig):.2f})"
+                                        else:
+                                            if ltp < orl and ltp < trig and ltp < wall:
+                                                status = f"🔻 INSTANT BREAKDOWN! BUY {r['Recommended_Strike']}"
+                                            elif ltp > wall:
+                                                status = "❌ Above Resistance Wall"
+                                            else:
+                                                status = f"👀 Watching (Need < {min(orl, trig):.2f})"
+
+                                    live_rows.append({
+                                        "Sym": sym,
+                                        "Bias": r["Bias"],
+                                        "Live_LTP": round(ltp, 2),
+                                        "15m_High (ORH)": round(orh, 2),
+                                        "15m_Low (ORL)": round(orl, 2),
+                                        "Wall": wall,
+                                        "Trigger": trig,
+                                        "Strike": r["Recommended_Strike"],
+                                        "Live_Status": status
+                                    })
+
+                                live_df = pd.DataFrame(live_rows)
+                                triggered_df = live_df[live_df["Live_Status"].str.contains("INSTANT BREAK")]
+                                if not triggered_df.empty:
+                                    st.success(f"🔔 BREAKOUT TRIGGERED AT {ist_now.strftime('%H:%M:%S')} IST!")
+                                    st.dataframe(triggered_df, use_container_width=True, hide_index=True)
+
+                                st.caption(f"Last Checked: {ist_now.strftime('%H:%M:%S')} IST | Scope: {watch_choice}")
+                                st.dataframe(live_df, use_container_width=True, hide_index=True)
+
                                 if auto_poll:
                                     time.sleep(10)
                                     st.rerun()
-                        except Exception as e:
-                            st.error(f"Fyers API Error: {e}")
+                            except Exception as e:
+                                st.error(f"Fyers API Error: {e}")
+
 
         # LIVE 9:15 AM MORNING OPEN TRIGGER, ENTRY, STOP-LOSS & TARGET FOR SHORTLISTED STOCKS
         st.divider()
