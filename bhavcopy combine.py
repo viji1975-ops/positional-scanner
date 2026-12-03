@@ -1121,9 +1121,6 @@ if bse_files or nse_files:
                     else:
                         top_syms_by_cr = (
                             filtered_sto.groupby("TckrSymb")["Cr"]
-                    else:
-                        top_syms_by_cr = (
-                            filtered_sto.groupby("TckrSymb")["Cr"]
                             .sum()
                             .nlargest(int(top_n_stocks))
                             .index.tolist()
