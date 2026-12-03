@@ -971,12 +971,6 @@ if bse_files or nse_files:
                     key=f"top_n_stk_strk_{dt}"
                 )
 
-                if not filtered_sto.empty:
-                    if sel_fo_stocks:
-                        final_sto = filtered_sto[filtered_sto["TckrSymb"].isin(sel_fo_stocks)].copy()
-                    else:
-                        top_syms_by_cr = (
-                            filtered_sto.groupby("TckrSymb")["Cr"]
         # LIVE 9:15 AM MORNING OPEN TRIGGER, ENTRY, STOP-LOSS & TARGET FOR SHORTLISTED STOCKS
         st.divider()
         st.subheader("⏱️ 9:15 AM Morning Open Trigger, Entry, Stop-Loss & Target (Shortlisted Stocks)")
