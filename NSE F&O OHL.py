@@ -80,12 +80,13 @@ for item in FNO_RAW.split():
         sym, isin = item.split(":")
         ALL_FNO_STOCKS[f"NSE:{sym}"] = f"NSE_EQ|{isin}"
 
+
 def scan_single_stock(symbol, instrument_key, token, tol, tf_minutes):
     encoded_key = requests.utils.quote(instrument_key)
     today_str = datetime.now().strftime("%Y-%m-%d")
     from_date_str = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
 
-    base_url = "https://api.upstox.com/v3/historical-candle"
+    base_url = "https://upstox.com"
     url_intra = f"{base_url}/intraday/{encoded_key}/minutes/{tf_minutes}"
     url_hist_15m = f"{base_url}/{encoded_key}/minutes/{tf_minutes}/{today_str}/{from_date_str}"
     url_hist_day = f"{base_url}/{encoded_key}/days/1/{today_str}/{from_date_str}"
@@ -97,10 +98,10 @@ def scan_single_stock(symbol, instrument_key, token, tol, tf_minutes):
 
     candles = []
     hist_15m = []
-    session_mode = "Live Intraday (15m)"
+    session_mode = f"Live Intraday ({tf_minutes}m)"
     api_debug = ""
 
-    # Step 1: Try Live Intraday 15m (V3)
+    # Step 1: Try Live Intraday (V3)
     try:
         r1 = requests.get(url_intra, headers=headers, timeout=8)
         if r1.status_code == 401:
@@ -110,7 +111,7 @@ def scan_single_stock(symbol, instrument_key, token, tol, tf_minutes):
     except Exception as e:
         api_debug = f"Intra Err: {e}"
 
-    # Step 2: Fetch Historical 15m (V3)
+    # Step 2: Fetch Historical Intraday (V3)
     try:
         r2 = requests.get(url_hist_15m, headers=headers, timeout=10)
         if r2.status_code == 401:
@@ -118,18 +119,18 @@ def scan_single_stock(symbol, instrument_key, token, tol, tf_minutes):
         if r2.status_code == 200:
             hist_15m = r2.json().get("data", {}).get("candles", [])
         else:
-            api_debug = f"15m HTTP {r2.status_code}"
+            api_debug = f"Hist HTTP {r2.status_code}"
     except Exception as e:
-        api_debug = f"15m Err: {e}"
+        api_debug = f"Hist Err: {e}"
 
-    # Step 3: If Live Intraday is empty (market closed/holiday), use Last Trading Day from 15m archive
+    # Step 3: If Live Intraday is empty (market closed/holiday), use Last Trading Day
     if not candles and hist_15m:
-        session_mode = "Last Trading Day (15m)"
-        latest_ts, *_ = next(iter(hist_15m))
-        latest_date_str = str(latest_ts).split("T").pop(0)
-        candles = [c for c in hist_15m if str(next(iter(c))).startswith(latest_date_str)]
+        session_mode = f"Last Trading Day ({tf_minutes}m)"
+        latest_ts = hist_15m[0][0]
+        latest_date_str = str(latest_ts).split("T")[0]
+        candles = [c for c in hist_15m if str(c[0]).startswith(latest_date_str)]
 
-    # Step 4: Ultimate Fallback — Daily Candle (V3) if 15m archive is delayed
+    # Step 4: Ultimate Fallback — Daily Candle (V3)
     if not candles:
         try:
             r_day = requests.get(url_hist_day, headers=headers, timeout=10)
@@ -137,7 +138,7 @@ def scan_single_stock(symbol, instrument_key, token, tol, tf_minutes):
                 day_candles = r_day.json().get("data", {}).get("candles", [])
                 if day_candles:
                     session_mode = "Last Trading Day (EOD)"
-                    candles = [next(iter(day_candles))]
+                    candles = [day_candles[0]]
                     if not hist_15m:
                         hist_15m = day_candles
             else:
@@ -148,14 +149,14 @@ def scan_single_stock(symbol, instrument_key, token, tol, tf_minutes):
     if not candles:
         return {"api_debug": api_debug}
 
-    candles = sorted(candles, key=lambda x: str(next(iter(x))))
-    first_c = next(iter(candles))
-    last_c = candles.pop()
+    candles = sorted(candles, key=lambda x: str(x[0]))
+    first_c = candles[0]
+    last_c = candles[-1]
 
     ts_first, o, h, l, _, v, _ = first_c
     _, _, _, _, c, _, _ = last_c
     o, h, l, v, c = float(o), float(h), float(l), float(v), float(c)
-    session_date = str(ts_first).split("T").pop(0)
+    session_date = str(ts_first).split("T")[0]
 
     is_ol = (abs(o - l) <= o * tol) and (h > o)
     is_oh = (abs(o - h) <= o * tol) and (l < o)
@@ -166,8 +167,7 @@ def scan_single_stock(symbol, instrument_key, token, tol, tf_minutes):
     past_vols = []
     for idx_v, item in enumerate(hist_15m):
         if 1 <= idx_v <= 20:
-            _, _, _, _, _, item_v, _ = item
-            past_vols.append(float(item_v))
+            past_vols.append(float(item[5]))
 
     avg_vol = (sum(past_vols) / len(past_vols)) if past_vols else 0.0
     v_mult = (v / avg_vol) if avg_vol > 0 else 1.0
@@ -199,7 +199,11 @@ def scan_single_stock(symbol, instrument_key, token, tol, tf_minutes):
         "session_date": session_date,
         "matched": True,
         "row": {
-            "Symbol": symbol,
+    return {
+        "session_mode": session_mode,
+        "session_date": session_date,
+        "matched": True,
+        "row": {
             "Symbol": symbol,
             "Pattern": pattern,
             "Status": status,
@@ -212,6 +216,7 @@ def scan_single_stock(symbol, instrument_key, token, tol, tf_minutes):
             "Power": power
         }
     }
+
 
 # ==========================================
 # 3. MAIN DASHBOARD UI
@@ -238,7 +243,10 @@ last_api_debug = ""
 unauthorized = False
 
 with ThreadPoolExecutor(max_workers=20) as executor:
-    futures = {executor.submit(scan_single_stock, sym, key, access_token, tolerance_pct, tf_minutes): sym for sym, key in ALL_FNO_STOCKS.items()}
+    futures = {
+        executor.submit(scan_single_stock, sym, key, access_token, tolerance_pct, tf_minutes): sym
+        for sym, key in ALL_FNO_STOCKS.items()
+    }
     completed = 0
     total = len(futures)
     for future in as_completed(futures):
