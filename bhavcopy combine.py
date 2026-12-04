@@ -359,6 +359,152 @@ def build_straddle_and_shift(day_fo, prev_fo, sym, spot, trade_dt):
         squeeze_alert = f"🔥 {fmt_k(top_sq['StrkPric'])} {top_sq['OptnTp']} (+{top_sq['Opt_Chg%']:.0f}%, OI {int(top_sq['ChngInOpnIntrst']):,})"
     return {"Symbol": sym, "Expiry": exp, "Spot": round(float(spot), 2), "ATM_Strike": fmt_k(atm_k), "Straddle_₹": straddle_px, "Straddle_Chg%": straddle_chg_pct, "Expected_Move%": f"±{exp_move_pct}%", "Expected_Range": f"{round(spot - straddle_px, 1)} – {round(spot + straddle_px, 1)}", "OI_Wall_Shift (T-1 → T)": wall_shift, "Writer_Squeeze_Trap": squeeze_alert}
 
+# ==============================================================================
+# AUTOMATED INDEX EOD TRAP & FYERS EXECUTION HELPERS (NON-DESTRUCTIVE ADD-ON)
+# ==============================================================================
+INDEX_LOT_SIZES = {
+    "NIFTY": 75,
+    "BANKNIFTY": 30,
+    "FINNIFTY": 65,
+    "MIDCPNIFTY": 120,
+    "NIFTYNXT50": 25
+}
+
+INDEX_SPOT_FYERS = {
+    "NIFTY": "NSE:NIFTY50-INDEX",
+    "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
+    "FINNIFTY": "NSE:FINNIFTY-INDEX",
+    "MIDCPNIFTY": "NSE:MIDCPNIFTY-INDEX",
+    "NIFTYNXT50": "NSE:NIFTYNXT50-INDEX"
+}
+
+def format_fyers_option_symbol(sym, expiry_str, strike, opt_tp, all_expiries_for_sym):
+    """Builds NSE Fyers option symbol (auto-detects Monthly YYMMM vs Weekly YYMDD)."""
+    dt_exp = pd.to_datetime(expiry_str)
+    yy = dt_exp.strftime("%y")
+    k_str = str(int(strike)) if float(strike).is_integer() else str(round(float(strike), 2))
+    same_ym = [e for e in all_expiries_for_sym if pd.to_datetime(e).strftime("%Y-%m") == dt_exp.strftime("%Y-%m")]
+    is_monthly = (expiry_str == max(same_ym)) if same_ym else True
+    if is_monthly:
+        mmm = dt_exp.strftime("%b").upper()
+        return f"NSE:{sym}{yy}{mmm}{k_str}{opt_tp}"
+    m_code = {10: "O", 11: "N", 12: "D"}.get(dt_exp.month, str(dt_exp.month))
+    dd = dt_exp.strftime("%d")
+    return f"NSE:{sym}{yy}{m_code}{dd}{k_str}{opt_tp}"
+
+def extract_index_eod_traps(active_fo, idx_sym, exp_dt):
+    """Finds top trapped CE & PE Option Writing strikes from EOD Bhavcopy for selected index."""
+    sub = active_fo[
+        (active_fo["FinInstrmTp"] == "IDO") &
+        (active_fo["TckrSymb"].astype(str).str.strip() == idx_sym) &
+        (active_fo["XpryDt"] == exp_dt) &
+        (active_fo["OptnTp"].isin(["CE", "PE"]))
+    ].copy()
+    if sub.empty:
+        return None
+    sub["Chg%"] = np.where(sub["PrvsClsgPric"] > 0, ((sub["ClsPric"] - sub["PrvsClsgPric"]) / sub["PrvsClsgPric"]) * 100, 0.0)
+    sub["Is_Writing"] = (sub["Chg%"] < 0) & (sub["ChngInOpnIntrst"] > 0)
+
+    ce_df = sub[sub["OptnTp"] == "CE"].copy()
+    pe_df = sub[sub["OptnTp"] == "PE"].copy()
+    if ce_df.empty or pe_df.empty:
+        return None
+
+    ce_wr = ce_df[ce_df["Is_Writing"]]
+    pe_wr = pe_df[pe_df["Is_Writing"]]
+
+    top_ce = (ce_wr if not ce_wr.empty else ce_df).sort_values("ChngInOpnIntrst", ascending=False).iloc[0]
+    top_pe = (pe_wr if not pe_wr.empty else pe_df).sort_values("ChngInOpnIntrst", ascending=False).iloc[0]
+
+    all_exps = sorted(active_fo[active_fo["TckrSymb"].astype(str).str.strip() == idx_sym]["XpryDt"].unique())
+    ce_fsym = format_fyers_option_symbol(idx_sym, exp_dt, top_ce["StrkPric"], "CE", all_exps)
+    pe_fsym = format_fyers_option_symbol(idx_sym, exp_dt, top_pe["StrkPric"], "PE", all_exps)
+
+    fmt_k = lambda v: int(v) if float(v).is_integer() else round(float(v), 2)
+    return {
+        "idx": idx_sym,
+        "expiry": exp_dt,
+        "ce_strike": fmt_k(top_ce["StrkPric"]),
+        "ce_eod_close": round(float(top_ce["ClsPric"]), 2),
+        "ce_oi_chg": int(top_ce["ChngInOpnIntrst"]),
+        "ce_writing": bool(top_ce["Is_Writing"]),
+        "ce_fsym": ce_fsym,
+        "pe_strike": fmt_k(top_pe["StrkPric"]),
+        "pe_eod_close": round(float(top_pe["ClsPric"]), 2),
+        "pe_oi_chg": int(top_pe["ChngInOpnIntrst"]),
+        "pe_writing": bool(top_pe["Is_Writing"]),
+        "pe_fsym": pe_fsym,
+        "ce_wall": fmt_k(ce_df.loc[ce_df["OpnIntrst"].idxmax(), "StrkPric"]),
+        "pe_wall": fmt_k(pe_df.loc[pe_df["OpnIntrst"].idxmax(), "StrkPric"]),
+    }
+
+def evaluate_index_playbook(trap_info, ce_ltp, pe_ltp, ce_15m_close=None, pe_15m_close=None):
+    """Applies the 4-Quadrant Green Line Playbook + 15m candle filter."""
+    ce_line = trap_info["ce_eod_close"]
+    pe_line = trap_info["pe_eod_close"]
+    ce_above = ce_ltp > ce_line
+    pe_above = pe_ltp > pe_line
+
+    if ce_above and not pe_above:
+        regime = "🟢 BULLISH SQUEEZE (CE Above EOD Line | PE Below EOD Line)"
+        action = "BUY_CE"
+        target_sym = trap_info["ce_fsym"]
+        strike_lbl = f"{trap_info['ce_strike']} CE"
+        eod_line = ce_line
+        live_px = ce_ltp
+        c15_ok = (ce_15m_close is not None and ce_15m_close > ce_line)
+        dist_pct = ((live_px - eod_line) / eod_line * 100) if eod_line > 0 else 0.0
+        entry_zone = f"₹{round(eod_line * 1.02, 2)} – ₹{round(eod_line * 1.12, 2)} (Retest near ₹{eod_line})"
+        stop_loss = round(eod_line * 0.96, 2)
+        target_1 = round(eod_line * 1.30, 2)
+        target_2 = round(eod_line * 1.50, 2)
+    elif pe_above and not ce_above:
+        regime = "🔴 BEARISH BREAKDOWN (PE Above EOD Line | CE Below EOD Line)"
+        action = "BUY_PE"
+        target_sym = trap_info["pe_fsym"]
+        strike_lbl = f"{trap_info['pe_strike']} PE"
+        eod_line = pe_line
+        live_px = pe_ltp
+        c15_ok = (pe_15m_close is not None and pe_15m_close > pe_line)
+        dist_pct = ((live_px - eod_line) / eod_line * 100) if eod_line > 0 else 0.0
+        entry_zone = f"₹{round(eod_line * 1.02, 2)} – ₹{round(eod_line * 1.12, 2)} (Retest near ₹{eod_line})"
+        stop_loss = round(eod_line * 0.96, 2)
+        target_1 = round(eod_line * 1.30, 2)
+        target_2 = round(eod_line * 1.50, 2)
+    elif not ce_above and not pe_above:
+        return {
+            "regime": "🟡 CHOP / THETA DECAY (Both CE & PE Below EOD Line)",
+            "action": "NO_TRADE", "strike_lbl": "—", "target_sym": "",
+            "eod_line": 0.0, "live_px": 0.0, "dist_pct": 0.0,
+            "c15_ok": False, "entry_zone": "Sit Out — Option Sellers Winning",
+            "stop_loss": 0.0, "target_1": 0.0, "target_2": 0.0, "chase_guard": False
+        }
+    else:
+        return {
+            "regime": "⚠️ HIGH VOLATILITY EXPANSION (Both CE & PE Above EOD Line)",
+            "action": "NO_TRADE", "strike_lbl": "—", "target_sym": "",
+            "eod_line": 0.0, "live_px": 0.0, "dist_pct": 0.0,
+            "c15_ok": False, "entry_zone": "Avoid — Dual IV Spike",
+            "stop_loss": 0.0, "target_1": 0.0, "target_2": 0.0, "chase_guard": False
+        }
+
+    chase_guard = dist_pct > 35.0
+    return {
+        "regime": regime,
+        "action": action,
+        "strike_lbl": strike_lbl,
+        "target_sym": target_sym,
+        "eod_line": eod_line,
+        "live_px": round(live_px, 2),
+        "dist_pct": round(dist_pct, 2),
+        "c15_ok": c15_ok,
+        "entry_zone": entry_zone,
+        "stop_loss": stop_loss,
+        "target_1": target_1,
+        "target_2": target_2,
+        "chase_guard": chase_guard
+    }
+
 c1, c2, c3 = st.columns(3)
 bse_files = c1.file_uploader("1. Upload BSE Bhavcopy (.csv/.zip)", type=["csv", "zip"], accept_multiple_files=True)
 nse_files = c2.file_uploader("2. Upload NSE Bhavcopy Equity & F&O (.csv/.zip)", type=["csv", "zip"], accept_multiple_files=True)
@@ -528,6 +674,157 @@ if bse_files or nse_files:
                             cols_c = ["TckrSymb", "Strk_Int", "OptnTp", "ClsPric", "Chg%", "TtlTradgVol", "Cr", "OpnIntrst", "ChngInOpnIntrst", "Activity"]
                             ren_c = {"TckrSymb": "Index", "Strk_Int": "Strike", "OptnTp": "Type", "ClsPric": "Close", "TtlTradgVol": "Volume", "OpnIntrst": "OI", "ChngInOpnIntrst": "OI_Chg"}
                             st.dataframe(sub_chain[cols_c].rename(columns=ren_c), use_container_width=True, hide_index=True)
+                    
+                    # ==========================================================
+                    # AUTOMATED INDEX EOD TRAP PLAYBOOK & FYERS EXECUTION ENGINE
+                    # ==========================================================
+                    st.divider()
+                    st.subheader(f"🤖 Automated Index EOD Trap Playbook & Live Execution ({sel_idx} | {near_exp_i})")
+
+                    trap_data = extract_index_eod_traps(active_fo, sel_idx, near_exp_i)
+                    if trap_data:
+                        t_c1, t_c2, t_c3, t_c4 = st.columns(4)
+                        t_c1.metric(
+                            "Top CE Seller Trap",
+                            f"{trap_data['ce_strike']} CE @ ₹{trap_data['ce_eod_close']}",
+                            f"OI Chg: {trap_data['ce_oi_chg']:+,}"
+                        )
+                        t_c2.metric(
+                            "Top PE Seller Trap",
+                            f"{trap_data['pe_strike']} PE @ ₹{trap_data['pe_eod_close']}",
+                            f"OI Chg: {trap_data['pe_oi_chg']:+,}"
+                        )
+                        t_c3.metric("Major PE Floor Wall", f"{trap_data['pe_wall']} PE")
+                        t_c4.metric("Major CE Ceiling Wall", f"{trap_data['ce_wall']} CE")
+
+                        with st.expander("⚙️ Configure Live Evaluation & Auto-Execution Settings", expanded=True):
+                            ec1, ec2, ec3, ec4 = st.columns(4)
+                            exec_mode = ec1.selectbox(
+                                "Execution Mode",
+                                ["🧪 Paper / Signal Only", "🚀 Live Fyers Order (INTRADAY)"],
+                                key=f"idx_exec_mode_{sel_idx}_{dt}"
+                            )
+                            lot_mult = ec2.number_input(
+                                f"Lots (1 Lot = {INDEX_LOT_SIZES.get(sel_idx, 50)} Qty)",
+                                min_value=1, max_value=50, value=1, step=1,
+                                key=f"idx_lots_{sel_idx}_{dt}"
+                            )
+                            req_15m = ec3.checkbox(
+                                "Require 15m Candle Close > EOD Line",
+                                value=True,
+                                key=f"idx_req15m_{sel_idx}_{dt}"
+                            )
+                            auto_fire = ec4.checkbox(
+                                "⚡ Auto-Fire Order on Trigger (1x/day)",
+                                value=False,
+                                key=f"idx_autofire_{sel_idx}_{dt}"
+                            )
+
+                            man_c1, man_c2, man_c3 = st.columns([1.5, 1.5, 2])
+                            manual_ce_ltp = man_c1.number_input(
+                                f"Manual/Fallback {trap_data['ce_strike']} CE LTP (₹)",
+                                min_value=0.0, value=0.0, step=1.0,
+                                key=f"man_ce_{sel_idx}_{dt}"
+                            )
+                            manual_pe_ltp = man_c2.number_input(
+                                f"Manual/Fallback {trap_data['pe_strike']} PE LTP (₹)",
+                                min_value=0.0, value=0.0, step=1.0,
+                                key=f"man_pe_{sel_idx}_{dt}"
+                            )
+                            run_eval = man_c3.button(
+                                f"🔍 Evaluate Live {sel_idx} Setup Now",
+                                key=f"eval_idx_btn_{sel_idx}_{dt}"
+                            )
+                            auto_poll_idx = man_c3.checkbox(
+                                "⏱️ Auto-Poll Every 15s",
+                                value=False,
+                                key=f"poll_idx_{sel_idx}_{dt}"
+                            )
+
+                        if run_eval or auto_poll_idx or manual_ce_ltp > 0 or manual_pe_ltp > 0:
+                            ce_live, pe_live = manual_ce_ltp, manual_pe_ltp
+                            ce_15m_c, pe_15m_c = None, None
+                            fetch_note = "Using Manual LTP Inputs"
+
+                            fy_cid_idx = st.session_state.get("fyers_client_id", "")
+                            fy_tok_idx = st.session_state.get("fyers_access_token", "")
+
+                            if fy_cid_idx and fy_tok_idx:
+                                try:
+                                    from fyers_apiv3 import fyersModel
+                                    from datetime import datetime
+                                    import pytz, time
+
+                                    fy_obj = fyersModel.FyersModel(
+                                        client_id=fy_cid_idx.strip(), is_async=False,
+                                        token=fy_tok_idx.strip(), log_path=""
+                                    )
+                                    ist_t = datetime.now(pytz.timezone("Asia/Kolkata"))
+                                    today_d = ist_t.strftime("%Y-%m-%d")
+
+                                    q_opt = fy_obj.quotes({"symbols": f"{trap_data['ce_fsym']},{trap_data['pe_fsym']}"})
+                                    if q_opt.get("s") == "ok":
+                                        q_map = {item.get("n"): float(item.get("v", {}).get("lp", 0.0)) for item in q_opt.get("d", [])}
+                                        if q_map.get(trap_data["ce_fsym"], 0.0) > 0:
+                                            ce_live = q_map[trap_data["ce_fsym"]]
+                                        if q_map.get(trap_data["pe_fsym"], 0.0) > 0:
+                                            pe_live = q_map[trap_data["pe_fsym"]]
+                                        fetch_note = f"Live Fyers Feed @ {ist_t.strftime('%H:%M:%S')} IST"
+
+                                    # Fetch latest completed 15m candle closes for confirmation
+                                    for opt_key, fsym_opt in [("CE", trap_data["ce_fsym"]), ("PE", trap_data["pe_fsym"])]:
+                                        h_opt = fy_obj.history({
+                                            "symbol": fsym_opt, "resolution": "15", "date_format": "1",
+                                            "range_from": today_d, "range_to": today_d, "cont_flag": "1"
+                                        })
+                                        c_list = h_opt.get("candles", [])
+                                        if len(c_list) >= 2:
+                                            last_closed = float(c_list[-2][4])
+                                        elif len(c_list) == 1:
+                                            last_closed = float(c_list[-1][4])
+                                        else:
+                                            last_closed = None
+                                        if opt_key == "CE":
+                                            ce_15m_c = last_closed
+                                        else:
+                                            pe_15m_c = last_closed
+                                except Exception as ex:
+                                    st.warning(f"Fyers Live Option Fetch Note: {ex}")
+
+                            if ce_live > 0 and pe_live > 0:
+                                plan = evaluate_index_playbook(trap_data, ce_live, pe_live, ce_15m_c, pe_15m_c)
+                                st.caption(f"📡 Data Source: {fetch_note} | Symbols: `{trap_data['ce_fsym']}` & `{trap_data['pe_fsym']}`")
+
+                                if plan["action"] == "NO_TRADE":
+                                    st.warning(f"**Verdict:** {plan['regime']} — **{plan['entry_zone']}**")
+                                else:
+                                    st.success(f"**Verdict:** {plan['regime']}")
+                                    res_df = pd.DataFrame([{
+                                        "Index": sel_idx,
+                                        "Action": f"BUY {plan['strike_lbl']}",
+                                        "Fyers_Symbol": plan["target_sym"],
+                                        "EOD_Green_Line": f"₹{plan['eod_line']}",
+                                        "Live_LTP": f"₹{plan['live_px']} ({plan['dist_pct']:+.1f}%)",
+                                        "15m_Close_Confirm": "✅ Confirmed" if plan["c15_ok"] else "⏳ Waiting 15m Close",
+                                        "Ideal_Entry_Zone": plan["entry_zone"],
+                                        "Hard_Stop_Loss": f"₹{plan['stop_loss']}",
+                                        "Target_1 / Target_2": f"₹{plan['target_1']} / ₹{plan['target_2']}"
+                                    }])
+                                    st.dataframe(res_df, use_container_width=True, hide_index=True)
+
+                                    if plan["chase_guard"]:
+                                        st.warning(f"⚠️ Anti-Chase Guard Active: Option is already {plan['dist_pct']:.1f}% above its EOD green line. Wait for a dip toward {plan['entry_zone']} before entering.")
+
+                                    qty_total = int(lot_mult * INDEX_LOT_SIZES.get(sel_idx, 50))
+                                    cond_15m_pass = (not req_15m) or plan["c15_ok"]
+                                    order_lock_key = f"executed_{sel_idx}_{near_exp_i}_{plan['target_sym']}_{dt}"
+
+                                    def execute_fyers_option_order():
+                                        if st.session_state.get(order_lock_key, False):
+                                            st.info(f"🔒 Order already placed today for {plan['target_sym']}. Duplicate order blocked.")
+                                            return
+                                        if exec_mode.startswith("🧪"):
+                                            st.session_state[order_lock_key] = True
 
                     st.divider()
                     st.subheader(f"🏦 Institutional Turnover & OI Activity in Index Strikes ({dt})")
