@@ -817,8 +817,6 @@ if bse_files or nse_files:
                                         c_list = h_opt.get("candles", [])
                                         if len(c_list) >= 2:
                                             last_closed = float(c_list[-2][4])
-                                        elif len(c_list) == 1:
-                                            last_closed = float(c_list[-1][4])
                                         else:
                                             last_closed = None
                                         if opt_key == "CE":
