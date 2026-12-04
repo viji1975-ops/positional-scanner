@@ -367,7 +367,9 @@ INDEX_LOT_SIZES = {
     "BANKNIFTY": 30,
     "FINNIFTY": 65,
     "MIDCPNIFTY": 120,
-    "NIFTYNXT50": 25
+    "NIFTYNXT50": 25,
+    "SENSEX": 20,
+    "BANKEX": 30
 }
 
 INDEX_SPOT_FYERS = {
@@ -375,11 +377,14 @@ INDEX_SPOT_FYERS = {
     "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
     "FINNIFTY": "NSE:FINNIFTY-INDEX",
     "MIDCPNIFTY": "NSE:MIDCPNIFTY-INDEX",
-    "NIFTYNXT50": "NSE:NIFTYNXT50-INDEX"
+    "NIFTYNXT50": "NSE:NIFTYNXT50-INDEX",
+    "SENSEX": "BSE:SENSEX-INDEX",
+    "BANKEX": "BSE:BANKEX-INDEX"
 }
 
 def format_fyers_option_symbol(sym, expiry_str, strike, opt_tp, all_expiries_for_sym):
-    """Builds NSE Fyers option symbol (auto-detects Monthly YYMMM vs Weekly YYMDD)."""
+    """Builds NSE or BSE Fyers option symbol (auto-detects BSE for SENSEX/BANKEX & Monthly vs Weekly)."""
+    exch = "BSE" if sym in ("SENSEX", "BANKEX") else "NSE"
     dt_exp = pd.to_datetime(expiry_str)
     yy = dt_exp.strftime("%y")
     k_str = str(int(strike)) if float(strike).is_integer() else str(round(float(strike), 2))
@@ -387,10 +392,10 @@ def format_fyers_option_symbol(sym, expiry_str, strike, opt_tp, all_expiries_for
     is_monthly = (expiry_str == max(same_ym)) if same_ym else True
     if is_monthly:
         mmm = dt_exp.strftime("%b").upper()
-        return f"NSE:{sym}{yy}{mmm}{k_str}{opt_tp}"
+        return f"{exch}:{sym}{yy}{mmm}{k_str}{opt_tp}"
     m_code = {10: "O", 11: "N", 12: "D"}.get(dt_exp.month, str(dt_exp.month))
     dd = dt_exp.strftime("%d")
-    return f"NSE:{sym}{yy}{m_code}{dd}{k_str}{opt_tp}"
+    return f"{exch}:{sym}{yy}{m_code}{dd}{k_str}{opt_tp}"
 
 def extract_index_eod_traps(active_fo, idx_sym, exp_dt, spot_px=None, allowed_strikes=None, scope_mode="selected"):
     """Finds top trapped CE & PE Option Writing strikes using either Selected Strikes or ATM Zone (±1.5%)."""
