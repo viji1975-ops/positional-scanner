@@ -560,8 +560,23 @@ def evaluate_index_playbook(trap_info, ce_ltp, pe_ltp, ce_15m_close=None, pe_15m
 # ==============================================================================
 # TOP 8 F&O STOCKS EOD TRAP RANKER & BATCH SCANNER HELPERS
 # ==============================================================================
-def rank_top_fo_stocks(active_fo, top_n=8):
-    """Filters ~200 F&O stocks down to the Top N highest-conviction EOD seller traps."""
+def rank_top_fo_stocks(active_fo, top_n=8, eq_ref_df=None):
+    """Filters ~200 F&O stocks down to the Top N highest-conviction ATM/near-OTM seller traps."""
+    if active_fo is None or active_fo.empty:
+        return pd.DataFrame(), {}
+
+    # Build Spot lookup from Stock Futures (STF) first, then Equity Cash (eq_ref_df)
+    spot_lookup = {}
+    stf = active_fo[active_fo["FinInstrmTp"] == "STF"].copy()
+    if not stf.empty:
+        stf["Sym"] = stf["TckrSymb"].astype(str).str.strip()
+        near_f = stf.sort_values("XpryDt").groupby("Sym", as_index=False).first()
+        spot_lookup.update(dict(zip(near_f["Sym"], near_f["ClsPric"].astype(float))))
+    if eq_ref_df is not None and not eq_ref_df.empty and "TckrSymb" in eq_ref_df.columns:
+        eq_tmp = eq_ref_df.copy()
+        eq_tmp["Sym"] = eq_tmp["TckrSymb"].astype(str).str.strip()
+        spot_lookup.update(dict(zip(eq_tmp["Sym"], eq_tmp["ClsPric"].astype(float))))
+
     sto = active_fo[
         (active_fo["FinInstrmTp"] == "STO") &
         (active_fo["OptnTp"].isin(["CE", "PE"]))
@@ -572,6 +587,74 @@ def rank_top_fo_stocks(active_fo, top_n=8):
     sto["Sym"] = sto["TckrSymb"].astype(str).str.strip()
     sto["Chg%"] = np.where(sto["PrvsClsgPric"] > 0, ((sto["ClsPric"] - sto["PrvsClsgPric"]) / sto["PrvsClsgPric"]) * 100, 0.0)
     sto["Is_Writing"] = (sto["Chg%"] < 0) & (sto["ChngInOpnIntrst"] > 0)
+
+    near_exps = sto.groupby("Sym")["XpryDt"].min().reset_index().rename(columns={"XpryDt": "NearExp"})
+    sto = sto.merge(near_exps, on="Sym")
+    sto = sto[sto["XpryDt"] == sto["NearExp"]].copy()
+
+    # Map true Spot price & filter strictly to ATM / near-OTM (±4% of Spot)
+    sto["True_Spot"] = sto["Sym"].map(spot_lookup).fillna(sto.get("UndrlygPric", 0.0)).astype(float)
+    sto = sto[(sto["True_Spot"] > 0) & (sto["StrkPric"] >= sto["True_Spot"] * 0.96) & (sto["StrkPric"] <= sto["True_Spot"] * 1.04)].copy()
+
+    lot_col = next((c for c in ["NewBrdLotQty", "BrdLotQty", "MinLotQty"] if c in sto.columns), None)
+
+    rows = []
+    trap_map = {}
+    for sym, grp in sto.groupby("Sym"):
+        tot_val_cr = grp["TtlTrfVal"].sum() / 1e7 if "TtlTrfVal" in grp.columns else 0.0
+        net_otm_oi_chg = int(grp["ChngInOpnIntrst"].sum())
+        if net_otm_oi_chg <= 0:
+            continue
+
+        ce_g = grp[grp["OptnTp"] == "CE"]
+        pe_g = grp[grp["OptnTp"] == "PE"]
+        if ce_g.empty or pe_g.empty:
+            continue
+
+        ce_wr = ce_g[ce_g["Is_Writing"]]
+        pe_wr = pe_g[pe_g["Is_Writing"]]
+        top_ce = (ce_wr if not ce_wr.empty else ce_g).sort_values("ChngInOpnIntrst", ascending=False).iloc[0]
+        top_pe = (pe_wr if not pe_wr.empty else pe_g).sort_values("ChngInOpnIntrst", ascending=False).iloc[0]
+
+        lot_qty = int(top_ce[lot_col]) if (lot_col and pd.notna(top_ce[lot_col]) and int(top_ce[lot_col]) > 0) else 500
+        exp_str = str(top_ce["NearExp"])
+        all_exps = sorted(active_fo[active_fo["TckrSymb"].astype(str).str.strip() == sym]["XpryDt"].unique())
+        ce_fsym = format_fyers_option_symbol(sym, exp_str, top_ce["StrkPric"], "CE", all_exps)
+        pe_fsym = format_fyers_option_symbol(sym, exp_str, top_pe["StrkPric"], "PE", all_exps)
+
+        fmt_k = lambda v: int(v) if float(v).is_integer() else round(float(v), 2)
+        spot_v = round(float(top_ce["True_Spot"]), 2)
+        score = round((tot_val_cr * 0.4) + (net_otm_oi_chg / max(lot_qty, 1)) * 0.6, 1)
+
+        rows.append({
+            "Stock": sym,
+            "Expiry": exp_str,
+            "Spot": spot_v,
+            "Lot_Size": lot_qty,
+            "Turnover_Cr": round(tot_val_cr, 1),
+            "Net_ATM_OI_Chg": net_otm_oi_chg,
+            "CE_Trap_Strike": f"{fmt_k(top_ce['StrkPric'])} CE @ ₹{round(float(top_ce['ClsPric']), 2)}",
+            "PE_Trap_Strike": f"{fmt_k(top_pe['StrkPric'])} PE @ ₹{round(float(top_pe['ClsPric']), 2)}",
+            "Score": score
+        })
+        trap_map[sym] = {
+            "idx": sym,
+            "expiry": exp_str,
+            "lot_size": lot_qty,
+            "ce_strike": fmt_k(top_ce["StrkPric"]),
+            "ce_eod_close": round(float(top_ce["ClsPric"]), 2),
+            "ce_oi_chg": int(top_ce["ChngInOpnIntrst"]),
+            "ce_fsym": ce_fsym,
+            "pe_strike": fmt_k(top_pe["StrkPric"]),
+            "pe_eod_close": round(float(top_pe["ClsPric"]), 2),
+            "pe_oi_chg": int(top_pe["ChngInOpnIntrst"]),
+            "pe_fsym": pe_fsym,
+        }
+
+    if not rows:
+        return pd.DataFrame(), {}
+    ranked_df = pd.DataFrame(rows).sort_values(["Turnover_Cr", "Score"], ascending=False).head(top_n).reset_index(drop=True)
+    return ranked_df, trap_map
 
     # Pick near-month expiry per stock
     near_exps = sto.groupby("Sym")["XpryDt"].min().reset_index().rename(columns={"XpryDt": "NearExp"})
@@ -1596,7 +1679,9 @@ if bse_files or nse_files:
     st.divider()
     st.subheader(f"🏆 Top 8 F&O Stock Seller Traps & Live Batch Scanner ({dt})")
     _fo_src = day_fo if "day_fo" in locals() and not day_fo.empty else (fo_df[fo_df["TradDt"] == dt] if "fo_df" in locals() and not fo_df.empty else pd.DataFrame())
-    top_stocks_df, stock_trap_map = rank_top_fo_stocks(_fo_src, top_n=8)
+    _eq_src = day_eq if "day_eq" in locals() and not day_eq.empty else (eq_df[eq_df["TradDt"] == dt] if "eq_df" in locals() and not eq_df.empty else pd.DataFrame())
+    top_stocks_df, stock_trap_map = rank_top_fo_stocks(_fo_src, top_n=8, eq_ref_df=_eq_src)
+
 
     
     if top_stocks_df.empty:
