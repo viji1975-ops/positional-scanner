@@ -597,7 +597,7 @@ if bse_files or nse_files:
                 st.warning("Please upload NSE F&O Bhavcopy files to view Index setups.")
 
         # SEGMENT 2: STOCKS SCANNER
-        else
+        else:
             if not d_fo.empty and "FinInstrmTp" in d_fo.columns:
                 futs = d_fo[d_fo["FinInstrmTp"] == "STF"].groupby("TckrSymb", as_index=False)["ChngInOpnIntrst"].sum()
                 d_eq = d_eq.merge(futs, left_on="Sym", right_on="TckrSymb", how="left")
