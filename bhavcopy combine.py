@@ -718,7 +718,7 @@ if bse_files or nse_files:
                         scope_mode=scope_code
                     )
 
-                    trap_data = extract_index_eod_traps(active_fo, sel_idx, near_exp_i)
+                    trap_data = extract_index_eod_traps(active_fo, sel_idx, near_exp_i, spot_px=spot_val, allowed_strikes=picked_strikes, scope_mode=scope_code)
                     if trap_data:
                         t_c1, t_c2, t_c3, t_c4 = st.columns(4)
                         t_c1.metric(
