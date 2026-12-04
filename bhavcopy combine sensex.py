@@ -1,0 +1,1480 @@
+import zipfile
+import streamlit as st
+import pandas as pd
+import numpy as np
+
+st.set_page_config(page_title="NSE & BSE Bhavcopy Scanner", layout="wide")
+st.title("📈 NSE + BSE Multi-Day Bhavcopy & Multi-Strike Options Scanner")
+
+with st.sidebar:
+    st.header("🔌 Fyers Broker Settings")
+    fy_client_id = st.text_input("Fyers App ID (Client ID)", value="D2B1MP5NVR-100", key="sb_fy_cid")
+
+    with st.expander("🔑 Generate Today's Fyers Access Token", expanded=True):
+        fy_secret = st.text_input("Fyers Secret ID", type="password", key="sb_fy_sec")
+        fy_redirect = st.text_input("Redirect URI", value="https://127.0.0.1", key="sb_fy_red")
+
+        if fy_client_id and fy_secret and fy_redirect:
+            try:
+                from fyers_apiv3 import fyersModel
+                from urllib.parse import urlparse, parse_qs
+
+                session_fy = fyersModel.SessionModel(
+                    client_id=fy_client_id.strip(),
+                    secret_key=fy_secret.strip(),
+                    redirect_uri=fy_redirect.strip(),
+                    response_type="code",
+                    grant_type="authorization_code"
+                )
+                auth_url = session_fy.generate_authcode()
+                st.markdown(f"**1.** [Click here to Login to Fyers]({auth_url})")
+                redir_input = st.text_input("2. Paste full redirected URL here:", key="sb_fy_url")
+
+                if st.button("Generate Access Token", key="sb_fy_gen_btn"):
+                    if "auth_code=" in redir_input:
+                        parsed = parse_qs(urlparse(redir_input.strip()).query)
+                        auth_code = parsed.get("auth_code", [None])[0]
+                    else:
+                        auth_code = redir_input.strip()
+
+                    if auth_code:
+                        session_fy.set_token(auth_code)
+                        tok_resp = session_fy.generate_token()
+                        if tok_resp.get("s") == "ok" and "access_token" in tok_resp:
+                            st.session_state["fyers_access_token"] = tok_resp["access_token"]
+                            st.session_state["fyers_client_id"] = fy_client_id.strip()
+                            st.success("✅ Token Generated & Saved!")
+                        else:
+                            st.error(f"Token Error: {tok_resp}")
+                    else:
+                        st.warning("Could not extract auth_code from the pasted URL.")
+            except Exception as e:
+                st.error(f"Fyers SDK Error: {e}")
+
+    manual_tok = st.text_input(
+        "Or Paste Access Token Directly",
+        value=st.session_state.get("fyers_access_token", ""),
+        type="password",
+        key="sb_fy_manual_tok"
+    )
+    if manual_tok:
+        st.session_state["fyers_access_token"] = manual_tok.strip()
+        st.session_state["fyers_client_id"] = fy_client_id.strip()
+
+
+SECTORS = {
+    "HDFCBANK": "Banking & Finance", "ICICIBANK": "Banking & Finance", "SBIN": "Banking & Finance",
+    "KOTAKBANK": "Banking & Finance", "AXISBANK": "Banking & Finance", "INDUSINDBK": "Banking & Finance",
+    "BANKBARODA": "Banking & Finance", "PNB": "Banking & Finance", "CANBK": "Banking & Finance",
+    "UNIONBANK": "Banking & Finance", "INDIANB": "Banking & Finance", "BANKINDIA": "Banking & Finance",
+    "FEDERALBNK": "Banking & Finance", "IDFCFIRSTB": "Banking & Finance", "BANDHANBNK": "Banking & Finance",
+    "AUBANK": "Banking & Finance", "RBLBANK": "Banking & Finance", "BAJFINANCE": "Banking & Finance",
+    "BAJAJFINSV": "Banking & Finance", "JIOFIN": "Banking & Finance", "CHOLAFIN": "Banking & Finance",
+    "SHRIRAMFIN": "Banking & Finance", "MUTHOOTFIN": "Banking & Finance", "MANAPPURAM": "Banking & Finance",
+    "PFC": "Banking & Finance", "RECLTD": "Banking & Finance", "IREDA": "Banking & Finance",
+    "IRFC": "Banking & Finance", "SBILIFE": "Banking & Finance", "HDFCLIFE": "Banking & Finance",
+    "ICICIPRULI": "Banking & Finance", "ICICIGI": "Banking & Finance", "SBICARD": "Banking & Finance",
+    "ABCAPITAL": "Banking & Finance", "LTF": "Banking & Finance", "M&MFIN": "Banking & Finance",
+    "LICHSGFIN": "Banking & Finance", "CANFINHOME": "Banking & Finance", "POONAWALLA": "Banking & Finance",
+    "PEL": "Banking & Finance", "BSE": "Banking & Finance", "MCX": "Banking & Finance",
+    "CDSL": "Banking & Finance", "ANGELONE": "Banking & Finance", "CAMS": "Banking & Finance",
+    "HDFCAMC": "Banking & Finance", "NAM-INDIA": "Banking & Finance", "MFSL": "Banking & Finance",
+    "TCS": "IT & Tech", "INFY": "IT & Tech", "HCLTECH": "IT & Tech", "WIPRO": "IT & Tech",
+    "TECHM": "IT & Tech", "LTIM": "IT & Tech", "PERSISTENT": "IT & Tech", "COFORGE": "IT & Tech",
+    "MPHASIS": "IT & Tech", "KPITTECH": "IT & Tech", "LTTS": "IT & Tech", "TATAELXSI": "IT & Tech",
+    "OFSS": "IT & Tech", "CYIENT": "IT & Tech", "BSOFT": "IT & Tech", "SONATSOFTW": "IT & Tech",
+    "NAUKRI": "IT & Tech", "ZOMATO": "IT & Tech", "ETERNAL": "IT & Tech", "SWIGGY": "IT & Tech",
+    "PAYTM": "IT & Tech", "POLICYBZR": "IT & Tech", "DELHIVERY": "IT & Tech", "NYKAA": "IT & Tech",
+    "RELIANCE": "Energy & Power", "ONGC": "Energy & Power", "NTPC": "Energy & Power",
+    "POWERGRID": "Energy & Power", "COALINDIA": "Energy & Power", "BPCL": "Energy & Power",
+    "IOC": "Energy & Power", "HINDPETRO": "Energy & Power", "GAIL": "Energy & Power",
+    "PETRONET": "Energy & Power", "IGL": "Energy & Power", "MGL": "Energy & Power",
+    "GUJGASLTD": "Energy & Power", "TATAPOWER": "Energy & Power", "ADANIPOWER": "Energy & Power",
+    "ADANIGREEN": "Energy & Power", "ADANIENSOL": "Energy & Power", "JSWENERGY": "Energy & Power",
+    "NHPC": "Energy & Power", "SJVN": "Energy & Power", "TORNTPOWER": "Energy & Power",
+    "CESC": "Energy & Power", "IEX": "Energy & Power", "OIL": "Energy & Power",
+    "MARUTI": "Auto & Ancillaries", "TATAMOTORS": "Auto & Ancillaries", "M&M": "Auto & Ancillaries",
+    "BAJAJ-AUTO": "Auto & Ancillaries", "EICHERMOT": "Auto & Ancillaries", "HEROMOTOCO": "Auto & Ancillaries",
+    "TVSMOTOR": "Auto & Ancillaries", "ASHOKLEY": "Auto & Ancillaries", "ESCORTS": "Auto & Ancillaries",
+    "BHARATFORG": "Auto & Ancillaries", "MOTHERSON": "Auto & Ancillaries", "BOSCHLTD": "Auto & Ancillaries",
+    "MRF": "Auto & Ancillaries", "BALKRISIND": "Auto & Ancillaries", "APOLLOTYRE": "Auto & Ancillaries",
+    "EXIDEIND": "Auto & Ancillaries", "ARE&M": "Auto & Ancillaries", "SONACOMS": "Auto & Ancillaries",
+    "TIINDIA": "Auto & Ancillaries", "UNOMINDA": "Auto & Ancillaries", "SUNDRMFAST": "Auto & Ancillaries",
+    "FORCEMOT": "Auto & Ancillaries",
+    "SUNPHARMA": "Pharma & Healthcare", "CIPLA": "Pharma & Healthcare", "DRREDDY": "Pharma & Healthcare",
+    "DIVISLAB": "Pharma & Healthcare", "APOLLOHOSP": "Pharma & Healthcare", "LUPIN": "Pharma & Healthcare",
+    "AUROPHARMA": "Pharma & Healthcare", "TORNTPHARM": "Pharma & Healthcare", "ZYDUSLIFE": "Pharma & Healthcare",
+    "ALKEM": "Pharma & Healthcare", "BIOCON": "Pharma & Healthcare", "MAXHEALTH": "Pharma & Healthcare",
+    "FORTIS": "Pharma & Healthcare", "MANKIND": "Pharma & Healthcare", "GLENMARK": "Pharma & Healthcare",
+    "IPCALAB": "Pharma & Healthcare", "LAURUSLABS": "Pharma & Healthcare", "GRANULES": "Pharma & Healthcare",
+    "SYNGENE": "Pharma & Healthcare", "LALPATHLAB": "Pharma & Healthcare", "METROPOLIS": "Pharma & Healthcare",
+    "HINDUNILVR": "FMCG & Retail", "ITC": "FMCG & Retail", "NESTLEIND": "FMCG & Retail",
+    "BRITANNIA": "FMCG & Retail", "TATACONSUM": "FMCG & Retail", "GODREJCP": "FMCG & Retail",
+    "DABUR": "FMCG & Retail", "MARICO": "FMCG & Retail", "VBL": "FMCG & Retail",
+    "COLPAL": "FMCG & Retail", "UNITDSPR": "FMCG & Retail", "UBL": "FMCG & Retail",
+    "JUBLFOOD": "FMCG & Retail", "DEVYANI": "FMCG & Retail", "WESTLIFE": "FMCG & Retail",
+    "DMART": "FMCG & Retail", "TRENT": "FMCG & Retail", "ABFRL": "FMCG & Retail",
+    "PAGEIND": "FMCG & Retail", "BATAINDIA": "FMCG & Retail", "TITAN": "FMCG & Retail",
+    "KALYANKJIL": "FMCG & Retail", "INDHOTEL": "FMCG & Retail",
+    "TATASTEEL": "Metals & Chemicals", "JSWSTEEL": "Metals & Chemicals", "HINDALCO": "Metals & Chemicals",
+    "VEDL": "Metals & Chemicals", "JINDALSTEL": "Metals & Chemicals", "NMDC": "Metals & Chemicals",
+    "SAIL": "Metals & Chemicals", "NATIONALUM": "Metals & Chemicals", "HINDZINC": "Metals & Chemicals",
+    "HINDCOPPER": "Metals & Chemicals", "APLAPOLLO": "Metals & Chemicals", "JSL": "Metals & Chemicals",
+    "PIDILITIND": "Metals & Chemicals", "SRF": "Metals & Chemicals", "PIIND": "Metals & Chemicals",
+    "UPL": "Metals & Chemicals", "DEEPAKNTR": "Metals & Chemicals", "NAVINFLUOR": "Metals & Chemicals",
+    "TATACHEM": "Metals & Chemicals", "AARTIIND": "Metals & Chemicals", "ATUL": "Metals & Chemicals",
+    "CHAMBLFERT": "Metals & Chemicals", "COROMANDEL": "Metals & Chemicals", "GNFC": "Metals & Chemicals",
+    "LT": "Defence, Infra & Cap Goods", "HAL": "Defence, Infra & Cap Goods", "BEL": "Defence, Infra & Cap Goods",
+    "BHEL": "Defence, Infra & Cap Goods", "MAZDOCK": "Defence, Infra & Cap Goods",
+    "COCHINSHIP": "Defence, Infra & Cap Goods", "DATAPATTNS": "Defence, Infra & Cap Goods",
+    "BDL": "Defence, Infra & Cap Goods", "SOLARINDS": "Defence, Infra & Cap Goods",
+    "SIEMENS": "Defence, Infra & Cap Goods", "ABB": "Defence, Infra & Cap Goods",
+    "CUMMINSIND": "Defence, Infra & Cap Goods", "CGPOWER": "Defence, Infra & Cap Goods",
+    "THERMAX": "Defence, Infra & Cap Goods", "ASTRAL": "Defence, Infra & Cap Goods",
+    "SUPREMEIND": "Defence, Infra & Cap Goods", "POLYCAB": "Defence, Infra & Cap Goods",
+    "KEI": "Defence, Infra & Cap Goods", "HAVELLS": "Defence, Infra & Cap Goods",
+    "VOLTAS": "Defence, Infra & Cap Goods", "BLUESTARCO": "Defence, Infra & Cap Goods",
+    "AMBER": "Defence, Infra & Cap Goods", "DIXON": "Defence, Infra & Cap Goods",
+    "CROMPTON": "Defence, Infra & Cap Goods", "WHIRLPOOL": "Defence, Infra & Cap Goods",
+    "BHARTIARTL": "Telecom & Media", "INDUSTOWER": "Telecom & Media", "IDEA": "Telecom & Media",
+    "TATACOMM": "Telecom & Media", "HFCL": "Telecom & Media", "ITI": "Telecom & Media",
+    "ZEEL": "Telecom & Media", "SUNTV": "Telecom & Media", "PVRINOX": "Telecom & Media"
+}
+
+KEEP = [
+    "TradDt", "TckrSymb", "SctySrs", "ISIN", "FinInstrmTp", "XpryDt", "StrkPric", "OptnTp",
+    "OpnPric", "HghPric", "LwPric", "ClsPric", "PrvsClsgPric", "TtlTradgVol", "TtlTrfVal",
+    "OpnIntrst", "ChngInOpnIntrst"
+]
+
+def read_upload(file_obj, name):
+    res = []
+    if name.lower().endswith(".zip"):
+        with zipfile.ZipFile(file_obj) as z:
+            for inner in z.namelist():
+                if inner.lower().endswith(".csv") and not inner.startswith("__MACOSX"):
+                    with z.open(inner) as f:
+                        df = pd.read_csv(f, low_memory=False)
+                        df.columns = df.columns.str.strip()
+                        res.append(df[[c for c in KEEP if c in df.columns]].copy())
+    elif name.lower().endswith(".csv"):
+        df = pd.read_csv(file_obj, low_memory=False)
+        df.columns = df.columns.str.strip()
+        res.append(df[[c for c in KEEP if c in df.columns]].copy())
+    return res
+
+@st.cache_data(show_spinner=False)
+def load_all(bse_blobs, nse_blobs):
+    eq_list, fo_list = [], []
+    for name, raw in bse_blobs:
+        for df in read_upload(pd.io.common.BytesIO(raw), name):
+            df["Src"] = "BSE"
+            if "SctySrs" in df.columns:
+                srs = df["SctySrs"].astype(str).str.strip()
+                df = df[srs.isin(["A", "B", "X", "T", "EQ", "BE"])]
+            eq_list.append(df)
+    for name, raw in nse_blobs:
+        for df in read_upload(pd.io.common.BytesIO(raw), name):
+            has_fo = "OptnTp" in df.columns or (
+                "FinInstrmTp" in df.columns and
+                df["FinInstrmTp"].astype(str).isin(["STF", "STO", "IDF", "IDO"]).any()
+            )
+            if has_fo:
+                if "FinInstrmTp" in df.columns:
+                    df = df[df["FinInstrmTp"].astype(str).isin(["STF", "STO", "IDF", "IDO"])]
+                fo_list.append(df)
+            else:
+                df["Src"] = "NSE"
+                if "SctySrs" in df.columns:
+                    df = df[df["SctySrs"].astype(str).str.strip().isin(["EQ", "BE"])]
+                eq_list.append(df)
+
+    fo_df = pd.concat(fo_list, ignore_index=True) if fo_list else pd.DataFrame()
+    if not fo_df.empty:
+        fo_df["TradDt"] = pd.to_datetime(fo_df["TradDt"], format="mixed").dt.strftime("%Y-%m-%d")
+        fo_df["XpryDt"] = pd.to_datetime(fo_df["XpryDt"], format="mixed").dt.strftime("%Y-%m-%d")
+
+    if eq_list:
+        raw_eq = pd.concat(eq_list, ignore_index=True)
+        raw_eq["TradDt"] = pd.to_datetime(raw_eq["TradDt"], format="mixed").dt.strftime("%Y-%m-%d")
+        raw_eq["TckrSymb"] = raw_eq["TckrSymb"].astype(str).str.strip()
+        if "ISIN" in raw_eq.columns and not raw_eq[raw_eq["Src"] == "NSE"].empty:
+            m = raw_eq[raw_eq["Src"] == "NSE"][["ISIN", "TckrSymb"]].drop_duplicates("ISIN")
+            raw_eq["Sym"] = raw_eq["ISIN"].map(dict(zip(m["ISIN"], m["TckrSymb"]))).fillna(raw_eq["TckrSymb"])
+        else:
+            raw_eq["Sym"] = raw_eq["TckrSymb"]
+        eq_df = raw_eq.groupby(["TradDt", "Sym"], as_index=False).agg(
+            High=("HghPric", "max"), Low=("LwPric", "min"), Close=("ClsPric", "first"),
+            Prev=("PrvsClsgPric", "first"), Vol=("TtlTradgVol", "sum"), Val=("TtlTrfVal", "sum"),
+            Exch=("Src", lambda x: "+".join(sorted(set(x))))
+        )
+    elif not fo_df.empty:
+        stf = fo_df[fo_df["FinInstrmTp"] == "STF"].sort_values(["TradDt", "TckrSymb", "XpryDt"]).drop_duplicates(["TradDt", "TckrSymb"])
+        eq_df = pd.DataFrame({
+            "TradDt": stf["TradDt"].values, "Sym": stf["TckrSymb"].astype(str).str.strip().values,
+            "High": stf["HghPric"].values, "Low": stf["LwPric"].values, "Close": stf["ClsPric"].values,
+            "Prev": stf["PrvsClsgPric"].values, "Vol": stf["TtlTradgVol"].values, "Val": stf["TtlTrfVal"].values, "Exch": "NSE-FO"
+        })
+    else:
+        eq_df = pd.DataFrame()
+    return eq_df, fo_df
+
+def get_strikes(day_fo, sym, spot, opt_tp, high_px=None, low_px=None, trade_dt=None):
+    if day_fo.empty:
+        return {
+            "At-The-Money": "Upload F&O", "1-Step Out-Of-The-Money": "Upload F&O",
+            "Highest OI Buildup Strike": "Upload F&O", "OI_Wall": "N/A",
+            "Gamma_Watch": "—", "PCR": np.nan, "Next_Target": np.nan
+        }
+    opts = day_fo[
+        (day_fo["TckrSymb"].astype(str).str.strip() == sym) &
+        (day_fo["OptnTp"].astype(str).str.strip() == opt_tp)
+    ].copy()
+    if opts.empty:
+        return {
+            "At-The-Money": "Non-F&O", "1-Step Out-Of-The-Money": "Non-F&O",
+            "Highest OI Buildup Strike": "Non-F&O", "OI_Wall": "Non-F&O",
+            "Gamma_Watch": "—", "PCR": np.nan, "Next_Target": np.nan
+        }
+
+    valid_exps = opts[opts["XpryDt"] > trade_dt]["XpryDt"] if trade_dt else opts["XpryDt"]
+    exp = valid_exps.min() if not valid_exps.empty else opts["XpryDt"].min()
+    sub = opts[opts["XpryDt"] == exp].sort_values("StrkPric").reset_index(drop=True)
+    all_e = day_fo[(day_fo["TckrSymb"].astype(str).str.strip() == sym) & (day_fo["XpryDt"] == exp)]
+    ce_oi = all_e[all_e["OptnTp"] == "CE"]["OpnIntrst"].sum()
+    pe_oi = all_e[all_e["OptnTp"] == "PE"]["OpnIntrst"].sum()
+    pcr = round(pe_oi / ce_oi, 2) if ce_oi > 0 else np.nan
+
+    atm_i = (sub["StrkPric"] - spot).abs().idxmin()
+    otm_i = min(atm_i + 1, len(sub) - 1) if opt_tp == "CE" else max(atm_i - 1, 0)
+    oi_i = sub["ChngInOpnIntrst"].idxmax()
+    wall_i = sub["OpnIntrst"].idxmax()
+
+    fmt = lambda r: f"{int(r['StrkPric']) if float(r['StrkPric']).is_integer() else r['StrkPric']} {opt_tp} @ ₹{r['ClsPric']:.2f}"
+    raw_wall = float(sub.loc[wall_i, "StrkPric"])
+    wall_strike = int(raw_wall) if raw_wall.is_integer() else raw_wall
+    is_index = sym in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"]
+    gamma_window = 2 if is_index else 4
+    dist_pct = abs(spot - raw_wall) / spot if spot > 0 else 1.0
+    dte = (pd.to_datetime(exp) - pd.to_datetime(trade_dt)).days if trade_dt else 99
+    gamma_flag = f"⚡ Gamma Blast Watch ({dte}d)" if (dte <= gamma_window and dist_pct <= 0.015) else (f"🎯 Near OI Wall ({dist_pct*100:.1f}%)" if dist_pct <= 0.015 else "—")
+    target_px = round((2 * ((high_px + low_px + spot) / 3.0) - (low_px if opt_tp == "CE" else high_px)), 2) if (high_px is not None and low_px is not None) else np.nan
+    return {"At-The-Money": fmt(sub.loc[atm_i]), "1-Step Out-Of-The-Money": fmt(sub.loc[otm_i]), "Highest OI Buildup Strike": f"{fmt(sub.loc[oi_i])} ({int(sub.loc[oi_i]['ChngInOpnIntrst']):+,} OI)", "OI_Wall": f"{wall_strike} {opt_tp}", "Gamma_Watch": gamma_flag, "PCR": pcr, "Next_Target": target_px}
+def scan_option_chain_breakouts(d_fo, d_eq, trade_dt, min_turnover_cr=100.0, top_n=20):
+    if d_fo.empty or "OptnTp" not in d_fo.columns:
+        return pd.DataFrame()
+    sto = d_fo[(d_fo["XpryDt"] > trade_dt) & (d_fo["OptnTp"].isin(["CE", "PE"])) & (d_fo.get("FinInstrmTp", "STO") == "STO")].copy()
+    if sto.empty:
+        return pd.DataFrame()
+    sto["TckrSymb"] = sto["TckrSymb"].astype(str).str.strip()
+    sto["Chg%"] = np.where(sto["PrvsClsgPric"] > 0, ((sto["ClsPric"] - sto["PrvsClsgPric"]) / sto["PrvsClsgPric"]) * 100, 0.0)
+    sto["Cr"] = sto["TtlTrfVal"] / 1e7
+
+    eq_meta = d_eq.set_index("Sym")[["Close", "CLV", "OI_Signal"]].to_dict("index")
+    results = []
+
+    for sym, grp in sto.groupby("TckrSymb"):
+        meta = eq_meta.get(sym)
+        if not meta or meta["Close"] <= 0:
+            continue
+        spot, clv, oi_sig = meta["Close"], meta["CLV"], meta["OI_Signal"]
+
+        near_exp = grp["XpryDt"].min()
+        sub = grp[grp["XpryDt"] == near_exp]
+        strikes = sorted(sub["StrkPric"].unique())
+        if len(strikes) < 3:
+            continue
+        atm_idx = int(np.argmin([abs(s - spot) for s in strikes]))
+        if atm_idx == 0 or atm_idx >= len(strikes) - 1:
+            continue
+        atm_k, otm_ce_k, otm_pe_k = strikes[atm_idx], strikes[atm_idx + 1], strikes[atm_idx - 1]
+        fmt_k = lambda k: int(k) if float(k).is_integer() else round(float(k), 2)
+        get_leg = lambda k, tp: sub[(sub["StrkPric"] == k) & (sub["OptnTp"] == tp)].iloc[0] if not sub[(sub["StrkPric"] == k) & (sub["OptnTp"] == tp)].empty else None
+        atm_ce, otm_ce, atm_pe, otm_pe = get_leg(atm_k, "CE"), get_leg(otm_ce_k, "CE"), get_leg(atm_k, "PE"), get_leg(otm_pe_k, "PE")
+        if any(x is None for x in [atm_ce, otm_ce, atm_pe, otm_pe]):
+            continue
+
+        is_buy = lambda r: (r["Chg%"] > 3.0) and (r["ChngInOpnIntrst"] > 0)
+        is_write = lambda r: (r["Chg%"] < -3.0) and (r["ChngInOpnIntrst"] > 0)
+        is_squeeze = lambda r: (r["Chg%"] > 15.0) and (r["ChngInOpnIntrst"] < 0)
+
+        # Check ATM/OTM Short Covering Squeeze
+        ce_sq_legs = [f"{fmt_k(r['StrkPric'])} CE (+{r['Chg%']:.1f}%)" for r in (atm_ce, otm_ce) if is_squeeze(r)]
+        pe_sq_legs = [f"{fmt_k(r['StrkPric'])} PE (+{r['Chg%']:.1f}%)" for r in (atm_pe, otm_pe) if is_squeeze(r)]
+        ce_sq_badge = f"🔥 CE Squeeze: {', '.join(ce_sq_legs)}" if ce_sq_legs else "-"
+        pe_sq_badge = f"🔥 PE Squeeze: {', '.join(pe_sq_legs)}" if pe_sq_legs else "-"
+
+        if (is_buy(atm_ce) or is_buy(otm_ce) or is_squeeze(atm_ce) or is_squeeze(otm_ce)) and is_write(atm_pe) and clv >= 0.60 and ("Long Buildup" in oi_sig or "Short Covering" in oi_sig):
+            ce_cr = round(float(atm_ce["Cr"] + otm_ce["Cr"]), 2)
+            oi_jump = (otm_ce["ChngInOpnIntrst"] / max(float(otm_ce["OpnIntrst"] - otm_ce["ChngInOpnIntrst"]), 1.0)) * 100
+            if ce_cr >= min_turnover_cr and (oi_jump >= 10.0 or bool(ce_sq_legs)):
+                results.append({"Sym": sym, "Expiry": near_exp, "Spot": round(float(spot), 2), "Bias": "🟢 BULLISH", "Squeeze_Alert": ce_sq_badge, "Support_Wall": fmt_k(atm_k), "Trigger_Level": fmt_k(otm_ce_k), "Recommended_Strike": f"{fmt_k(otm_ce_k)} CE @ ₹{otm_ce['ClsPric']}", "Opt_Turnover_Cr": ce_cr, "OTM_OI_Chg": int(otm_ce["ChngInOpnIntrst"]), "OTM_OI_Jump%": round(float(oi_jump), 1), "Conviction_Score": round(float(ce_cr * 0.1 + max(oi_jump, 0) * 0.5 + (25.0 if ce_sq_legs else 0.0)), 2)})
+
+        if (is_buy(atm_pe) or is_buy(otm_pe) or is_squeeze(atm_pe) or is_squeeze(otm_pe)) and is_write(atm_ce) and clv <= 0.40 and ("Short Buildup" in oi_sig or "Long Unwinding" in oi_sig):
+            pe_cr = round(float(atm_pe["Cr"] + otm_pe["Cr"]), 2)
+            oi_jump = (otm_pe["ChngInOpnIntrst"] / max(float(otm_pe["OpnIntrst"] - otm_pe["ChngInOpnIntrst"]), 1.0)) * 100
+            if pe_cr >= min_turnover_cr and (oi_jump >= 10.0 or bool(pe_sq_legs)):
+                results.append({"Sym": sym, "Expiry": near_exp, "Spot": round(float(spot), 2), "Bias": "🔴 BEARISH", "Squeeze_Alert": pe_sq_badge, "Support_Wall": fmt_k(atm_k), "Trigger_Level": fmt_k(otm_pe_k), "Recommended_Strike": f"{fmt_k(otm_pe_k)} PE @ ₹{otm_pe['ClsPric']}", "Opt_Turnover_Cr": pe_cr, "OTM_OI_Chg": int(otm_pe["ChngInOpnIntrst"]), "OTM_OI_Jump%": round(float(oi_jump), 1), "Conviction_Score": round(float(pe_cr * 0.1 + max(oi_jump, 0) * 0.5 + (25.0 if pe_sq_legs else 0.0)), 2)})
+
+    out = pd.DataFrame(results)
+    if not out.empty:
+        out = out.sort_values("Conviction_Score", ascending=False).head(top_n).reset_index(drop=True)
+    return out
+
+def build_straddle_and_shift(day_fo, prev_fo, sym, spot, trade_dt):
+    opts = day_fo[(day_fo["TckrSymb"].astype(str).str.strip() == sym) & (day_fo["OptnTp"].isin(["CE", "PE"])) & (day_fo["XpryDt"] > trade_dt)].copy()
+    if opts.empty:
+        return None
+    exp = opts["XpryDt"].min()
+    sub = opts[opts["XpryDt"] == exp].copy()
+    ce, pe = sub[sub["OptnTp"] == "CE"].copy(), sub[sub["OptnTp"] == "PE"].copy()
+    if ce.empty or pe.empty:
+        return None
+    all_strikes = sorted(set(ce["StrkPric"]).intersection(set(pe["StrkPric"])))
+    if not all_strikes:
+        return None
+    atm_k = min(all_strikes, key=lambda s: abs(s - spot))
+    ce_atm_row, pe_atm_row = ce[ce["StrkPric"] == atm_k].iloc[0], pe[pe["StrkPric"] == atm_k].iloc[0]
+    straddle_px = round(float(ce_atm_row["ClsPric"] + pe_atm_row["ClsPric"]), 2)
+    prev_straddle = float(ce_atm_row["PrvsClsgPric"] + pe_atm_row["PrvsClsgPric"])
+    straddle_chg_pct = round(((straddle_px - prev_straddle) / prev_straddle) * 100, 2) if prev_straddle > 0 else 0.0
+    exp_move_pct = round((straddle_px / spot) * 100, 2) if spot > 0 else 0.0
+    ce_wall, pe_wall = ce.loc[ce["OpnIntrst"].idxmax(), "StrkPric"], pe.loc[pe["OpnIntrst"].idxmax(), "StrkPric"]
+    fmt_k = lambda k: int(k) if float(k).is_integer() else round(float(k), 2)
+
+    wall_shift, squeeze_alert = "Need 2+ Days", "—"
+    if not prev_fo.empty:
+        p_sub = prev_fo[(prev_fo["TckrSymb"].astype(str).str.strip() == sym) & (prev_fo["XpryDt"] == exp) & (prev_fo["OptnTp"].isin(["CE", "PE"]))]
+        p_ce, p_pe = p_sub[p_sub["OptnTp"] == "CE"], p_sub[p_sub["OptnTp"] == "PE"]
+        if not p_ce.empty and not p_pe.empty:
+            prev_ce_wall, prev_pe_wall = p_ce.loc[p_ce["OpnIntrst"].idxmax(), "StrkPric"], p_pe.loc[p_pe["OpnIntrst"].idxmax(), "StrkPric"]
+            ce_dir = "⬆️" if ce_wall > prev_ce_wall else ("⬇️" if ce_wall < prev_ce_wall else "➡️")
+            pe_dir = "⬆️" if pe_wall > prev_pe_wall else ("⬇️" if pe_wall < prev_pe_wall else "➡️")
+            wall_shift = f"Res {fmt_k(prev_ce_wall)}{ce_dir}{fmt_k(ce_wall)} | Sup {fmt_k(prev_pe_wall)}{pe_dir}{fmt_k(pe_wall)}"
+
+    sub["Opt_Chg%"] = np.where(sub["PrvsClsgPric"] > 0, ((sub["ClsPric"] - sub["PrvsClsgPric"]) / sub["PrvsClsgPric"]) * 100, 0.0)
+    sq = sub[(sub["Opt_Chg%"] >= 15.0) & (sub["ChngInOpnIntrst"] < 0) & (sub["OpnIntrst"] > sub["OpnIntrst"].median())]
+    if not sq.empty:
+        top_sq = sq.sort_values("Opt_Chg%", ascending=False).iloc[0]
+        squeeze_alert = f"🔥 {fmt_k(top_sq['StrkPric'])} {top_sq['OptnTp']} (+{top_sq['Opt_Chg%']:.0f}%, OI {int(top_sq['ChngInOpnIntrst']):,})"
+    return {"Symbol": sym, "Expiry": exp, "Spot": round(float(spot), 2), "ATM_Strike": fmt_k(atm_k), "Straddle_₹": straddle_px, "Straddle_Chg%": straddle_chg_pct, "Expected_Move%": f"±{exp_move_pct}%", "Expected_Range": f"{round(spot - straddle_px, 1)} – {round(spot + straddle_px, 1)}", "OI_Wall_Shift (T-1 → T)": wall_shift, "Writer_Squeeze_Trap": squeeze_alert}
+
+# ==============================================================================
+# AUTOMATED INDEX EOD TRAP & FYERS EXECUTION HELPERS (NON-DESTRUCTIVE ADD-ON)
+# ==============================================================================
+INDEX_LOT_SIZES = {
+    "NIFTY": 75,
+    "BANKNIFTY": 30,
+    "FINNIFTY": 65,
+    "MIDCPNIFTY": 120,
+    "NIFTYNXT50": 25
+}
+
+INDEX_SPOT_FYERS = {
+    "NIFTY": "NSE:NIFTY50-INDEX",
+    "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
+    "FINNIFTY": "NSE:FINNIFTY-INDEX",
+    "MIDCPNIFTY": "NSE:MIDCPNIFTY-INDEX",
+    "NIFTYNXT50": "NSE:NIFTYNXT50-INDEX"
+}
+
+def format_fyers_option_symbol(sym, expiry_str, strike, opt_tp, all_expiries_for_sym):
+    """Builds NSE Fyers option symbol (auto-detects Monthly YYMMM vs Weekly YYMDD)."""
+    dt_exp = pd.to_datetime(expiry_str)
+    yy = dt_exp.strftime("%y")
+    k_str = str(int(strike)) if float(strike).is_integer() else str(round(float(strike), 2))
+    same_ym = [e for e in all_expiries_for_sym if pd.to_datetime(e).strftime("%Y-%m") == dt_exp.strftime("%Y-%m")]
+    is_monthly = (expiry_str == max(same_ym)) if same_ym else True
+    if is_monthly:
+        mmm = dt_exp.strftime("%b").upper()
+        return f"NSE:{sym}{yy}{mmm}{k_str}{opt_tp}"
+    m_code = {10: "O", 11: "N", 12: "D"}.get(dt_exp.month, str(dt_exp.month))
+    dd = dt_exp.strftime("%d")
+    return f"NSE:{sym}{yy}{m_code}{dd}{k_str}{opt_tp}"
+
+def extract_index_eod_traps(active_fo, idx_sym, exp_dt, spot_px=None, allowed_strikes=None, scope_mode="selected"):
+    """Finds top trapped CE & PE Option Writing strikes using either Selected Strikes or ATM Zone (±1.5%)."""
+    sub = active_fo[
+        (active_fo["FinInstrmTp"] == "IDO") &
+        (active_fo["TckrSymb"].astype(str).str.strip() == idx_sym) &
+        (active_fo["XpryDt"] == exp_dt) &
+        (active_fo["OptnTp"].isin(["CE", "PE"]))
+    ].copy()
+    if sub.empty:
+        return None
+
+    sub["Strk_Clean"] = sub["StrkPric"].apply(lambda x: int(x) if float(x).is_integer() else round(float(x), 2))
+    fmt_k = lambda v: int(v) if float(v).is_integer() else round(float(v), 2)
+
+    # Full-chain OI walls for broad structural context
+    ce_all = sub[sub["OptnTp"] == "CE"]
+    pe_all = sub[sub["OptnTp"] == "PE"]
+    if ce_all.empty or pe_all.empty:
+        return None
+    ce_wall_full = fmt_k(ce_all.loc[ce_all["OpnIntrst"].idxmax(), "StrkPric"])
+    pe_wall_full = fmt_k(pe_all.loc[pe_all["OpnIntrst"].idxmax(), "StrkPric"])
+
+    # Apply chosen scope filter (float-safe match against picked_strikes)
+    if scope_mode == "selected" and allowed_strikes:
+        target_ks = [float(x) for x in allowed_strikes]
+        sub_focus = sub[sub["StrkPric"].astype(float).round(2).isin([round(x, 2) for x in target_ks])].copy()
+    elif spot_px and spot_px > 0:
+        sub_focus = sub[(sub["StrkPric"].astype(float) >= float(spot_px) * 0.985) & (sub["StrkPric"].astype(float) <= float(spot_px) * 1.015)].copy()
+    else:
+        sub_focus = sub.copy()
+
+    if sub_focus.empty:
+        sub_focus = sub.copy()
+
+    sub_focus["Chg%"] = np.where(sub_focus["PrvsClsgPric"] > 0, ((sub_focus["ClsPric"] - sub_focus["PrvsClsgPric"]) / sub_focus["PrvsClsgPric"]) * 100, 0.0)
+    sub_focus["Is_Writing"] = (sub_focus["Chg%"] < 0) & (sub_focus["ChngInOpnIntrst"] > 0)
+
+    ce_df = sub_focus[sub_focus["OptnTp"] == "CE"].copy()
+    pe_df = sub_focus[sub_focus["OptnTp"] == "PE"].copy()
+    if ce_df.empty or pe_df.empty:
+        return None
+
+    ce_wr = ce_df[ce_df["Is_Writing"]]
+    pe_wr = pe_df[pe_df["Is_Writing"]]
+
+    top_ce = (ce_wr if not ce_wr.empty else ce_df).sort_values("ChngInOpnIntrst", ascending=False).iloc[0]
+    top_pe = (pe_wr if not pe_wr.empty else pe_df).sort_values("ChngInOpnIntrst", ascending=False).iloc[0]
+
+    all_exps = sorted(active_fo[active_fo["TckrSymb"].astype(str).str.strip() == idx_sym]["XpryDt"].unique())
+    ce_fsym = format_fyers_option_symbol(idx_sym, exp_dt, top_ce["StrkPric"], "CE", all_exps)
+    pe_fsym = format_fyers_option_symbol(idx_sym, exp_dt, top_pe["StrkPric"], "PE", all_exps)
+
+    return {
+        "idx": idx_sym,
+        "expiry": exp_dt,
+        "ce_strike": fmt_k(top_ce["StrkPric"]),
+        "ce_eod_close": round(float(top_ce["ClsPric"]), 2),
+        "ce_oi_chg": int(top_ce["ChngInOpnIntrst"]),
+        "ce_writing": bool(top_ce["Is_Writing"]),
+        "ce_fsym": ce_fsym,
+        "pe_strike": fmt_k(top_pe["StrkPric"]),
+        "pe_eod_close": round(float(top_pe["ClsPric"]), 2),
+        "pe_oi_chg": int(top_pe["ChngInOpnIntrst"]),
+        "pe_writing": bool(top_pe["Is_Writing"]),
+        "pe_fsym": pe_fsym,
+        "ce_wall": ce_wall_full,
+        "pe_wall": pe_wall_full,
+    }
+
+def evaluate_index_playbook(trap_info, ce_ltp, pe_ltp, ce_15m_close=None, pe_15m_close=None):
+    """Applies the 4-Quadrant Green Line Playbook + 15m candle filter."""
+    ce_line = trap_info["ce_eod_close"]
+    pe_line = trap_info["pe_eod_close"]
+    ce_above = ce_ltp > ce_line
+    pe_above = pe_ltp > pe_line
+
+    if ce_above and not pe_above:
+        regime = "🟢 BULLISH SQUEEZE (CE Above EOD Line | PE Below EOD Line)"
+        action = "BUY_CE"
+        target_sym = trap_info["ce_fsym"]
+        strike_lbl = f"{trap_info['ce_strike']} CE"
+        eod_line = ce_line
+        live_px = ce_ltp
+        c15_ok = (ce_15m_close is not None and ce_15m_close > ce_line)
+        dist_pct = ((live_px - eod_line) / eod_line * 100) if eod_line > 0 else 0.0
+        entry_zone = f"₹{round(eod_line * 1.02, 2)} – ₹{round(eod_line * 1.12, 2)} (Retest near ₹{eod_line})"
+        stop_loss = round(eod_line * 0.96, 2)
+        target_1 = round(eod_line * 1.30, 2)
+        target_2 = round(eod_line * 1.50, 2)
+    elif pe_above and not ce_above:
+        regime = "🔴 BEARISH BREAKDOWN (PE Above EOD Line | CE Below EOD Line)"
+        action = "BUY_PE"
+        target_sym = trap_info["pe_fsym"]
+        strike_lbl = f"{trap_info['pe_strike']} PE"
+        eod_line = pe_line
+        live_px = pe_ltp
+        c15_ok = (pe_15m_close is not None and pe_15m_close > pe_line)
+        dist_pct = ((live_px - eod_line) / eod_line * 100) if eod_line > 0 else 0.0
+        entry_zone = f"₹{round(eod_line * 1.02, 2)} – ₹{round(eod_line * 1.12, 2)} (Retest near ₹{eod_line})"
+        stop_loss = round(eod_line * 0.96, 2)
+        target_1 = round(eod_line * 1.30, 2)
+        target_2 = round(eod_line * 1.50, 2)
+    elif not ce_above and not pe_above:
+        return {
+            "regime": "🟡 CHOP / THETA DECAY (Both CE & PE Below EOD Line)",
+            "action": "NO_TRADE", "strike_lbl": "—", "target_sym": "",
+            "eod_line": 0.0, "live_px": 0.0, "dist_pct": 0.0,
+            "c15_ok": False, "entry_zone": "Sit Out — Option Sellers Winning",
+            "stop_loss": 0.0, "target_1": 0.0, "target_2": 0.0, "chase_guard": False
+        }
+    else:
+        return {
+            "regime": "⚠️ HIGH VOLATILITY EXPANSION (Both CE & PE Above EOD Line)",
+            "action": "NO_TRADE", "strike_lbl": "—", "target_sym": "",
+            "eod_line": 0.0, "live_px": 0.0, "dist_pct": 0.0,
+            "c15_ok": False, "entry_zone": "Avoid — Dual IV Spike",
+            "stop_loss": 0.0, "target_1": 0.0, "target_2": 0.0, "chase_guard": False
+        }
+
+    chase_guard = dist_pct > 35.0
+    return {
+        "regime": regime,
+        "action": action,
+        "strike_lbl": strike_lbl,
+        "target_sym": target_sym,
+        "eod_line": eod_line,
+        "live_px": round(live_px, 2),
+        "dist_pct": round(dist_pct, 2),
+        "c15_ok": c15_ok,
+        "entry_zone": entry_zone,
+        "stop_loss": stop_loss,
+        "target_1": target_1,
+        "target_2": target_2,
+        "chase_guard": chase_guard
+    }
+
+c1, c2, c3 = st.columns(3)
+bse_files = c1.file_uploader("1. Upload BSE Bhavcopy (.csv/.zip)", type=["csv", "zip"], accept_multiple_files=True)
+nse_files = c2.file_uploader("2. Upload NSE Bhavcopy Equity & F&O (.csv/.zip)", type=["csv", "zip"], accept_multiple_files=True)
+sec_file = c3.file_uploader("3. Optional Sector CSV", type=["csv"])
+
+sec_map = dict(zip(pd.read_csv(sec_file)["TckrSymb"], pd.read_csv(sec_file)["Sector"])) if sec_file else SECTORS
+
+if bse_files or nse_files:
+    eq_df, fo_df = load_all(
+        tuple((f.name, f.getvalue()) for f in bse_files),
+        tuple((f.name, f.getvalue()) for f in nse_files)
+    )
+    if not eq_df.empty:
+        eq_df = eq_df.sort_values(["Sym", "TradDt"])
+        eq_df["Chg%"] = ((eq_df["Close"] - eq_df["Prev"]) / eq_df["Prev"]) * 100
+        eq_df["Vol_Spike"] = eq_df["Vol"] / eq_df.groupby("Sym")["Vol"].transform(lambda x: x.rolling(5, min_periods=1).mean())
+        eq_df["Cr"] = eq_df["Val"] / 1e7
+        eq_df["CLV"] = np.where((eq_df["High"] - eq_df["Low"]) > 0, (eq_df["Close"] - eq_df["Low"]) / (eq_df["High"] - eq_df["Low"]), 0.5)
+        eq_df["Sector"] = eq_df["Sym"].map(sec_map).fillna("Other / F&O")
+
+        dt = st.selectbox("📅 Select Date", sorted(eq_df["TradDt"].unique(), reverse=True))
+        d_eq = eq_df[eq_df["TradDt"] == dt].copy()
+        d_fo = fo_df[fo_df["TradDt"] == dt].copy() if not fo_df.empty else pd.DataFrame()
+
+        all_dts_sorted = sorted(eq_df["TradDt"].unique())
+        prev_dt = all_dts_sorted[all_dts_sorted.index(dt) - 1] if all_dts_sorted.index(dt) > 0 else None
+        prev_fo = fo_df[fo_df["TradDt"] == prev_dt].copy() if (prev_dt and not fo_df.empty) else pd.DataFrame()
+
+        segment = st.radio(
+            "🧭 Select Market Segment",
+            ["📊 Stocks", "🏛️ Indices (NIFTY / BANKNIFTY / FINNIFTY / MIDCPNIFTY)"],
+            horizontal=True
+        )
+        # SEGMENT 1: INDICES SCANNER
+        if segment.startswith("🏛️ Indices"):
+            st.subheader(f"🏛️ F&O Indices EOD & Weekly Gamma Scanner ({dt})")
+            if not d_fo.empty and "FinInstrmTp" in d_fo.columns:
+                active_fo = d_fo[d_fo["XpryDt"] > dt].copy()
+                idx_futs = active_fo[active_fo["FinInstrmTp"] == "IDF"].copy()
+
+                if not idx_futs.empty:
+                    idx_futs["TckrSymb"] = idx_futs["TckrSymb"].astype(str).str.strip()
+                    near_idx = idx_futs.sort_values(["TckrSymb", "XpryDt"]).drop_duplicates("TckrSymb", keep="first").copy()
+                    near_idx["Chg%"] = ((near_idx["ClsPric"] - near_idx["PrvsClsgPric"]) / near_idx["PrvsClsgPric"]) * 100
+                    near_idx["Cr"] = near_idx["TtlTrfVal"] / 1e7
+                    near_idx["CLV"] = np.where((near_idx["HghPric"] - near_idx["LwPric"]) > 0, (near_idx["ClsPric"] - near_idx["LwPric"]) / (near_idx["HghPric"] - near_idx["LwPric"]), 0.5)
+                    near_idx["OI_Signal"] = np.where(
+                        (near_idx["Chg%"] > 0) & (near_idx["ChngInOpnIntrst"] > 0), "🟢 Long Buildup",
+                        np.where((near_idx["Chg%"] < 0) & (near_idx["ChngInOpnIntrst"] > 0), "🔴 Short Buildup",
+                        np.where(near_idx["Chg%"] > 0, "🟡 Short Covering", "🟠 Long Unwinding"))
+                    )
+
+                    st.markdown("**1️⃣ Index Futures EOD Summary**")
+                    cols_f = ["TckrSymb", "XpryDt", "ClsPric", "Chg%", "CLV", "TtlTradgVol", "Cr", "OpnIntrst", "ChngInOpnIntrst", "OI_Signal"]
+                    ren_f = {"TckrSymb": "Index", "XpryDt": "Fut_Expiry", "ClsPric": "Close", "TtlTradgVol": "Volume", "OpnIntrst": "OI", "ChngInOpnIntrst": "OI_Chg"}
+                    st.dataframe(near_idx[cols_f].rename(columns=ren_f), use_container_width=True, hide_index=True)
+
+                    # 9:15 AM MORNING OPEN TRIGGER, ENTRY, STOP-LOSS & TARGET (NO API NEEDED)
+                    st.divider()
+                    st.subheader("⏱️ 9:15 AM Morning Open Trigger, Entry, Stop-Loss & Target (Indices)")
+                    st.caption("Type today's 9:15 AM Open price in 'Today_Open_915' to get automatic CE / PE Entry, SL, and Target:")
+
+                    def get_idx_inst_summary(fo_data, idx_sym):
+                        sub_i = fo_data[(fo_data["FinInstrmTp"] == "IDO") & (fo_data["TckrSymb"].astype(str).str.strip() == idx_sym) & (fo_data["OptnTp"].isin(["CE", "PE"]))].copy()
+                        if sub_i.empty:
+                            return "N/A", "N/A"
+                        near_e = sub_i["XpryDt"].min()
+                        sub_i = sub_i[sub_i["XpryDt"] == near_e].copy()
+                        sub_i["Chg%"] = np.where(sub_i["PrvsClsgPric"] > 0, ((sub_i["ClsPric"] - sub_i["PrvsClsgPric"]) / sub_i["PrvsClsgPric"]) * 100, 0.0)
+                        top10 = sub_i.sort_values("TtlTrfVal", ascending=False).head(10)
+                        ce_wr = ((top10["OptnTp"] == "CE") & (top10["Chg%"] < 0) & (top10["ChngInOpnIntrst"] > 0)).sum()
+                        pe_wr = ((top10["OptnTp"] == "PE") & (top10["Chg%"] < 0) & (top10["ChngInOpnIntrst"] > 0)).sum()
+                        bias = f"🔴 Bearish ({ce_wr} CE vs {pe_wr} PE Writing)" if ce_wr > pe_wr else (f"🟢 Bullish ({pe_wr} PE vs {ce_wr} CE Writing)" if pe_wr > ce_wr else f"🟡 Balanced ({ce_wr} CE / {pe_wr} PE)")
+
+                        fmt_s = lambda x: int(x) if float(x).is_integer() else round(float(x), 2)
+                        ce_w_df = top10[(top10["OptnTp"] == "CE") & (top10["ChngInOpnIntrst"] > 0)]
+                        pe_w_df = top10[(top10["OptnTp"] == "PE") & (top10["ChngInOpnIntrst"] > 0)]
+                        ce_wall_s = f"{fmt_s(ce_w_df.sort_values('TtlTrfVal', ascending=False).iloc[0]['StrkPric'])} CE" if not ce_w_df.empty else "—"
+                        pe_wall_s = f"{fmt_s(pe_w_df.sort_values('TtlTrfVal', ascending=False).iloc[0]['StrkPric'])} PE" if not pe_w_df.empty else "—"
+                        return bias, f"Sup: {pe_wall_s} | Res: {ce_wall_s}"
+
+                    inst_meta = {sym: get_idx_inst_summary(active_fo, sym) for sym in near_idx["TckrSymb"]}
+
+                    piv_base = near_idx[["TckrSymb", "ClsPric", "HghPric", "LwPric"]].copy()
+                    piv_base["Piv"] = ((piv_base["HghPric"] + piv_base["LwPric"] + piv_base["ClsPric"]) / 3.0).round(2)
+                    piv_base["CE_R1"] = (2 * piv_base["Piv"] - piv_base["LwPric"]).round(2)
+                    piv_base["CE_R2"] = (piv_base["Piv"] + (piv_base["HghPric"] - piv_base["LwPric"])).round(2)
+                    piv_base["PE_S1"] = (2 * piv_base["Piv"] - piv_base["HghPric"]).round(2)
+                    piv_base["PE_S2"] = (piv_base["Piv"] - (piv_base["HghPric"] - piv_base["LwPric"])).round(2)
+
+                    open_input_df = pd.DataFrame({
+                        "Index": piv_base["TckrSymb"],
+                        "Prev_Close": piv_base["ClsPric"].round(2),
+                        "Today_Open_915": [0.0] * len(piv_base),
+                        "EOD_Inst_Bias": [inst_meta[s][0] for s in piv_base["TckrSymb"]],
+                        "Nearest_Inst_Wall": [inst_meta[s][1] for s in piv_base["TckrSymb"]],
+                        "Pivot": piv_base["Piv"],
+                        "CE_R1": piv_base["CE_R1"], "CE_R2": piv_base["CE_R2"],
+                        "PE_S1": piv_base["PE_S1"], "PE_S2": piv_base["PE_S2"]
+                    })
+
+                    edited_open = st.data_editor(
+                        open_input_df,
+                        disabled=["Index", "Prev_Close", "EOD_Inst_Bias", "Nearest_Inst_Wall", "Pivot", "CE_R1", "CE_R2", "PE_S1", "PE_S2"],
+                        use_container_width=True, hide_index=True, key=f"morning_open_editor_{dt}"
+                    )
+
+                    def build_idx_plan(row):
+                        op = float(row["Today_Open_915"])
+                        if op <= 0:
+                            return pd.Series(["⏳ Enter 9:15 Open", "—", "—", "—", "—"])
+                        gap_pct = ((op - row["Prev_Close"]) / row["Prev_Close"]) * 100
+                        idx_nm = row["Index"]
+
+                        ce_info = get_strikes(active_fo, idx_nm, op, "CE", trade_dt=dt)
+                        pe_info = get_strikes(active_fo, idx_nm, op, "PE", trade_dt=dt)
+                        ce_pick = f"{ce_info['At-The-Money']} | {ce_info['1-Step Out-Of-The-Money']}"
+                        pe_pick = f"{pe_info['At-The-Money']} | {pe_info['1-Step Out-Of-The-Money']}"
+
+                        if op > row["CE_R2"]:
+                            tgt = round(row["CE_R1"] + (row["CE_R2"] - row["CE_R1"]) * 2, 2)
+                            return pd.Series([f"🟢 BIG GAP-UP: BUY CE ({gap_pct:+.2f}%)", ce_pick, f"Break above 15m High (Open: {op:.2f})", f"Below {row['CE_R2']:.2f} (R2)", f"{tgt:.2f} (R3)"])
+                        elif op > row["CE_R1"]:
+                            return pd.Series([f"🟢 BUY CE ({gap_pct:+.2f}% > R1)", ce_pick, f"Break above 15m High (Open: {op:.2f})", f"Below {row['CE_R1']:.2f} (R1)", f"{row['CE_R2']:.2f} (R2)"])
+                        elif op < row["PE_S2"]:
+                            tgt = round(row["PE_S1"] - (row["PE_S1"] - row["PE_S2"]) * 2, 2)
+                            return pd.Series([f"🔴 BIG GAP-DOWN: BUY PE ({gap_pct:+.2f}%)", pe_pick, f"Break below 15m Low (Open: {op:.2f})", f"Above {row['PE_S2']:.2f} (S2)", f"{tgt:.2f} (S3)"])
+                        elif op < row["PE_S1"]:
+                            return pd.Series([f"🔴 BUY PE ({gap_pct:+.2f}% < S1)", pe_pick, f"Break below 15m Low (Open: {op:.2f})", f"Above {row['PE_S1']:.2f} (S1)", f"{row['PE_S2']:.2f} (S2)"])
+                        elif op >= row["Prev_Close"]:
+                            return pd.Series(["🟡 Neutral-Bullish (Wait R1)", ce_pick, f"Index crosses above {row['CE_R1']:.2f} (R1)", f"Below {row['Prev_Close']:.2f} (Prev Close)", f"{row['CE_R2']:.2f} (R2)"])
+                        else:
+                            return pd.Series(["🟠 Neutral-Bearish (Wait S1)", pe_pick, f"Index drops below {row['PE_S1']:.2f} (S1)", f"Above {row['Prev_Close']:.2f} (Prev Close)", f"{row['PE_S2']:.2f} (S2)"])
+
+                    edited_open[["Intraday_Action", "Option_Strike_To_Buy", "Index_Entry_Trigger", "Index_Stop_Loss", "Index_Target"]] = edited_open.apply(build_idx_plan, axis=1)
+                    if (edited_open["Today_Open_915"] > 0).any():
+                        st.dataframe(
+                            edited_open[edited_open["Today_Open_915"] > 0][["Index", "Prev_Close", "Today_Open_915", "EOD_Inst_Bias", "Nearest_Inst_Wall", "Intraday_Action", "Option_Strike_To_Buy", "Index_Entry_Trigger", "Index_Stop_Loss", "Index_Target"]],
+                            use_container_width=True, hide_index=True
+                        )
+                    st.success("🟢 Index CALL (CE) Strikes, OI Walls & Gamma Watch (Next Active Expiry)")
+                    ce_rows = [{"Index": r["TckrSymb"], "Close": r["ClsPric"], "Chg%": round(r["Chg%"], 2), "OI_Signal": r["OI_Signal"], **get_strikes(active_fo, r["TckrSymb"], r["ClsPric"], "CE", r["HghPric"], r["LwPric"], dt)} for _, r in near_idx.iterrows()]
+                    st.dataframe(pd.DataFrame(ce_rows), use_container_width=True, hide_index=True)
+                    st.error("🔴 Index PUT (PE) Strikes, OI Walls & Gamma Watch (Next Active Expiry)")
+                    pe_rows = [{"Index": r["TckrSymb"], "Close": r["ClsPric"], "Chg%": round(r["Chg%"], 2), "OI_Signal": r["OI_Signal"], **get_strikes(active_fo, r["TckrSymb"], r["ClsPric"], "PE", r["HghPric"], r["LwPric"], dt)} for _, r in near_idx.iterrows()]
+                    st.dataframe(pd.DataFrame(pe_rows), use_container_width=True, hide_index=True)
+                    st.divider()
+                    st.subheader(f"🔎 Inspect Specific Index Strikes ({dt})")
+                    sel_idx = st.selectbox("Select Index to Inspect Option Chain Strikes", near_idx["TckrSymb"].tolist(), key=f"idx_pick_{dt}")
+                    idx_opts = active_fo[(active_fo["FinInstrmTp"] == "IDO") & (active_fo["TckrSymb"].astype(str).str.strip() == sel_idx) & (active_fo["OptnTp"].isin(["CE", "PE"]))].copy()
+
+                    if not idx_opts.empty:
+                        avail_exps = sorted(idx_opts["XpryDt"].unique())
+                        near_exp_i = st.selectbox(f"Select Expiry for {sel_idx}", options=avail_exps, index=0, key=f"exp_pick_{sel_idx}_{dt}")
+                        chain = idx_opts[idx_opts["XpryDt"] == near_exp_i].copy()
+                        chain["Strk_Int"] = chain["StrkPric"].apply(lambda x: int(x) if float(x).is_integer() else round(float(x), 2))
+                        spot_val = float(near_idx.loc[near_idx["TckrSymb"] == sel_idx, "ClsPric"].iloc[0])
+
+                        all_strikes_list = sorted(chain["Strk_Int"].unique())
+                        closest_3 = sorted(all_strikes_list, key=lambda s: abs(s - spot_val))[:3]
+                        picked_strikes = st.multiselect(f"Select Strikes for {sel_idx} (Expiry: {near_exp_i} | Spot: {spot_val})", options=all_strikes_list, default=sorted(closest_3), key=f"strikes_{sel_idx}_{near_exp_i}_{dt}")
+                        if picked_strikes:
+                            sub_chain = chain[chain["Strk_Int"].isin(picked_strikes)].sort_values(["Strk_Int", "OptnTp"]).copy()
+                            sub_chain["Chg%"] = np.where(sub_chain["PrvsClsgPric"] > 0, ((sub_chain["ClsPric"] - sub_chain["PrvsClsgPric"]) / sub_chain["PrvsClsgPric"]) * 100, 0.0)
+                            sub_chain["Cr"] = sub_chain["TtlTrfVal"] / 1e7
+                            sub_chain["Activity"] = np.where((sub_chain["Chg%"] > 0) & (sub_chain["ChngInOpnIntrst"] > 0), "🟢 Option Buying", np.where((sub_chain["Chg%"] < 0) & (sub_chain["ChngInOpnIntrst"] > 0), "🔴 Option Writing", np.where(sub_chain["Chg%"] > 0, "🟡 Short Covering", "🟠 Long Unwinding")))
+                            cols_c = ["TckrSymb", "Strk_Int", "OptnTp", "ClsPric", "Chg%", "TtlTradgVol", "Cr", "OpnIntrst", "ChngInOpnIntrst", "Activity"]
+                            ren_c = {"TckrSymb": "Index", "Strk_Int": "Strike", "OptnTp": "Type", "ClsPric": "Close", "TtlTradgVol": "Volume", "OpnIntrst": "OI", "ChngInOpnIntrst": "OI_Chg"}
+                            st.dataframe(sub_chain[cols_c].rename(columns=ren_c), use_container_width=True, hide_index=True)
+                    
+                    # ==========================================================
+                    # AUTOMATED INDEX EOD TRAP PLAYBOOK & FYERS EXECUTION ENGINE
+                    # ==========================================================
+                    st.divider()
+                    st.subheader(f"🤖 Automated Index EOD Trap Playbook & Live Execution ({sel_idx} | {near_exp_i})")
+
+                    trap_scope = st.radio(
+                        "🎯 Strike Selection Scope for EOD Seller Trap Detection",
+                        ["🎯 Selected Strikes (from Table Above)", "📐 ATM Zone (±1.5% of Spot)"],
+                        horizontal=True,
+                        key=f"trap_scope_{sel_idx}_{near_exp_i}_{dt}"
+                    )
+                    scope_code = "selected" if trap_scope.startswith("🎯") else "atm"
+                    trap_data = extract_index_eod_traps(
+                        active_fo, sel_idx, near_exp_i,
+                        spot_px=spot_val,
+                        allowed_strikes=picked_strikes,
+                        scope_mode=scope_code
+                    )
+
+                    trap_data = extract_index_eod_traps(active_fo, sel_idx, near_exp_i, spot_px=spot_val, allowed_strikes=picked_strikes, scope_mode=scope_code)
+                    if trap_data:
+                        t_c1, t_c2, t_c3, t_c4 = st.columns(4)
+                        t_c1.metric(
+                            "Top CE Seller Trap",
+                            f"{trap_data['ce_strike']} CE @ ₹{trap_data['ce_eod_close']}",
+                            f"OI Chg: {trap_data['ce_oi_chg']:+,}"
+                        )
+                        t_c2.metric(
+                            "Top PE Seller Trap",
+                            f"{trap_data['pe_strike']} PE @ ₹{trap_data['pe_eod_close']}",
+                            f"OI Chg: {trap_data['pe_oi_chg']:+,}"
+                        )
+                        t_c3.metric("Major PE Floor Wall", f"{trap_data['pe_wall']} PE")
+                        t_c4.metric("Major CE Ceiling Wall", f"{trap_data['ce_wall']} CE")
+
+                        with st.expander("⚙️ Configure Live Evaluation & Auto-Execution Settings", expanded=True):
+                            ec1, ec2, ec3, ec4 = st.columns(4)
+                            exec_mode = ec1.selectbox(
+                                "Execution Mode",
+                                ["🧪 Paper / Signal Only", "🚀 Live Fyers Order (INTRADAY)"],
+                                key=f"idx_exec_mode_{sel_idx}_{dt}"
+                            )
+                            lot_mult = ec2.number_input(
+                                f"Lots (1 Lot = {INDEX_LOT_SIZES.get(sel_idx, 50)} Qty)",
+                                min_value=1, max_value=50, value=1, step=1,
+                                key=f"idx_lots_{sel_idx}_{dt}"
+                            )
+                            req_15m = ec3.checkbox(
+                                "Require 15m Candle Close > EOD Line",
+                                value=True,
+                                key=f"idx_req15m_{sel_idx}_{dt}"
+                            )
+                            auto_fire = ec4.checkbox(
+                                "⚡ Auto-Fire Order on Trigger (1x/day)",
+                                value=False,
+                                key=f"idx_autofire_{sel_idx}_{dt}"
+                            )
+
+                            man_c1, man_c2, man_c3 = st.columns([1.5, 1.5, 2])
+                            manual_ce_ltp = man_c1.number_input(
+                                f"Manual/Fallback {trap_data['ce_strike']} CE LTP (₹)",
+                                min_value=0.0, value=0.0, step=1.0,
+                                key=f"man_ce_{sel_idx}_{dt}"
+                            )
+                            manual_pe_ltp = man_c2.number_input(
+                                f"Manual/Fallback {trap_data['pe_strike']} PE LTP (₹)",
+                                min_value=0.0, value=0.0, step=1.0,
+                                key=f"man_pe_{sel_idx}_{dt}"
+                            )
+                            run_eval = man_c3.button(
+                                f"🔍 Evaluate Live {sel_idx} Setup Now",
+                                key=f"eval_idx_btn_{sel_idx}_{dt}"
+                            )
+                            auto_poll_idx = man_c3.checkbox(
+                                "⏱️ Auto-Poll Every 15s",
+                                value=False,
+                                key=f"poll_idx_{sel_idx}_{dt}"
+                            )
+
+                        if run_eval or auto_poll_idx or manual_ce_ltp > 0 or manual_pe_ltp > 0:
+                            ce_live, pe_live = manual_ce_ltp, manual_pe_ltp
+                            ce_15m_c, pe_15m_c = None, None
+                            fetch_note = "Using Manual LTP Inputs"
+
+                            fy_cid_idx = st.session_state.get("fyers_client_id", "")
+                            fy_tok_idx = st.session_state.get("fyers_access_token", "")
+
+                            if fy_cid_idx and fy_tok_idx:
+                                try:
+                                    from fyers_apiv3 import fyersModel
+                                    from datetime import datetime
+                                    import pytz, time
+
+                                    fy_obj = fyersModel.FyersModel(
+                                        client_id=fy_cid_idx.strip(), is_async=False,
+                                        token=fy_tok_idx.strip(), log_path=""
+                                    )
+                                    ist_t = datetime.now(pytz.timezone("Asia/Kolkata"))
+                                    today_d = ist_t.strftime("%Y-%m-%d")
+
+                                    q_opt = fy_obj.quotes({"symbols": f"{trap_data['ce_fsym']},{trap_data['pe_fsym']}"})
+                                    if q_opt.get("s") == "ok":
+                                        q_map = {item.get("n"): float(item.get("v", {}).get("lp", 0.0)) for item in q_opt.get("d", [])}
+                                        if q_map.get(trap_data["ce_fsym"], 0.0) > 0:
+                                            ce_live = q_map[trap_data["ce_fsym"]]
+                                        if q_map.get(trap_data["pe_fsym"], 0.0) > 0:
+                                            pe_live = q_map[trap_data["pe_fsym"]]
+                                        fetch_note = f"Live Fyers Feed @ {ist_t.strftime('%H:%M:%S')} IST"
+
+                                    # Fetch latest completed 15m candle closes for confirmation
+                                    for opt_key, fsym_opt in [("CE", trap_data["ce_fsym"]), ("PE", trap_data["pe_fsym"])]:
+                                        h_opt = fy_obj.history({
+                                            "symbol": fsym_opt, "resolution": "15", "date_format": "1",
+                                            "range_from": today_d, "range_to": today_d, "cont_flag": "1"
+                                        })
+                                        c_list = h_opt.get("candles", [])
+                                        if len(c_list) >= 2:
+                                            last_closed = float(c_list[-2][4])
+                                        else:
+                                            last_closed = None
+                                        if opt_key == "CE":
+                                            ce_15m_c = last_closed
+                                        else:
+                                            pe_15m_c = last_closed
+                                except Exception as ex:
+                                    st.warning(f"Fyers Live Option Fetch Note: {ex}")
+
+                            if ce_live > 0 and pe_live > 0:
+                                plan = evaluate_index_playbook(trap_data, ce_live, pe_live, ce_15m_c, pe_15m_c)
+                                st.caption(f"📡 Data Source: {fetch_note} | Symbols: `{trap_data['ce_fsym']}` & `{trap_data['pe_fsym']}`")
+
+                                if plan["action"] == "NO_TRADE":
+                                    st.warning(f"**Verdict:** {plan['regime']} — **{plan['entry_zone']}**")
+                                else:
+                                    st.success(f"**Verdict:** {plan['regime']}")
+                                    res_df = pd.DataFrame([{
+                                        "Index": sel_idx,
+                                        "Action": f"BUY {plan['strike_lbl']}",
+                                        "Fyers_Symbol": plan["target_sym"],
+                                        "EOD_Green_Line": f"₹{plan['eod_line']}",
+                                        "Live_LTP": f"₹{plan['live_px']} ({plan['dist_pct']:+.1f}%)",
+                                        "15m_Close_Confirm": "✅ Confirmed" if plan["c15_ok"] else "⏳ Waiting 15m Close",
+                                        "Ideal_Entry_Zone": plan["entry_zone"],
+                                        "Hard_Stop_Loss": f"₹{plan['stop_loss']}",
+                                        "Target_1 / Target_2": f"₹{plan['target_1']} / ₹{plan['target_2']}"
+                                    }])
+                                    st.dataframe(res_df, use_container_width=True, hide_index=True)
+
+                                    if plan["chase_guard"]:
+                                        st.warning(f"⚠️ Anti-Chase Guard Active: Option is already {plan['dist_pct']:.1f}% above its EOD green line. Wait for a dip toward {plan['entry_zone']} before entering.")
+
+                                    qty_total = int(lot_mult * INDEX_LOT_SIZES.get(sel_idx, 50))
+                                    cond_15m_pass = (not req_15m) or plan["c15_ok"]
+                                    order_lock_key = f"executed_{sel_idx}_{near_exp_i}_{plan['target_sym']}_{dt}"
+
+                                    def execute_fyers_option_order():
+                                        if st.session_state.get(order_lock_key, False):
+                                            st.info(f"🔒 Order already placed today for {plan['target_sym']}. Duplicate order blocked.")
+                                            return
+                                        if exec_mode.startswith("🧪"):
+                                            st.session_state[order_lock_key] = True
+
+                    st.divider()
+                    st.subheader(f"🏦 Institutional Turnover & OI Activity in Index Strikes ({dt})")
+                    all_ido = active_fo[(active_fo["FinInstrmTp"] == "IDO") & (active_fo["OptnTp"].isin(["CE", "PE"]))].copy()
+                    if not all_ido.empty:
+                        all_ido["TckrSymb"] = all_ido["TckrSymb"].astype(str).str.strip()
+                        nearest_exp_map = all_ido.groupby("TckrSymb")["XpryDt"].min().to_dict()
+                        all_ido = all_ido[all_ido["XpryDt"] == all_ido["TckrSymb"].map(nearest_exp_map)].copy()
+                        avail_inst_indices = sorted(all_ido["TckrSymb"].unique())
+                        core_defaults = [i for i in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"] if i in avail_inst_indices]
+                        sel_inst_indices = st.multiselect("Select Indices to View Top 10 Strikes by Turnover", options=avail_inst_indices, default=core_defaults if core_defaults else avail_inst_indices, key=f"inst_idx_filter_{dt}")
+                        if sel_inst_indices:
+                            all_ido = all_ido[all_ido["TckrSymb"].isin(sel_inst_indices)].copy()
+                            all_ido["Cr"] = all_ido["TtlTrfVal"] / 1e7
+                            all_ido["Chg%"] = np.where(all_ido["PrvsClsgPric"] > 0, ((all_ido["ClsPric"] - all_ido["PrvsClsgPric"]) / all_ido["PrvsClsgPric"]) * 100, 0.0)
+                            all_ido["Strk_Int"] = all_ido["StrkPric"].apply(lambda x: int(x) if float(x).is_integer() else round(float(x), 2))
+                            all_ido["Activity"] = np.where((all_ido["Chg%"] > 0) & (all_ido["ChngInOpnIntrst"] > 0), "🟢 Option Buying", np.where((all_ido["Chg%"] < 0) & (all_ido["ChngInOpnIntrst"] > 0), "🔴 Option Writing", np.where(all_ido["Chg%"] > 0, "🟡 Short Covering", "🟠 Long Unwinding")))
+                            top_per_idx = all_ido.sort_values("Cr", ascending=False).groupby("TckrSymb", as_index=False).head(10).sort_values(["TckrSymb", "Cr"], ascending=[True, False])
+                            cols_i = ["TckrSymb", "XpryDt", "Strk_Int", "OptnTp", "ClsPric", "Chg%", "TtlTradgVol", "Cr", "OpnIntrst", "ChngInOpnIntrst", "Activity"]
+                            ren_i = {"TckrSymb": "Index", "XpryDt": "Expiry", "Strk_Int": "Strike", "OptnTp": "Type", "ClsPric": "Close", "TtlTradgVol": "Volume", "OpnIntrst": "OI", "ChngInOpnIntrst": "OI_Chg"}
+                            st.dataframe(top_per_idx[cols_i].rename(columns=ren_i), use_container_width=True, hide_index=True)
+                    st.divider()
+                    st.subheader(f"🧱 Index Option Walls, Max Pain & Expiry Risk ({dt})")
+                    idx_wall_rows = []
+                    for _, r in near_idx.iterrows():
+                        sym_i, spot_i = r["TckrSymb"], float(r["ClsPric"])
+                        sub_opt_i = active_fo[(active_fo["FinInstrmTp"] == "IDO") & (active_fo["TckrSymb"].astype(str).str.strip() == sym_i) & (active_fo["OptnTp"].isin(["CE", "PE"]))].copy()
+                        if sub_opt_i.empty:
+                            continue
+                        near_exp_w = sub_opt_i["XpryDt"].min()
+                        exp_df_i = sub_opt_i[sub_opt_i["XpryDt"] == near_exp_w]
+                        dte_i = (pd.to_datetime(near_exp_w) - pd.to_datetime(dt)).days
+                        ce_i, pe_i = exp_df_i[exp_df_i["OptnTp"] == "CE"], exp_df_i[exp_df_i["OptnTp"] == "PE"]
+                        if ce_i.empty or pe_i.empty:
+                            continue
+                        res_k, sup_k = ce_i.loc[ce_i["OpnIntrst"].idxmax(), "StrkPric"], pe_i.loc[pe_i["OpnIntrst"].idxmax(), "StrkPric"]
+                        strikes_i = sorted(exp_df_i["StrkPric"].unique())
+                        min_p, mp_strike = float("inf"), strikes_i[0]
+                        for s in strikes_i:
+                            pain = ((s - ce_i["StrkPric"]).clip(lower=0) * ce_i["OpnIntrst"]).sum() + ((pe_i["StrkPric"] - s).clip(lower=0) * pe_i["OpnIntrst"]).sum()
+                            if pain < min_p:
+                                min_p, mp_strike = pain, s
+                        idx_wall_rows.append({"Index": sym_i, "Expiry": near_exp_w, "Spot": round(spot_i, 2), "Support_Wall (Max PE OI)": sup_k, "Resistance_Wall (Max CE OI)": res_k, "Max_Pain": mp_strike, "Days_to_Expiry": dte_i, "Theta_Alert": "⚠️ High Decay (Use ATM)" if dte_i <= 2 else "✅ Safe Time Value"})
+                    if idx_wall_rows:
+                        st.dataframe(pd.DataFrame(idx_wall_rows), use_container_width=True, hide_index=True)
+
+                    st.divider()
+                    st.subheader(f"📐 Index ATM Straddle Expected Move, OI Wall Shift & Squeeze Alerts ({dt})")
+                    idx_adv_rows = [res for _, r in near_idx.iterrows() if (res := build_straddle_and_shift(active_fo, prev_fo, r["TckrSymb"], float(r["ClsPric"]), dt)) is not None]
+                    if idx_adv_rows:
+                        idx_adv_df = pd.DataFrame(idx_adv_rows)
+                        st.dataframe(idx_adv_df, use_container_width=True, hide_index=True)
+                        e1, e2 = st.columns(2)
+                        e1.download_button("📥 Download Index Straddle & OI Shift (CSV)", data=idx_adv_df.to_csv(index=False).encode("utf-8"), file_name=f"NSE_Indices_Analysis_{dt}.csv", mime="text/csv")
+                        e2.download_button("📺 Export Index Watchlist (TradingView .txt)", data=",".join([f"NSE:{s}" for s in idx_adv_df["Symbol"].unique()]).encode("utf-8"), file_name=f"TV_Indices_Watchlist_{dt}.txt", mime="text/plain")
+
+                    if len(all_dts_sorted) > 1 and not fo_df.empty and "FinInstrmTp" in fo_df.columns:
+                        st.divider()
+                        first_dt_i, last_dt_i = all_dts_sorted[0], all_dts_sorted[-1]
+                        st.subheader(f"📆 Full-Period Index Positional Trend ({first_dt_i} to {last_dt_i})")
+                        all_idf = fo_df[fo_df["FinInstrmTp"] == "IDF"].copy()
+                        all_idf["TckrSymb"] = all_idf["TckrSymb"].astype(str).str.strip()
+                        near_all_idf = all_idf.sort_values(["TradDt", "TckrSymb", "XpryDt"]).drop_duplicates(["TradDt", "TckrSymb"], keep="first")
+                        near_all_idf = all_idf.sort_values(["TradDt", "TckrSymb", "XpryDt"]).drop_duplicates(["TradDt", "TckrSymb"], keep="first")
+                        s_idx = near_all_idf[near_all_idf["TradDt"] == first_dt_i][["TckrSymb", "ClsPric"]].rename(columns={"TckrSymb": "Index", "ClsPric": "Start_Close"})
+                        e_idx = near_all_idf[near_all_idf["TradDt"] == last_dt_i][["TckrSymb", "ClsPric"]].rename(columns={"TckrSymb": "Index", "ClsPric": "End_Close"})
+                        v_idx = near_all_idf.groupby("TckrSymb", as_index=False)["TtlTradgVol"].mean().rename(columns={"TckrSymb": "Index", "TtlTradgVol": "Avg_Daily_Vol"})
+                        idx_period = e_idx.merge(s_idx, on="Index").merge(v_idx, on="Index")
+                        idx_period["Period_Return%"] = (((idx_period["End_Close"] - idx_period["Start_Close"]) / idx_period["Start_Close"]) * 100).round(2)
+                        st.dataframe(idx_period.sort_values("Period_Return%", ascending=False), use_container_width=True, hide_index=True)
+
+            # Index ATM/OTM Short-Covering Squeeze Scanner with Dropdown Filter
+            if not d_fo.empty and "OptnTp" in d_fo.columns:
+                ido = d_fo[(d_fo["FinInstrmTp"] == "IDO") & (d_fo["OptnTp"].isin(["CE", "PE"])) & (d_fo["XpryDt"] >= dt)].copy()
+                if not ido.empty:
+                    ido["Chg%"] = np.where(ido["PrvsClsgPric"] > 0, ((ido["ClsPric"] - ido["PrvsClsgPric"]) / ido["PrvsClsgPric"]) * 100, 0.0)
+                    ido["Cr"] = ido["TtlTrfVal"] / 1e7
+                    sq_idx = ido[(ido["Chg%"] > 8.0) & (ido["ChngInOpnIntrst"] < 0) & (ido["Cr"] >= 50.0)].copy()
+                    st.divider()
+                    st.subheader(f"🔥 Index Option Short-Covering Squeeze Alerts ({dt})")
+
+                    avail_sq_indices = ["All Indices"] + sorted(ido["TckrSymb"].dropna().unique().tolist())
+                    sel_sq_idx = st.selectbox(
+                        "Select Index to View Short-Covering Squeezes",
+                        avail_sq_indices,
+                        key="idx_squeeze_filter"
+                    )
+
+                    if sel_sq_idx != "All Indices":
+                        sq_idx = sq_idx[sq_idx["TckrSymb"] == sel_sq_idx].copy()
+
+                    if not sq_idx.empty:
+                        sq_idx["Squeeze_Alert"] = np.where(
+                            sq_idx["OptnTp"] == "CE",
+                            "🔥 Bullish CE Short Squeeze",
+                            "🔥 Bearish PE Short Squeeze"
+                        )
+                        sq_idx = sq_idx.sort_values("Cr", ascending=False).head(15)
+                        st.dataframe(
+                            sq_idx[["TckrSymb", "XpryDt", "StrkPric", "OptnTp", "ClsPric", "Chg%", "Cr", "OpnIntrst", "ChngInOpnIntrst", "Squeeze_Alert"]]
+                            .rename(columns={"TckrSymb": "Index", "XpryDt": "Expiry", "StrkPric": "Strike", "OptnTp": "Type", "ClsPric": "Close", "OpnIntrst": "OI", "ChngInOpnIntrst": "OI_Chg"}),
+                            use_container_width=True,
+                            hide_index=True
+                        )
+                    else:
+                        st.info(f"No short-covering squeeze (>8% price jump + OI drop + ₹50 Cr turnover) detected for {sel_sq_idx} on {dt}.")
+
+        # SEGMENT 2: STOCKS SCANNER
+        else:
+            if not d_fo.empty and "FinInstrmTp" in d_fo.columns:
+                futs = d_fo[d_fo["FinInstrmTp"] == "STF"].groupby("TckrSymb", as_index=False)["ChngInOpnIntrst"].sum()
+                d_eq = d_eq.merge(futs, left_on="Sym", right_on="TckrSymb", how="left")
+                d_eq["OI_Signal"] = np.where(
+                    d_eq["ChngInOpnIntrst"].isna(), "Cash",
+                    np.where((d_eq["Chg%"] > 0) & (d_eq["ChngInOpnIntrst"] > 0), "🟢 Long Buildup",
+                    np.where((d_eq["Chg%"] < 0) & (d_eq["ChngInOpnIntrst"] > 0), "🔴 Short Buildup",
+                    np.where(d_eq["Chg%"] > 0, "🟡 Short Covering", "🟠 Long Unwinding")))
+                )
+            else:
+                d_eq["OI_Signal"] = "N/A"
+    
+            liq = d_eq[d_eq["Cr"] >= 5.0] if not d_eq[d_eq["Cr"] >= 5.0].empty else d_eq
+            st.subheader(f"🔥 Top 10 Gainers & Losers ({dt})")
+            g_col, l_col = st.columns(2)
+            g_col.dataframe(liq.nlargest(10, "Chg%")[["Sym", "Exch", "Close", "Chg%", "Vol_Spike", "OI_Signal"]], use_container_width=True, hide_index=True)
+            l_col.dataframe(liq.nsmallest(10, "Chg%")[["Sym", "Exch", "Close", "Chg%", "Vol_Spike", "OI_Signal"]], use_container_width=True, hide_index=True)
+    
+            st.subheader("🏭 Sector Performance (Select a Sector Below to View Stocks)")
+            sec_tbl = d_eq.groupby("Sector", as_index=False).agg(Avg_Chg=("Chg%", "mean"), Turnover_Cr=("Cr", "sum"), Adv=("Chg%", lambda x: (x > 0).sum()), Dec=("Chg%", lambda x: (x < 0).sum())).sort_values("Avg_Chg", ascending=False)
+            sec_avg_map = dict(zip(sec_tbl["Sector"], sec_tbl["Avg_Chg"]))
+            d_eq["Sec_Chg"] = d_eq["Sector"].map(sec_avg_map).fillna(0)
+            d_eq["Sector_Check"] = np.where(((d_eq["Chg%"] > 0) & (d_eq["Sec_Chg"] >= 0.3)) | ((d_eq["Chg%"] < 0) & (d_eq["Sec_Chg"] <= -0.3)), "✅ Sector Aligned", "⚠️ Counter-Trend")
+    
+            ev = st.dataframe(sec_tbl, on_select="rerun", selection_mode="single-row", use_container_width=True, hide_index=True)
+            selected_rows = ev.selection.rows if ev and hasattr(ev, "selection") else []
+            default_sec = sec_tbl.iloc[selected_rows[0]]["Sector"] if len(selected_rows) > 0 else sec_tbl.iloc[0]["Sector"]
+            chosen = st.selectbox("🔍 Drill-Down: View Constituent Stocks in Sector", sec_tbl["Sector"].tolist(), index=sec_tbl["Sector"].tolist().index(default_sec))
+            st.dataframe(d_eq[d_eq["Sector"] == chosen].sort_values("Chg%", ascending=False)[["Sym", "Exch", "Close", "Chg%", "Vol_Spike", "Cr", "OI_Signal"]], use_container_width=True, hide_index=True)
+    
+            st.divider()
+            st.subheader("🎯 Next-Day High-Probability Setups (CE / PE Strikes)")
+            eq_df["Range%"] = ((eq_df["High"] - eq_df["Low"]) / eq_df["Close"]) * 100
+            eq_df["Avg_Range_5D"] = eq_df.groupby("Sym")["Range%"].transform(lambda x: x.rolling(5, min_periods=1).mean())
+            d_eq["Range%"] = ((d_eq["High"] - d_eq["Low"]) / d_eq["Close"]) * 100
+            d_eq["Range_Ratio"] = d_eq["Range%"] / eq_df.loc[d_eq.index, "Avg_Range_5D"]
+            liq = d_eq[d_eq["Cr"] >= 5.0] if not d_eq[d_eq["Cr"] >= 5.0].empty else d_eq
+    
+            st.markdown("### 🧲 Mode 1: Pre-Breakout Coiling / Early Accumulation")
+            coil_bull = liq[(liq["Chg%"].between(0.8, 3.2)) & (liq["Range_Ratio"] <= 1.05) & (liq["Vol_Spike"].between(0.70, 1.49)) & (liq["CLV"] >= 0.70) & (liq["OI_Signal"] == "🟢 Long Buildup")].nlargest(10, "CLV").reset_index(drop=True)
+            coil_bear = liq[(liq["Chg%"].between(-3.2, -0.8)) & (liq["Range_Ratio"] <= 1.05) & (liq["Vol_Spike"].between(0.70, 1.49)) & (liq["CLV"] <= 0.30) & (liq["OI_Signal"] == "🔴 Short Buildup")].nsmallest(10, "CLV").reset_index(drop=True)
+    
+            c_b1, c_b2 = st.columns(2)
+            with c_b1:
+                st.success("🟢 Early Bullish Coil (CE)")
+                if not coil_bull.empty:
+                    st.dataframe(pd.concat([coil_bull[["Sym", "Close", "Chg%", "Range_Ratio", "Vol_Spike", "OI_Signal", "Sector_Check"]], pd.DataFrame([get_strikes(d_fo, r["Sym"], r["Close"], "CE", r["High"], r["Low"], dt) for _, r in coil_bull.iterrows()])], axis=1), use_container_width=True, hide_index=True)
+                else:
+                    st.info("No tight bullish coils detected today.")
+            with c_b2:
+                st.error("🔴 Early Bearish Coil (PE)")
+                if not coil_bear.empty:
+                    st.dataframe(pd.concat([coil_bear[["Sym", "Close", "Chg%", "Range_Ratio", "Vol_Spike", "OI_Signal", "Sector_Check"]], pd.DataFrame([get_strikes(d_fo, r["Sym"], r["Close"], "PE", r["High"], r["Low"], dt) for _, r in coil_bear.iterrows()])], axis=1), use_container_width=True, hide_index=True)
+                else:
+                    st.info("No tight bearish coils detected today.")
+    
+            st.markdown("### 🚀 Mode 2: Momentum Continuation")
+            bull = liq[(liq["Chg%"] >= 1.5) & (liq["Vol_Spike"] >= 1.5) & (liq["CLV"] >= 0.75)].nlargest(8, "Vol_Spike").reset_index(drop=True)
+            bear = liq[(liq["Chg%"] <= -1.5) & (liq["Vol_Spike"] >= 1.5) & (liq["CLV"] <= 0.25)].nlargest(8, "Vol_Spike").reset_index(drop=True)
+    
+            st.success("🟢 Momentum BUY (CE)")
+            if not bull.empty:
+                st.dataframe(pd.concat([bull[["Sym", "Close", "Chg%", "Vol_Spike", "OI_Signal", "Sector_Check"]], pd.DataFrame([get_strikes(d_fo, r["Sym"], r["Close"], "CE", r["High"], r["Low"], dt) for _, r in bull.iterrows()])], axis=1), use_container_width=True, hide_index=True)
+            else:
+                st.info("No bullish momentum breakouts detected today.")
+    
+            st.error("🔴 Momentum SELL (PE)")
+            if not bear.empty:
+                st.dataframe(pd.concat([bear[["Sym", "Close", "Chg%", "Vol_Spike", "OI_Signal", "Sector_Check"]], pd.DataFrame([get_strikes(d_fo, r["Sym"], r["Close"], "PE", r["High"], r["Low"], dt) for _, r in bear.iterrows()])], axis=1), use_container_width=True, hide_index=True)
+            else:
+                st.info("No bearish momentum breakdowns detected today.")
+            st.markdown("### ⚡ Mode 3: Option-Chain Institutional Accumulation (ATM + OTM Buying & Opposite Writing)")
+            opt_breakouts = scan_option_chain_breakouts(d_fo, d_eq, dt, min_turnover_cr=50.0, top_n=20)
+            if not opt_breakouts.empty:
+                st.dataframe(opt_breakouts, use_container_width=True, hide_index=True)
+                st.download_button(
+                    "🤖 Export Fyers Morning Auto-Trigger Watchlist (.json)",
+                    data=opt_breakouts.to_json(orient="records", indent=2).encode("utf-8"),
+                    file_name=f"fyers_watchlist_{dt}.json",
+                    mime="application/json",
+                    key=f"fyers_json_dl_{dt}"
+                )
+                st.markdown("#### 🎯 Top-4 High-Momentum Breakout Picks (Wall-Aligned & OTM OI Surge)")
+                sniper_df = opt_breakouts.copy()
+                sniper_df["Trigger_Dist%"] = ((sniper_df["Trigger_Level"] - sniper_df["Spot"]).abs() / sniper_df["Spot"] * 100).round(2)
+                wall_ok = (
+                    (sniper_df["Bias"].str.contains("BULLISH") & (sniper_df["Spot"] > sniper_df["Support_Wall"])) |
+                    (sniper_df["Bias"].str.contains("BEARISH") & (sniper_df["Spot"] < sniper_df["Support_Wall"]))
+                )
+                top4_sniper = sniper_df[wall_ok & (sniper_df["Trigger_Dist%"] <= 1.5) & (sniper_df["OTM_OI_Jump%"] >= 100.0)].copy()
+                if top4_sniper.empty:
+                    top4_sniper = sniper_df[wall_ok & (sniper_df["Trigger_Dist%"] <= 2.5)].copy()
+    
+                if not top4_sniper.empty:
+                    top4_sniper["Momentum_Rank"] = (top4_sniper["OTM_OI_Jump%"] * np.log1p(top4_sniper["Opt_Turnover_Cr"])).round(1)
+                    top4_sniper = top4_sniper.sort_values("Momentum_Rank", ascending=False).head(4).reset_index(drop=True)
+                    st.dataframe(top4_sniper, use_container_width=True, hide_index=True)
+                    st.download_button(
+                        "🎯 Export Top-4 Sniper Watchlist for Fyers (.json)",
+                        data=top4_sniper.to_json(orient="records", indent=2).encode("utf-8"),
+                        file_name=f"fyers_top4_sniper_{dt}.json",
+                        mime="application/json",
+                        key=f"fyers_top4_dl_{dt}"
+                    )
+                else:
+                    st.info("No wall-aligned stocks met the strict Top-4 sniper criteria today.")
+    
+                # --- UNIFIED MASTER MORNING WATCHLIST (SNIPER + MODE 3 STRADDLE SQUEEZE) ---
+                st.markdown("#### 🏆 Unified Master Morning Watchlist (Top Sniper + Mode 3 Straddle Squeeze)")
+                master_rows = []
+    
+                if not top4_sniper.empty:
+                    for _, r in top4_sniper.iterrows():
+                        master_rows.append({
+                            "Sym": r["Sym"],
+                            "Setup_Category": "🎯 Top Sniper Pick",
+                            "Spot": r["Spot"],
+                            "Bias": r["Bias"],
+                            "Support_Wall": r["Support_Wall"],
+                            "Trigger_Level": r["Trigger_Level"],
+                            "Recommended_Strike": r["Recommended_Strike"],
+                            "Opt_Turnover_Cr": r["Opt_Turnover_Cr"],
+                            "OTM_OI_Jump%": r["OTM_OI_Jump%"],
+                            "Squeeze_&_Wall_Confirm": f"Wall-Aligned ({r['Trigger_Dist%']}% to Trigger)"
+                        })
+    
+                if not d_fo.empty and "OptnTp" in d_fo.columns:
+                    active_m3_fo = d_fo[(d_fo["XpryDt"] > dt) & (d_fo["OptnTp"].isin(["CE", "PE"]))].copy()
+                    for _, r3 in opt_breakouts.iterrows():
+                        if r3["Opt_Turnover_Cr"] < 300.0:
+                            continue
+                        strad_info = build_straddle_and_shift(active_m3_fo, prev_fo, r3["Sym"], float(r3["Spot"]), dt)
+                        if not strad_info:
+                            continue
+    
+                        sq_txt = strad_info["Writer_Squeeze_Trap"]
+                        w_txt = strad_info["OI_Wall_Shift (T-1 → T)"]
+                        is_bull = "BULLISH" in r3["Bias"]
+    
+                        bull_confirm = is_bull and (("CE (" in sq_txt) or ("Res " in w_txt and "⬆️" in w_txt))
+                        bear_confirm = (not is_bull) and (("PE (" in sq_txt) or ("Sup " in w_txt and "⬇️" in w_txt))
+    
+                        if bull_confirm or bear_confirm:
+                            confirm_note = f"{sq_txt if sq_txt != '—' else ''} | {w_txt}".strip(" |")
+                            master_rows.append({
+                                "Sym": r3["Sym"],
+                                "Setup_Category": "🔥 Mode 3 + Straddle Squeeze",
+                                "Spot": r3["Spot"],
+                                "Bias": r3["Bias"],
+                                "Support_Wall": r3["Support_Wall"],
+                                "Trigger_Level": r3["Trigger_Level"],
+                                "Recommended_Strike": r3["Recommended_Strike"],
+                                "Opt_Turnover_Cr": r3["Opt_Turnover_Cr"],
+                                "OTM_OI_Jump%": r3["OTM_OI_Jump%"],
+                                "Squeeze_&_Wall_Confirm": confirm_note
+                            })
+    
+                if master_rows:
+                    master_df = pd.DataFrame(master_rows).drop_duplicates(subset=["Sym"], keep="first").reset_index(drop=True)
+                    st.dataframe(master_df, use_container_width=True, hide_index=True)
+                    st.download_button(
+                        "🏆 Export Master Morning Watchlist (.json)",
+                        data=master_df.to_json(orient="records", indent=2).encode("utf-8"),
+                        file_name=f"fyers_master_watchlist_{dt}.json",
+                        mime="application/json",
+                        key=f"fyers_master_dl_{dt}"
+                    )
+                else:
+                    master_df = pd.DataFrame()
+                    st.info("No combined Sniper or Straddle-Squeeze setups triggered today.")
+    
+                # --- INTEGRATED FYERS LIVE BREAKOUT ALERT PANEL ---
+                st.markdown("#### 📡 Fyers Live 09:15 AM – 10:00 AM Breakout Monitor")
+                with st.expander("🔌 Run Live Breakout Scanner (Uses Sidebar Fyers Login)", expanded=True):
+                    fyers_client_id = st.session_state.get("fyers_client_id", "")
+                    fyers_token = st.session_state.get("fyers_access_token", "")
+                    watch_choice = st.radio("Select Watchlist Scope", ["🏆 Master Watchlist (Sniper + Squeeze)", "🎯 Top-4 High-Momentum", "⚡ All Mode 3 Stocks"], horizontal=True, key=f"fy_scope_{dt}")
+                    if "Master Watchlist" in watch_choice:
+                        active_watch_df = master_df if not master_df.empty else opt_breakouts
+                    elif "Top-4" in watch_choice:
+                        active_watch_df = top4_sniper if not top4_sniper.empty else opt_breakouts
+                    else:
+                        active_watch_df = opt_breakouts
+                    st.caption(f"📋 Active Watchlist Queue ({len(active_watch_df)} stocks): {', '.join(active_watch_df['Sym'].tolist())}")
+                    b_col1, b_col2, b_col3 = st.columns([1.2, 2.2, 0.8])
+                    if b_col1.button("🔄 Fetch Live Prices & Check Breakouts", key=f"fy_btn_{dt}"):
+                        st.session_state[f"fy_active_{dt}"] = True
+                    auto_poll = b_col2.checkbox("⏱️ Auto-Refresh every 10 seconds (09:15 AM – 10:00 AM)", key=f"fy_auto_{dt}")
+                    if b_col3.button("🛑 Stop", key=f"fy_stop_{dt}"):
+                        st.session_state[f"fy_active_{dt}"] = False
+    
+                    if st.session_state.get(f"fy_active_{dt}", False) or auto_poll:
+                        if not fyers_client_id or not fyers_token:
+                            st.warning("⚠️ Please enter your Fyers App ID and Daily Access Token in the left sidebar first.")
+                        else:
+                            with st.spinner("Fetching live quotes & 15m candles from Fyers..."):
+                                try:
+                                    from fyers_apiv3 import fyersModel
+                                    from datetime import datetime, time as dt_time
+                                    import pytz, time
+    
+                                    fyers = fyersModel.FyersModel(client_id=fyers_client_id.strip(), is_async=False, token=fyers_token.strip(), log_path="")
+                                    ist_now = datetime.now(pytz.timezone("Asia/Kolkata"))
+                                    today_str = ist_now.strftime("%Y-%m-%d")
+                                    now_t = ist_now.time()
+    
+                                    fyers_syms = [f"NSE:{s}-EQ" for s in active_watch_df["Sym"].tolist()]
+                                    q_resp = fyers.quotes({"symbols": ",".join(fyers_syms)})
+    
+                                    if q_resp.get("s") != "ok":
+                                        st.error(f"Fyers Quotes Error: {q_resp}")
+    
+                                    ltp_map = {}
+                                    if q_resp.get("s") == "ok":
+                                        for item in q_resp.get("d", []):
+                                            v = item.get("v", {})
+                                            ltp_map[item.get("n")] = float(v.get("lp", 0.0))
+    
+                                    live_rows = []
+                                    for _, r in active_watch_df.iterrows():
+                                        sym = r["Sym"]
+                                        fsym = f"NSE:{sym}-EQ"
+                                        ltp = ltp_map.get(fsym, 0.0)
+                                        bias = "BULLISH" if "BULLISH" in r["Bias"] else "BEARISH"
+                                        wall = float(r["Support_Wall"])
+                                        trig = float(r["Trigger_Level"])
+    
+                                        orh, orl = 0.0, 0.0
+                                        hist_resp = fyers.history({
+                                            "symbol": fsym, "resolution": "15", "date_format": "1",
+                                            "range_from": today_str, "range_to": today_str, "cont_flag": "1"
+                                        })
+                                        candles = hist_resp.get("candles", [])
+                                        if candles:
+                                            orh = float(candles[0][2])
+                                            orl = float(candles[0][3])
+    
+                                        status = "⏳ Waiting for 09:30 AM ORB (or Market Closed)"
+                                        if ltp <= 0:
+                                            status = "⚠️ No Live Quote"
+                                        elif dt_time(9, 15) <= now_t < dt_time(9, 30):
+                                            status = f"📊 Building 15m Range (H: {orh:.2f} | L: {orl:.2f})"
+                                        elif orh > 0:
+                                            if bias == "BULLISH":
+                                                if ltp > orh and ltp > trig and ltp > wall:
+                                                    status = f"🚀 INSTANT BREAKOUT! BUY {r['Recommended_Strike']}"
+                                                elif ltp < wall:
+                                                    status = "❌ Below Support Wall"
+                                                else:
+                                                    status = f"👀 Watching (Need > {max(orh, trig):.2f})"
+                                            else:
+                                                if ltp < orl and ltp < trig and ltp < wall:
+                                                    status = f"🔻 INSTANT BREAKDOWN! BUY {r['Recommended_Strike']}"
+                                                elif ltp > wall:
+                                                    status = "❌ Above Resistance Wall"
+                                                else:
+                                                    status = f"👀 Watching (Need < {min(orl, trig):.2f})"
+    
+                                        live_rows.append({
+                                            "Sym": sym,
+                                            "Bias": r["Bias"],
+                                            "Live_LTP": round(ltp, 2),
+                                            "15m_High (ORH)": round(orh, 2),
+                                            "15m_Low (ORL)": round(orl, 2),
+                                            "Wall": wall,
+                                            "Trigger": trig,
+                                            "Strike": r["Recommended_Strike"],
+                                            "Live_Status": status
+                                        })
+    
+                                    live_df = pd.DataFrame(live_rows)
+                                    triggered_df = live_df[live_df["Live_Status"].str.contains("INSTANT BREAK")]
+                                    if not triggered_df.empty:
+                                        st.success(f"🔔 BREAKOUT TRIGGERED AT {ist_now.strftime('%H:%M:%S')} IST!")
+                                        st.dataframe(triggered_df, use_container_width=True, hide_index=True)
+    
+                                    st.caption(f"Last Checked: {ist_now.strftime('%H:%M:%S')} IST | Scope: {watch_choice}")
+                                    st.dataframe(live_df, use_container_width=True, hide_index=True)
+    
+                                    if auto_poll:
+                                        time.sleep(10)
+                                        st.rerun()
+                                except Exception as e:
+                                    st.error(f"Fyers API Error: {e}")
+    
+    
+            # LIVE 9:15 AM MORNING OPEN TRIGGER, ENTRY, STOP-LOSS & TARGET FOR SHORTLISTED STOCKS
+            st.divider()
+            st.subheader("⏱️ 9:15 AM Morning Open Trigger, Entry, Stop-Loss & Target (Shortlisted Stocks)")
+            st.caption("Enter today's 9:15 AM Open price for any shortlisted stock to get automatic Entry, SL, and Target:")
+    
+            stk_candidates = []
+            for label, df_sub in [("🟢 Bullish Coil (CE)", coil_bull), ("🔴 Bearish Coil (PE)", coil_bear), ("🚀 Momentum BUY (CE)", bull), ("📉 Momentum SELL (PE)", bear)]:
+                for _, r in df_sub.iterrows():
+                    piv_s = round((r["High"] + r["Low"] + r["Close"]) / 3.0, 2)
+                    stk_candidates.append({"Stock": r["Sym"], "Scanner_Setup": label, "Prev_Close": round(float(r["Close"]), 2), "Today_Open_915": 0.0, "Pivot": piv_s, "CE_R1": round(2 * piv_s - r["Low"], 2), "CE_R2": round(piv_s + (r["High"] - r["Low"]), 2), "PE_S1": round(2 * piv_s - r["High"], 2), "PE_S2": round(piv_s - (r["High"] - r["Low"]), 2)})
+    
+            if not opt_breakouts.empty:
+                for _, r_opt in opt_breakouts.iterrows():
+                    eq_match = d_eq[d_eq["Sym"] == r_opt["Sym"]]
+                    if not eq_match.empty:
+                        rm = eq_match.iloc[0]
+                        piv_s = round((rm["High"] + rm["Low"] + rm["Close"]) / 3.0, 2)
+                        opt_lbl = "⚡ Option-Chain Bull (CE)" if "BULLISH" in r_opt["Bias"] else "⚡ Option-Chain Bear (PE)"
+                        stk_candidates.append({"Stock": rm["Sym"], "Scanner_Setup": opt_lbl, "Prev_Close": round(float(rm["Close"]), 2), "Today_Open_915": 0.0, "Pivot": piv_s, "CE_R1": round(2 * piv_s - rm["Low"], 2), "CE_R2": round(piv_s + (rm["High"] - rm["Low"]), 2), "PE_S1": round(2 * piv_s - rm["High"], 2), "PE_S2": round(piv_s - (rm["High"] - rm["Low"]), 2)})
+    
+            if stk_candidates:
+                stk_open_df = pd.DataFrame(stk_candidates).drop_duplicates(subset=["Stock"], keep="first")
+                edited_stk_open = st.data_editor(stk_open_df, disabled=["Stock", "Scanner_Setup", "Prev_Close", "Pivot", "CE_R1", "CE_R2", "PE_S1", "PE_S2"], use_container_width=True, hide_index=True, key=f"stk_morning_open_{dt}")
+    
+                def build_stk_plan(row):
+                    op = float(row["Today_Open_915"])
+                    if op <= 0:
+                        return pd.Series(["⏳ Enter 9:15 Open", "—", "—", "—", "—"])
+                    gap_pct = ((op - row["Prev_Close"]) / row["Prev_Close"]) * 100
+                    stk_nm = row["Stock"]
+                    is_bull_setup = "CE" in row["Scanner_Setup"]
+                    opt_side = "CE" if is_bull_setup else "PE"
+                    s_info = get_strikes(d_fo, stk_nm, op, opt_side, trade_dt=dt)
+                    strike_pick = f"{s_info['At-The-Money']} | {s_info['1-Step Out-Of-The-Money']}"
+    
+                    if is_bull_setup and op > row["CE_R2"]:
+                        r3 = round(row["CE_R1"] + (row["CE_R2"] - row["CE_R1"]) * 2, 2)
+                        return pd.Series([f"🟢 BIG GAP-UP: BUY CE ({gap_pct:+.2f}%)", strike_pick, f"Break above 15m High (Open: {op:.2f})", f"Below {row['CE_R2']:.2f} (R2)", f"{r3:.2f} (R3)"])
+                    elif is_bull_setup and op > row["CE_R1"]:
+                        return pd.Series([f"🟢 CONFIRMED CE BUY ({gap_pct:+.2f}% > R1)", strike_pick, f"Break above 15m High (Open: {op:.2f})", f"Below {row['CE_R1']:.2f} (R1)", f"{row['CE_R2']:.2f} (R2)"])
+                    elif not is_bull_setup and op < row["PE_S2"]:
+                        s3 = round(row["PE_S1"] - (row["PE_S1"] - row["PE_S2"]) * 2, 2)
+                        return pd.Series([f"🔴 BIG GAP-DOWN: BUY PE ({gap_pct:+.2f}%)", strike_pick, f"Break below 15m Low (Open: {op:.2f})", f"Above {row['PE_S2']:.2f} (S2)", f"{s3:.2f} (S3)"])
+                    elif not is_bull_setup and op < row["PE_S1"]:
+                        return pd.Series([f"🔴 CONFIRMED PE BUY ({gap_pct:+.2f}% < S1)", strike_pick, f"Break below 15m Low (Open: {op:.2f})", f"Above {row['PE_S1']:.2f} (S1)", f"{row['PE_S2']:.2f} (S2)"])
+                    elif (is_bull_setup and op < row["PE_S1"]) or (not is_bull_setup and op > row["CE_R1"]):
+                        return pd.Series([f"⚠️ TRAP / SKIP (Gapped {gap_pct:+.2f}% against setup)", "Do Not Trade", "—", "—", "—"])
+                    elif is_bull_setup:
+                        return pd.Series(["🟡 Watch CE Breakout", strike_pick, f"Stock crosses above {row['CE_R1']:.2f} (R1)", f"Below {row['Prev_Close']:.2f} (Prev Close)", f"{row['CE_R2']:.2f} (R2)"])
+                    else:
+                        return pd.Series(["🟠 Watch PE Breakdown", strike_pick, f"Stock drops below {row['PE_S1']:.2f} (S1)", f"Above {row['Prev_Close']:.2f} (Prev Close)", f"{row['PE_S2']:.2f} (S2)"])
+    
+                edited_stk_open[["Morning_Action", "Option_Strike_To_Buy", "Stock_Entry_Trigger", "Stock_Stop_Loss", "Stock_Target"]] = edited_stk_open.apply(build_stk_plan, axis=1)
+                if (edited_stk_open["Today_Open_915"] > 0).any():
+                    st.dataframe(
+                        edited_stk_open[edited_stk_open["Today_Open_915"] > 0][["Stock", "Scanner_Setup", "Prev_Close", "Today_Open_915", "Morning_Action", "Option_Strike_To_Buy", "Stock_Entry_Trigger", "Stock_Stop_Loss", "Stock_Target"]],
+                        use_container_width=True, hide_index=True
+                    )
+            else:
+                st.info("No Mode 1 or Mode 2 stocks shortlisted for this date.")
+    
+            all_syms = sorted(d_eq["Sym"].unique())
+            auto_picks = (coil_bull["Sym"].tolist() + bull["Sym"].tolist())[:3]
+            inspect_syms = st.multiselect(f"🔎 Inspect Specific Stocks on {dt}", options=all_syms, default=[s for s in auto_picks if s in all_syms], key=f"inspect_{dt}")
+            if inspect_syms:
+                st.dataframe(d_eq[d_eq["Sym"].isin(inspect_syms)][["Sym", "TradDt", "Close", "Chg%", "Range_Ratio", "Vol_Spike", "CLV", "OI_Signal"]], use_container_width=True, hide_index=True)
+    
+            st.subheader("🏦 Institutional Turnover & Volume Spikes")
+            st.dataframe(liq[(liq["Vol_Spike"] >= 2.0) & (liq["Cr"] >= 50)].sort_values("Cr", ascending=False).head(15)[["Sym", "Sector", "Close", "Chg%", "Vol_Spike", "Cr", "OI_Signal"]], use_container_width=True, hide_index=True)
+    
+            # --- INSTITUTIONAL TURNOVER & OI ACTIVITY IN F&O STOCK STRIKES ---
+            st.divider()
+            st.subheader(f"🏦 Institutional Turnover & OI Activity in F&O Stock Strikes ({dt})")
+            if not d_fo.empty and "FinInstrmTp" in d_fo.columns and "OptnTp" in d_fo.columns:
+                all_sto = d_fo[
+                    (d_fo["FinInstrmTp"].astype(str).str.strip() == "STO") &
+                    (d_fo["OptnTp"].astype(str).str.strip().isin(["CE", "PE"]))
+                ].copy()
+    
+                if not all_sto.empty:
+                    all_sto["TckrSymb"] = all_sto["TckrSymb"].astype(str).str.strip()
+                    all_sto["Sector"] = all_sto["TckrSymb"].map(sec_map).fillna("Other / F&O")
+                    all_sto["Cr"] = all_sto["TtlTrfVal"] / 1e7
+                    all_sto["Chg%"] = np.where(
+                        all_sto["PrvsClsgPric"] > 0,
+                        ((all_sto["ClsPric"] - all_sto["PrvsClsgPric"]) / all_sto["PrvsClsgPric"]) * 100,
+                        0.0
+                    )
+                    all_sto["Strk_Int"] = all_sto["StrkPric"].apply(
+                        lambda x: int(x) if float(x).is_integer() else round(float(x), 2)
+                    )
+                    all_sto["Activity"] = np.where(
+                        (all_sto["Chg%"] > 0) & (all_sto["ChngInOpnIntrst"] > 0), "🟢 Option Buying",
+                        np.where((all_sto["Chg%"] < 0) & (all_sto["ChngInOpnIntrst"] > 0), "🔴 Option Writing",
+                        np.where(all_sto["Chg%"] > 0, "🟡 Short Covering", "🟠 Long Unwinding"))
+                    )
+    
+                    f1, f2 = st.columns(2)
+                    avail_sectors = sorted(all_sto["Sector"].unique())
+                    sel_sto_sectors = f1.multiselect(
+                        "Filter by Sector (Empty = All)",
+                        options=avail_sectors,
+                        default=[],
+                        key=f"inst_stk_sec_{dt}"
+                    )
+                    activity_opts = ["🟢 Option Buying", "🔴 Option Writing", "🟡 Short Covering", "🟠 Long Unwinding"]
+                    sel_sto_activity = f2.multiselect(
+                        "Filter by Activity Signal (Empty = All)",
+                        options=activity_opts,
+                        default=[],
+                        key=f"inst_stk_act_{dt}"
+                    )
+    
+                    filtered_sto = all_sto.copy()
+                    if sel_sto_sectors:
+                        filtered_sto = filtered_sto[filtered_sto["Sector"].isin(sel_sto_sectors)]
+                    if sel_sto_activity:
+                        filtered_sto = filtered_sto[filtered_sto["Activity"].isin(sel_sto_activity)]
+    
+                    s_col1, s_col2, s_col3 = st.columns([3, 1, 1])
+                    avail_fo_stocks = sorted(filtered_sto["TckrSymb"].unique())
+                    sel_fo_stocks = s_col1.multiselect(
+                        "Filter F&O Stocks (Leave empty for Top Active Stocks)",
+                        options=avail_fo_stocks,
+                        default=[],
+                        key=f"inst_stk_filter_{dt}"
+                    )
+                    top_n_stocks = s_col2.number_input(
+                        "Top Active Stocks",
+                        min_value=5,
+                        max_value=50,
+                        value=15,
+                        step=5,
+                        key=f"top_n_fo_stk_{dt}"
+                    )
+                    top_n_stk_strikes = s_col3.number_input(
+                        "Top Strikes / Stock",
+                        min_value=1,
+                        max_value=10,
+                        value=2,
+                        step=1,
+                        key=f"top_n_stk_strk_{dt}"
+                    )
+    
+            st.subheader("🧱 F&O Option Walls, Max Pain & Expiry Risk (Selected Date)")
+            if not d_fo.empty and "OptnTp" in d_fo.columns:
+                active_stock_fo = d_fo[(d_fo["XpryDt"] > dt) & (d_fo["OptnTp"].isin(["CE", "PE"]))].copy()
+                wall_rows = []
+                top_fo_syms = liq.nlargest(20, "Cr")["Sym"].tolist()
+                for sym in top_fo_syms:
+                    sub_opt = active_stock_fo[active_stock_fo["TckrSymb"].astype(str).str.strip() == sym].copy()
+                    if sub_opt.empty:
+                        continue
+                    near_exp = sub_opt["XpryDt"].min()
+                    exp_df = sub_opt[sub_opt["XpryDt"] == near_exp]
+                    dte = (pd.to_datetime(near_exp) - pd.to_datetime(dt)).days
+                    ce_df, pe_df = exp_df[exp_df["OptnTp"] == "CE"], exp_df[exp_df["OptnTp"] == "PE"]
+                    if ce_df.empty or pe_df.empty:
+                        continue
+                    res_strike, sup_strike = ce_df.loc[ce_df["OpnIntrst"].idxmax(), "StrkPric"], pe_df.loc[pe_df["OpnIntrst"].idxmax(), "StrkPric"]
+                    strikes = sorted(exp_df["StrkPric"].unique())
+                    min_pain, max_pain_strike = float("inf"), strikes[0]
+                    for s in strikes:
+                        pain = ((s - ce_df["StrkPric"]).clip(lower=0) * ce_df["OpnIntrst"]).sum() + ((pe_df["StrkPric"] - s).clip(lower=0) * pe_df["OpnIntrst"]).sum()
+                        if pain < min_pain:
+                            min_pain, max_pain_strike = pain, s
+                    spot_vals = d_eq.loc[d_eq["Sym"] == sym, "Close"].values
+                    wall_rows.append({"Sym": sym, "Expiry": near_exp, "Spot": round(float(spot_vals[0]), 2) if len(spot_vals) > 0 else np.nan, "Support_Wall (Max PE OI)": sup_strike, "Resistance_Wall (Max CE OI)": res_strike, "Max_Pain": max_pain_strike, "Days_to_Expiry": dte, "Theta_Alert": "⚠️ High Decay (Use ATM)" if dte <= 4 else "✅ Safe Time Value"})
+                if wall_rows:
+                    st.dataframe(pd.DataFrame(wall_rows), use_container_width=True, hide_index=True)
+    
+                st.divider()
+                st.subheader(f"🔎 Inspect Specific Stock Option Strikes ({dt})")
+                sto_opts = active_stock_fo[active_stock_fo["FinInstrmTp"] == "STO"].copy() if "FinInstrmTp" in active_stock_fo.columns else active_stock_fo.copy()
+                if not sto_opts.empty:
+                    sto_opts["TckrSymb"] = sto_opts["TckrSymb"].astype(str).str.strip()
+                    fo_stock_list = sorted(sto_opts["TckrSymb"].unique())
+                    default_fo_stock = next((s for s in (coil_bull["Sym"].tolist() + bull["Sym"].tolist() + top_fo_syms) if s in fo_stock_list), fo_stock_list[0])
+                    sel_fo_stock = st.selectbox("Select F&O Stock to Inspect Option Chain Strikes", options=fo_stock_list, index=fo_stock_list.index(default_fo_stock), key=f"sto_pick_{dt}")
+                    stock_chain_all = sto_opts[sto_opts["TckrSymb"] == sel_fo_stock].copy()
+                    sel_sto_exp = st.selectbox(f"Select Expiry for {sel_fo_stock}", options=sorted(stock_chain_all["XpryDt"].unique()), index=0, key=f"sto_exp_{sel_fo_stock}_{dt}")
+                    chain_s = stock_chain_all[stock_chain_all["XpryDt"] == sel_sto_exp].copy()
+                    chain_s["Strk_Val"] = chain_s["StrkPric"].apply(lambda x: int(x) if float(x).is_integer() else round(float(x), 2))
+                    spot_match = d_eq.loc[d_eq["Sym"] == sel_fo_stock, "Close"].values
+                    spot_s = round(float(spot_match[0]), 2) if len(spot_match) > 0 else float(chain_s["Strk_Val"].median())
+                    all_s_strikes = sorted(chain_s["Strk_Val"].unique())
+                    picked_s_strikes = st.multiselect(f"Select Strikes for {sel_fo_stock} (Expiry: {sel_sto_exp} | Spot: {spot_s})", options=all_s_strikes, default=sorted(sorted(all_s_strikes, key=lambda s: abs(s - spot_s))[:3]), key=f"sto_strikes_{sel_fo_stock}_{sel_sto_exp}_{dt}")
+                    if picked_s_strikes:
+                        sub_s_chain = chain_s[chain_s["Strk_Val"].isin(picked_s_strikes)].sort_values(["Strk_Val", "OptnTp"]).copy()
+                        sub_s_chain["Chg%"] = np.where(sub_s_chain["PrvsClsgPric"] > 0, ((sub_s_chain["ClsPric"] - sub_s_chain["PrvsClsgPric"]) / sub_s_chain["PrvsClsgPric"]) * 100, 0.0)
+                        sub_s_chain["Cr"] = sub_s_chain["TtlTrfVal"] / 1e7
+                        sub_s_chain["Activity"] = np.where((sub_s_chain["Chg%"] > 0) & (sub_s_chain["ChngInOpnIntrst"] > 0), "🟢 Option Buying", np.where((sub_s_chain["Chg%"] < 0) & (sub_s_chain["ChngInOpnIntrst"] > 0), "🔴 Option Writing", np.where(sub_s_chain["Chg%"] > 0, "🟡 Short Covering", "🟠 Long Unwinding")))
+                        cols_s = ["TckrSymb", "Strk_Val", "OptnTp", "ClsPric", "Chg%", "TtlTradgVol", "Cr", "OpnIntrst", "ChngInOpnIntrst", "Activity"]
+                        ren_s = {"TckrSymb": "Stock", "Strk_Val": "Strike", "OptnTp": "Type", "ClsPric": "Close", "TtlTradgVol": "Volume", "OpnIntrst": "OI", "ChngInOpnIntrst": "OI_Chg"}
+                        st.dataframe(sub_s_chain[cols_s].rename(columns=ren_s), use_container_width=True, hide_index=True)
+    
+                st.divider()
+                st.subheader(f"📐 F&O Stocks ATM Straddle Expected Move, OI Wall Shift & Squeeze Alerts ({dt})")
+                scan_focus_syms = list(dict.fromkeys(coil_bull["Sym"].tolist() + coil_bear["Sym"].tolist() + bull["Sym"].tolist() + bear["Sym"].tolist() + top_fo_syms[:15]))
+                stk_adv_rows = [res for sym in scan_focus_syms if len(sp_vals := d_eq.loc[d_eq["Sym"] == sym, "Close"].values) > 0 and (res := build_straddle_and_shift(active_stock_fo, prev_fo, sym, float(sp_vals[0]), dt)) is not None]
+                if stk_adv_rows:
+                    stk_adv_df = pd.DataFrame(stk_adv_rows)
+                    st.dataframe(stk_adv_df, use_container_width=True, hide_index=True)
+                    s_exp1, s_exp2 = st.columns(2)
+                    s_exp1.download_button("📥 Download F&O Stocks Straddle & Squeeze Report (CSV)", data=stk_adv_df.to_csv(index=False).encode("utf-8"), file_name=f"NSE_FO_Stocks_Analysis_{dt}.csv", mime="text/csv")
+                    tv_stk_symbols = list(dict.fromkeys(coil_bull["Sym"].tolist() + coil_bear["Sym"].tolist() + bull["Sym"].tolist() + bear["Sym"].tolist())) or stk_adv_df["Symbol"].tolist()
+                    s_exp2.download_button("📺 Export Scanner Picks Watchlist (TradingView .txt)", data=",".join([f"NSE:{s}" for s in tv_stk_symbols]).encode("utf-8"), file_name=f"TV_Stocks_Watchlist_{dt}.txt", mime="text/plain")
+    
+            st.divider()
+            all_dates = sorted(eq_df["TradDt"].unique())
+            if len(all_dates) > 1:
+                first_dt, last_dt = all_dates[0], all_dates[-1]
+                st.subheader(f"📆 Full-Period Positional Trend ({first_dt} to {last_dt})")
+                period_df = eq_df[eq_df["TradDt"] == last_dt][["Sym", "Sector", "Close"]].rename(columns={"Close": "End_Close"}).merge(eq_df[eq_df["TradDt"] == first_dt][["Sym", "Close"]].rename(columns={"Close": "Start_Close"}), on="Sym").merge(eq_df.groupby("Sym", as_index=False)["Vol_Spike"].mean().rename(columns={"Vol_Spike": "Avg_Vol_Spike"}), on="Sym")
+                period_df["Period_Return%"] = (((period_df["End_Close"] - period_df["Start_Close"]) / period_df["Start_Close"]) * 100).round(2)
+                p1, p2 = st.columns(2)
+                p_cols = ["Sym", "Sector", "Start_Close", "End_Close", "Period_Return%", "Avg_Vol_Spike"]
+                p1.markdown("**🏆 Top 10 Positional Gainers (Full Window)**")
+                p1.dataframe(period_df.nlargest(10, "Period_Return%")[p_cols], use_container_width=True, hide_index=True)
+                p2.markdown("**📉 Top 10 Positional Losers (Full Window)**")
+                p2.dataframe(period_df.nsmallest(10, "Period_Return%")[p_cols], use_container_width=True, hide_index=True)
+    else:
+        st.info("Upload files above to start.")
