@@ -392,8 +392,8 @@ def format_fyers_option_symbol(sym, expiry_str, strike, opt_tp, all_expiries_for
     dd = dt_exp.strftime("%d")
     return f"NSE:{sym}{yy}{m_code}{dd}{k_str}{opt_tp}"
 
-def extract_index_eod_traps(active_fo, idx_sym, exp_dt):
-    """Finds top trapped CE & PE Option Writing strikes from EOD Bhavcopy for selected index."""
+def extract_index_eod_traps(active_fo, idx_sym, exp_dt, spot_px=None, allowed_strikes=None, scope_mode="selected"):
+    """Finds top trapped CE & PE Option Writing strikes using either Selected Strikes or ATM Zone (±1.5%)."""
     sub = active_fo[
         (active_fo["FinInstrmTp"] == "IDO") &
         (active_fo["TckrSymb"].astype(str).str.strip() == idx_sym) &
@@ -402,11 +402,34 @@ def extract_index_eod_traps(active_fo, idx_sym, exp_dt):
     ].copy()
     if sub.empty:
         return None
-    sub["Chg%"] = np.where(sub["PrvsClsgPric"] > 0, ((sub["ClsPric"] - sub["PrvsClsgPric"]) / sub["PrvsClsgPric"]) * 100, 0.0)
-    sub["Is_Writing"] = (sub["Chg%"] < 0) & (sub["ChngInOpnIntrst"] > 0)
 
-    ce_df = sub[sub["OptnTp"] == "CE"].copy()
-    pe_df = sub[sub["OptnTp"] == "PE"].copy()
+    sub["Strk_Clean"] = sub["StrkPric"].apply(lambda x: int(x) if float(x).is_integer() else round(float(x), 2))
+    fmt_k = lambda v: int(v) if float(v).is_integer() else round(float(v), 2)
+
+    # Full-chain OI walls for broad structural context
+    ce_all = sub[sub["OptnTp"] == "CE"]
+    pe_all = sub[sub["OptnTp"] == "PE"]
+    if ce_all.empty or pe_all.empty:
+        return None
+    ce_wall_full = fmt_k(ce_all.loc[ce_all["OpnIntrst"].idxmax(), "StrkPric"])
+    pe_wall_full = fmt_k(pe_all.loc[pe_all["OpnIntrst"].idxmax(), "StrkPric"])
+
+    # Apply chosen scope filter
+    if scope_mode == "selected" and allowed_strikes:
+        sub_focus = sub[sub["Strk_Clean"].isin(allowed_strikes)].copy()
+    elif spot_px and spot_px > 0:
+        sub_focus = sub[(sub["StrkPric"] >= spot_px * 0.985) & (sub["StrkPric"] <= spot_px * 1.015)].copy()
+    else:
+        sub_focus = sub.copy()
+
+    if sub_focus.empty:
+        sub_focus = sub.copy()
+
+    sub_focus["Chg%"] = np.where(sub_focus["PrvsClsgPric"] > 0, ((sub_focus["ClsPric"] - sub_focus["PrvsClsgPric"]) / sub_focus["PrvsClsgPric"]) * 100, 0.0)
+    sub_focus["Is_Writing"] = (sub_focus["Chg%"] < 0) & (sub_focus["ChngInOpnIntrst"] > 0)
+
+    ce_df = sub_focus[sub_focus["OptnTp"] == "CE"].copy()
+    pe_df = sub_focus[sub_focus["OptnTp"] == "PE"].copy()
     if ce_df.empty or pe_df.empty:
         return None
 
@@ -420,7 +443,6 @@ def extract_index_eod_traps(active_fo, idx_sym, exp_dt):
     ce_fsym = format_fyers_option_symbol(idx_sym, exp_dt, top_ce["StrkPric"], "CE", all_exps)
     pe_fsym = format_fyers_option_symbol(idx_sym, exp_dt, top_pe["StrkPric"], "PE", all_exps)
 
-    fmt_k = lambda v: int(v) if float(v).is_integer() else round(float(v), 2)
     return {
         "idx": idx_sym,
         "expiry": exp_dt,
@@ -434,8 +456,8 @@ def extract_index_eod_traps(active_fo, idx_sym, exp_dt):
         "pe_oi_chg": int(top_pe["ChngInOpnIntrst"]),
         "pe_writing": bool(top_pe["Is_Writing"]),
         "pe_fsym": pe_fsym,
-        "ce_wall": fmt_k(ce_df.loc[ce_df["OpnIntrst"].idxmax(), "StrkPric"]),
-        "pe_wall": fmt_k(pe_df.loc[pe_df["OpnIntrst"].idxmax(), "StrkPric"]),
+        "ce_wall": ce_wall_full,
+        "pe_wall": pe_wall_full,
     }
 
 def evaluate_index_playbook(trap_info, ce_ltp, pe_ltp, ce_15m_close=None, pe_15m_close=None):
@@ -680,6 +702,20 @@ if bse_files or nse_files:
                     # ==========================================================
                     st.divider()
                     st.subheader(f"🤖 Automated Index EOD Trap Playbook & Live Execution ({sel_idx} | {near_exp_i})")
+
+                    trap_scope = st.radio(
+                        "🎯 Strike Selection Scope for EOD Seller Trap Detection",
+                        ["🎯 Selected Strikes (from Table Above)", "📐 ATM Zone (±1.5% of Spot)"],
+                        horizontal=True,
+                        key=f"trap_scope_{sel_idx}_{near_exp_i}_{dt}"
+                    )
+                    scope_code = "selected" if trap_scope.startswith("🎯") else "atm"
+                    trap_data = extract_index_eod_traps(
+                        active_fo, sel_idx, near_exp_i,
+                        spot_px=spot_val,
+                        allowed_strikes=picked_strikes,
+                        scope_mode=scope_code
+                    )
 
                     trap_data = extract_index_eod_traps(active_fo, sel_idx, near_exp_i)
                     if trap_data:
