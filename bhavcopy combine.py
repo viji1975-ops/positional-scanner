@@ -591,10 +591,10 @@ if bse_files or nse_files:
                         idx_period = e_idx.merge(s_idx, on="Index").merge(v_idx, on="Index")
                         idx_period["Period_Return%"] = (((idx_period["End_Close"] - idx_period["Start_Close"]) / idx_period["Start_Close"]) * 100).round(2)
                         st.dataframe(idx_period.sort_values("Period_Return%", ascending=False), use_container_width=True, hide_index=True)
-            else:
-                    st.warning("No active Index Futures (IDF) rows found in the uploaded F&O Bhavcopy for this date.")
-        else:
-                st.warning("Please upload NSE F&O Bhavcopy files to view Index setups.")
+                else:
+                        st.warning("No active Index Futures (IDF) rows found in the uploaded F&O Bhavcopy for this date.")
+                else:
+                        st.warning("Please upload NSE F&O Bhavcopy files to view Index setups.")
 
         # SEGMENT 2: STOCKS SCANNER
         else:
