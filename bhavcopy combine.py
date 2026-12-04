@@ -599,15 +599,26 @@ if bse_files or nse_files:
                         idx_period["Period_Return%"] = (((idx_period["End_Close"] - idx_period["Start_Close"]) / idx_period["Start_Close"]) * 100).round(2)
                         st.dataframe(idx_period.sort_values("Period_Return%", ascending=False), use_container_width=True, hide_index=True)
 
-            # Index ATM/OTM Short-Covering Squeeze Scanner
+            # Index ATM/OTM Short-Covering Squeeze Scanner with Dropdown Filter
             if not d_fo.empty and "OptnTp" in d_fo.columns:
                 ido = d_fo[(d_fo["FinInstrmTp"] == "IDO") & (d_fo["OptnTp"].isin(["CE", "PE"])) & (d_fo["XpryDt"] >= dt)].copy()
                 if not ido.empty:
                     ido["Chg%"] = np.where(ido["PrvsClsgPric"] > 0, ((ido["ClsPric"] - ido["PrvsClsgPric"]) / ido["PrvsClsgPric"]) * 100, 0.0)
                     ido["Cr"] = ido["TtlTrfVal"] / 1e7
-                    sq_idx = ido[(ido["Chg%"] > 8.0) & (ido["ChngInOpnIntrst"] < 0) & (ido["Cr"] >= 200.0)].copy()
+                    sq_idx = ido[(ido["Chg%"] > 8.0) & (ido["ChngInOpnIntrst"] < 0) & (ido["Cr"] >= 50.0)].copy()
                     st.divider()
                     st.subheader(f"🔥 Index Option Short-Covering Squeeze Alerts ({dt})")
+
+                    avail_sq_indices = ["All Indices"] + sorted(ido["TckrSymb"].dropna().unique().tolist())
+                    sel_sq_idx = st.selectbox(
+                        "Select Index to View Short-Covering Squeezes",
+                        avail_sq_indices,
+                        key="idx_squeeze_filter"
+                    )
+
+                    if sel_sq_idx != "All Indices":
+                        sq_idx = sq_idx[sq_idx["TckrSymb"] == sel_sq_idx].copy()
+
                     if not sq_idx.empty:
                         sq_idx["Squeeze_Alert"] = np.where(
                             sq_idx["OptnTp"] == "CE",
@@ -622,7 +633,7 @@ if bse_files or nse_files:
                             hide_index=True
                         )
                     else:
-                        st.info(f"No major Index short-covering squeeze (>8% price jump + OI drop + ₹200 Cr turnover) detected on {dt}.")
+                        st.info(f"No short-covering squeeze (>8% price jump + OI drop + ₹50 Cr turnover) detected for {sel_sq_idx} on {dt}.")
 
         # SEGMENT 2: STOCKS SCANNER
         else:
