@@ -1596,8 +1596,8 @@ if bse_files or nse_files:
     st.divider()
     st.subheader(f"🏆 Top 8 F&O Stock Seller Traps & Live Batch Scanner ({dt})")
     
-_fo_src = day_fo if "day_fo" in locals() and not day_fo.empty else (fo_df[fo_df["TradDt"] == dt] if "fo_df" in locals() and not fo_df.empty else pd.DataFrame())
-top_stocks_df, stock_trap_map = rank_top_fo_stocks(_fo_src, top_n=8)
+ _fo_src = day_fo if "day_fo" in locals() and not day_fo.empty else (fo_df[fo_df["TradDt"] == dt] if "fo_df" in locals() and not fo_df.empty else pd.DataFrame())
+ top_stocks_df, stock_trap_map = rank_top_fo_stocks(_fo_src, top_n=8)
 
     
     if top_stocks_df.empty:
