@@ -296,18 +296,25 @@ def scan_option_chain_breakouts(d_fo, d_eq, trade_dt, min_turnover_cr=100.0, top
 
         is_buy = lambda r: (r["Chg%"] > 3.0) and (r["ChngInOpnIntrst"] > 0)
         is_write = lambda r: (r["Chg%"] < -3.0) and (r["ChngInOpnIntrst"] > 0)
+        is_squeeze = lambda r: (r["Chg%"] > 15.0) and (r["ChngInOpnIntrst"] < 0)
 
-        if is_buy(atm_ce) or is_buy(otm_ce) and is_write(atm_pe) and clv >= 0.60 and "Long Buildup" in oi_sig or "Short Covering" in oi_sig:
+        # Check ATM/OTM Short Covering Squeeze
+        ce_sq_legs = [f"{fmt_k(r['StrkPric'])} CE (+{r['Chg%']:.1f}%)" for r in (atm_ce, otm_ce) if is_squeeze(r)]
+        pe_sq_legs = [f"{fmt_k(r['StrkPric'])} PE (+{r['Chg%']:.1f}%)" for r in (atm_pe, otm_pe) if is_squeeze(r)]
+        ce_sq_badge = f"🔥 CE Squeeze: {', '.join(ce_sq_legs)}" if ce_sq_legs else "-"
+        pe_sq_badge = f"🔥 PE Squeeze: {', '.join(pe_sq_legs)}" if pe_sq_legs else "-"
+
+        if (is_buy(atm_ce) or is_buy(otm_ce) or is_squeeze(atm_ce) or is_squeeze(otm_ce)) and is_write(atm_pe) and clv >= 0.60 and ("Long Buildup" in oi_sig or "Short Covering" in oi_sig):
             ce_cr = round(float(atm_ce["Cr"] + otm_ce["Cr"]), 2)
             oi_jump = (otm_ce["ChngInOpnIntrst"] / max(float(otm_ce["OpnIntrst"] - otm_ce["ChngInOpnIntrst"]), 1.0)) * 100
-            if ce_cr >= min_turnover_cr and oi_jump >= 10.0:
-                results.append({"Sym": sym, "Expiry": near_exp, "Spot": round(float(spot), 2), "Bias": "🟢 BULLISH", "Support_Wall": fmt_k(atm_k), "Trigger_Level": fmt_k(otm_ce_k), "Recommended_Strike": f"{fmt_k(otm_ce_k)} CE @ ₹{otm_ce['ClsPric']:.2f}", "Opt_Turnover_Cr": ce_cr, "OTM_OI_Chg": int(otm_ce["ChngInOpnIntrst"]), "OTM_OI_Jump%": round(oi_jump, 1), "Conviction_Score": round(ce_cr * (oi_jump / 100.0), 2)})
+            if ce_cr >= min_turnover_cr and (oi_jump >= 10.0 or bool(ce_sq_legs)):
+                results.append({"Sym": sym, "Expiry": near_exp, "Spot": round(float(spot), 2), "Bias": "🟢 BULLISH", "Squeeze_Alert": ce_sq_badge, "Support_Wall": fmt_k(atm_k), "Trigger_Level": fmt_k(otm_ce_k), "Recommended_Strike": f"{fmt_k(otm_ce_k)} CE @ ₹{otm_ce['ClsPric']}", "Opt_Turnover_Cr": ce_cr, "OTM_OI_Chg": int(otm_ce["ChngInOpnIntrst"]), "OTM_OI_Jump%": round(float(oi_jump), 1), "Conviction_Score": round(float(ce_cr * 0.1 + max(oi_jump, 0) * 0.5 + (25.0 if ce_sq_legs else 0.0)), 2)})
 
-        if (is_buy(atm_pe) or is_buy(otm_pe)) and is_write(atm_ce) and clv <= 0.40 and ("Short Buildup" in oi_sig or "Long Unwinding" in oi_sig):
+        if (is_buy(atm_pe) or is_buy(otm_pe) or is_squeeze(atm_pe) or is_squeeze(otm_pe)) and is_write(atm_ce) and clv <= 0.40 and ("Short Buildup" in oi_sig or "Long Unwinding" in oi_sig):
             pe_cr = round(float(atm_pe["Cr"] + otm_pe["Cr"]), 2)
             oi_jump = (otm_pe["ChngInOpnIntrst"] / max(float(otm_pe["OpnIntrst"] - otm_pe["ChngInOpnIntrst"]), 1.0)) * 100
-            if pe_cr >= min_turnover_cr and oi_jump >= 10.0:
-                results.append({"Sym": sym, "Expiry": near_exp, "Spot": round(float(spot), 2), "Bias": "🔴 BEARISH", "Support_Wall": fmt_k(atm_k), "Trigger_Level": fmt_k(otm_pe_k), "Recommended_Strike": f"{fmt_k(otm_pe_k)} PE @ ₹{otm_pe['ClsPric']:.2f}", "Opt_Turnover_Cr": pe_cr, "OTM_OI_Chg": int(otm_pe["ChngInOpnIntrst"]), "OTM_OI_Jump%": round(oi_jump, 1), "Conviction_Score": round(pe_cr * (oi_jump / 100.0), 2)})
+            if pe_cr >= min_turnover_cr and (oi_jump >= 10.0 or bool(pe_sq_legs)):
+                results.append({"Sym": sym, "Expiry": near_exp, "Spot": round(float(spot), 2), "Bias": "🔴 BEARISH", "Squeeze_Alert": pe_sq_badge, "Support_Wall": fmt_k(atm_k), "Trigger_Level": fmt_k(otm_pe_k), "Recommended_Strike": f"{fmt_k(otm_pe_k)} PE @ ₹{otm_pe['ClsPric']}", "Opt_Turnover_Cr": pe_cr, "OTM_OI_Chg": int(otm_pe["ChngInOpnIntrst"]), "OTM_OI_Jump%": round(float(oi_jump), 1), "Conviction_Score": round(float(pe_cr * 0.1 + max(oi_jump, 0) * 0.5 + (25.0 if pe_sq_legs else 0.0)), 2)})
 
     out = pd.DataFrame(results)
     if not out.empty:
