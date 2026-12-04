@@ -1758,4 +1758,4 @@ if bse_files or nse_files:
                     except Exception as se_err:
                         st.error(f"Stock Evaluation Error: {se_err}")
         else:
-        st.info("Upload files above to start.")
+            st.info("Upload files above to start.")
