@@ -1255,6 +1255,8 @@ if bse_files or nse_files:
                     (sniper_df["Bias"].str.contains("BULLISH") & (sniper_df["Spot"] > sniper_df["Support_Wall"])) |
                     (sniper_df["Bias"].str.contains("BEARISH") & (sniper_df["Spot"] < sniper_df["Support_Wall"]))
                 )
+                sniper_df["OTM_OI_Jump%"] = sniper_df["OTM_OI_Jump%"].clip(lower=-100.0, upper=500.0)
+                sniper_df["Conviction_Score"] = (sniper_df["Opt_Turnover_Cr"] * 0.4) + (sniper_df["OTM_OI_Jump%"] * 0.6)
                 top4_sniper = sniper_df[wall_ok & (sniper_df["Trigger_Dist%"] <= 1.5) & (sniper_df["OTM_OI_Jump%"] >= 100.0)].copy()
                 if top4_sniper.empty:
                     top4_sniper = sniper_df[wall_ok & (sniper_df["Trigger_Dist%"] <= 2.5)].copy()
