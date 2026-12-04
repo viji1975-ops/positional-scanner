@@ -168,11 +168,21 @@ def load_all(bse_blobs, nse_blobs):
     eq_list, fo_list = [], []
     for name, raw in bse_blobs:
         for df in read_upload(pd.io.common.BytesIO(raw), name):
-            df["Src"] = "BSE"
-            if "SctySrs" in df.columns:
-                srs = df["SctySrs"].astype(str).str.strip()
-                df = df[srs.isin(["A", "B", "X", "T", "EQ", "BE"])]
-            eq_list.append(df)
+            has_fo_bse = "OptnTp" in df.columns or (
+                "FinInstrmTp" in df.columns and
+                df["FinInstrmTp"].astype(str).isin(["STF", "STO", "IDF", "IDO"]).any()
+            )
+            if has_fo_bse:
+                if "FinInstrmTp" in df.columns:
+                    df = df[df["FinInstrmTp"].astype(str).isin(["STF", "STO", "IDF", "IDO"])]
+                df["Src"] = "BSE"
+                fo_list.append(df)
+            else:
+                df["Src"] = "BSE"
+                if "SctySrs" in df.columns:
+                    srs = df["SctySrs"].astype(str).str.strip()
+                    df = df[srs.isin(["A", "B", "X", "T", "EQ", "BE"])]
+                eq_list.append(df)
     for name, raw in nse_blobs:
         for df in read_upload(pd.io.common.BytesIO(raw), name):
             has_fo = "OptnTp" in df.columns or (
@@ -446,8 +456,12 @@ def extract_index_eod_traps(active_fo, idx_sym, exp_dt, spot_px=None, allowed_st
     top_pe = (pe_wr if not pe_wr.empty else pe_df).sort_values("ChngInOpnIntrst", ascending=False).iloc[0]
 
     all_exps = sorted(active_fo[active_fo["TckrSymb"].astype(str).str.strip() == idx_sym]["XpryDt"].unique())
-    ce_fsym = format_fyers_option_symbol(idx_sym, exp_dt, top_ce["StrkPric"], "CE", all_exps)
-    pe_fsym = format_fyers_option_symbol(idx_sym, exp_dt, top_pe["StrkPric"], "PE", all_exps)
+    if idx_sym in ("SENSEX", "BANKEX") and "FinInstrmNm" in top_ce and pd.notna(top_ce["FinInstrmNm"]):
+        ce_fsym = f"BSE:{str(top_ce['FinInstrmNm']).strip()}"
+        pe_fsym = f"BSE:{str(top_pe['FinInstrmNm']).strip()}"
+    else:
+        ce_fsym = format_fyers_option_symbol(idx_sym, exp_dt, top_ce["StrkPric"], "CE", all_exps)
+        pe_fsym = format_fyers_option_symbol(idx_sym, exp_dt, top_pe["StrkPric"], "PE", all_exps)
 
     return {
         "idx": idx_sym,
