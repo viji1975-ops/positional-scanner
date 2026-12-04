@@ -1757,5 +1757,5 @@ if bse_files or nse_files:
                                             st.error(f"❌ Fyers Order Rejected: {ord_s}")
                     except Exception as se_err:
                         st.error(f"Stock Evaluation Error: {se_err}")
-        else:
-            st.info("Upload files above to start.")
+else:
+                st.info("Upload files above to start.")
