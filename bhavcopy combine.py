@@ -605,7 +605,9 @@ if bse_files or nse_files:
                 if not ido.empty:
                     ido["Chg%"] = np.where(ido["PrvsClsgPric"] > 0, ((ido["ClsPric"] - ido["PrvsClsgPric"]) / ido["PrvsClsgPric"]) * 100, 0.0)
                     ido["Cr"] = ido["TtlTrfVal"] / 1e7
-                    sq_idx = ido[(ido["Chg%"] > 15.0) & (ido["ChngInOpnIntrst"] < 0) & (ido["Cr"] >= 500.0)].copy()
+                    sq_idx = ido[(ido["Chg%"] > 8.0) & (ido["ChngInOpnIntrst"] < 0) & (ido["Cr"] >= 200.0)].copy()
+                    st.divider()
+                    st.subheader(f"🔥 Index Option Short-Covering Squeeze Alerts ({dt})")
                     if not sq_idx.empty:
                         sq_idx["Squeeze_Alert"] = np.where(
                             sq_idx["OptnTp"] == "CE",
@@ -613,14 +615,14 @@ if bse_files or nse_files:
                             "🔥 Bearish PE Short Squeeze"
                         )
                         sq_idx = sq_idx.sort_values("Cr", ascending=False).head(15)
-                        st.divider()
-                        st.subheader(f"🔥 Index Option Short-Covering Squeeze Alerts ({dt})")
                         st.dataframe(
                             sq_idx[["TckrSymb", "XpryDt", "StrkPric", "OptnTp", "ClsPric", "Chg%", "Cr", "OpnIntrst", "ChngInOpnIntrst", "Squeeze_Alert"]]
                             .rename(columns={"TckrSymb": "Index", "XpryDt": "Expiry", "StrkPric": "Strike", "OptnTp": "Type", "ClsPric": "Close", "OpnIntrst": "OI", "ChngInOpnIntrst": "OI_Chg"}),
                             use_container_width=True,
                             hide_index=True
                         )
+                    else:
+                        st.info(f"No major Index short-covering squeeze (>8% price jump + OI drop + ₹200 Cr turnover) detected on {dt}.")
 
         # SEGMENT 2: STOCKS SCANNER
         else:
