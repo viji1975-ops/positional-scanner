@@ -666,7 +666,7 @@ if bse_files or nse_files:
             else:
                 st.info("No bearish momentum breakdowns detected today.")
             st.markdown("### ⚡ Mode 3: Option-Chain Institutional Accumulation (ATM + OTM Buying & Opposite Writing)")
-            opt_breakouts = scan_option_chain_breakouts(d_fo, d_eq, dt, min_turnover_cr=100.0)
+            opt_breakouts = scan_option_chain_breakouts(d_fo, d_eq, dt, min_turnover_cr=50.0)
             if not opt_breakouts.empty:
                 st.dataframe(opt_breakouts, use_container_width=True, hide_index=True)
                 st.download_button(
@@ -685,7 +685,7 @@ if bse_files or nse_files:
                 )
                 top4_sniper = sniper_df[wall_ok & (sniper_df["Trigger_Dist%"] <= 1.5) & (sniper_df["OTM_OI_Jump%"] >= 100.0)].copy()
                 if top4_sniper.empty:
-                    top4_sniper = sniper_df[wall_ok & (sniper_df["Trigger_Dist%"] <= 1.5)].copy()
+                    top4_sniper = sniper_df[wall_ok & (sniper_df["Trigger_Dist%"] <= 2.5)].copy()
     
                 if not top4_sniper.empty:
                     top4_sniper["Momentum_Rank"] = (top4_sniper["OTM_OI_Jump%"] * np.log1p(top4_sniper["Opt_Turnover_Cr"])).round(1)
