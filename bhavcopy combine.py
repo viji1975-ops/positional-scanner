@@ -414,11 +414,12 @@ def extract_index_eod_traps(active_fo, idx_sym, exp_dt, spot_px=None, allowed_st
     ce_wall_full = fmt_k(ce_all.loc[ce_all["OpnIntrst"].idxmax(), "StrkPric"])
     pe_wall_full = fmt_k(pe_all.loc[pe_all["OpnIntrst"].idxmax(), "StrkPric"])
 
-    # Apply chosen scope filter
+    # Apply chosen scope filter (float-safe match against picked_strikes)
     if scope_mode == "selected" and allowed_strikes:
-        sub_focus = sub[sub["Strk_Clean"].isin(allowed_strikes)].copy()
+        target_ks = [float(x) for x in allowed_strikes]
+        sub_focus = sub[sub["StrkPric"].astype(float).round(2).isin([round(x, 2) for x in target_ks])].copy()
     elif spot_px and spot_px > 0:
-        sub_focus = sub[(sub["StrkPric"] >= spot_px * 0.985) & (sub["StrkPric"] <= spot_px * 1.015)].copy()
+        sub_focus = sub[(sub["StrkPric"].astype(float) >= float(spot_px) * 0.985) & (sub["StrkPric"].astype(float) <= float(spot_px) * 1.015)].copy()
     else:
         sub_focus = sub.copy()
 
