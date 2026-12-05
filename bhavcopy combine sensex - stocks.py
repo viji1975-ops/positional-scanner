@@ -1199,6 +1199,25 @@ def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
                                     "symbol": pick_row["opt_fsym"],
                                     "qty": qty_ord,
                                     "type": 2,
+                                    "side": 1,
+                                    "productType": "INTRADAY",
+                                    "limitPrice": 0,
+                                    "stopPrice": 0,
+                                    "validity": "DAY",
+                                    "disclosedQty": 0,
+                                    "offlineOrder": False
+                                })
+                                if resp_o.get("s") == "ok":
+                                    st.session_state[lock_k] = True
+                                    st.success(f"🚀 LIVE ORDER PLACED! ID: {resp_o.get('id')} | BUY {qty_ord} Qty `{pick_row['opt_fsym']}`")
+                                else:
+                                    st.error(f"❌ Order Rejected: {resp_o}")
+
+                    if poll_s1:
+                        time.sleep(10)
+                        st.rerun()
+                except Exception as ex_s1:
+                    st.error(f"Fyers Monitor Error: {ex_s1}")
 c1, c2, c3 = st.columns(3)
 
 bse_files = c1.file_uploader("1. Upload BSE Bhavcopy (.csv/.zip)", type=["csv", "zip"], accept_multiple_files=True)
