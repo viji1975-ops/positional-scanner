@@ -1123,11 +1123,6 @@ def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
         poll_s1 = f_c3.checkbox("⏱️ Auto-Refresh (10s)", key=f"{key_prefix}_poll")
         if f_c4.button("🛑 Stop", key=f"{key_prefix}_stop"):
             st.session_state[f"{key_prefix}_live_on"] = False
-
-        if st.session_state.get(f"{key_prefix}_live_on", False) or poll_s1:
-        if f_c4.button("🛑 Stop", key=f"{key_prefix}_stop"):
-            st.session_state[f"{key_prefix}_live_on"] = False
-
         if st.session_state.get(f"{key_prefix}_live_on", False) or poll_s1:
             cid_s1 = st.session_state.get("fyers_client_id", "")
             tok_s1 = st.session_state.get("fyers_access_token", "")
