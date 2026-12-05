@@ -1157,10 +1157,16 @@ def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
                         st.caption(f"Last Checked: {ist_now.strftime('%H:%M:%S')} IST | Triggered: {int(df_spot_live['_trig'].sum())}")
                         if view_mode.startswith("🔀") or view_mode.startswith("📊"):
                             st.markdown(f"#### 📊 Group 1: {segment_lbl} Spot / Underlying Breakouts")
-                            st.dataframe(df_spot_live.drop(columns=["_trig"]), use_container_width=True, hide_index=True) if not df_spot_live.empty else st.info("No spot breakouts triggered yet.")
+                        if not df_spot_live.empty:
+                            st.dataframe(df_spot_live.drop(columns=["_trig"]), use_container_width=True, hide_index=True)
+                        else:
+                            st.info("No spot breakouts triggered yet.")
                         if view_mode.startswith("🔀") or view_mode.startswith("🎯"):
                             st.markdown(f"#### 🎯 Group 2: {segment_lbl} Options (CE / PE) Live Premiums")
-                            st.dataframe(df_opt_live.drop(columns=["_trig"]).sort_values(by="Prem_Chg%", ascending=False), use_container_width=True, hide_index=True) if not df_opt_live.empty else st.info("No option contracts triggered yet.")
+                        if not df_opt_live.empty:
+                            st.dataframe(df_opt_live.drop(columns=["_trig"]).sort_values(by="Prem_Chg%", ascending=False), use_container_width=True, hide_index=True)
+                        else:
+                            st.info("No option contracts triggered yet.")
 
                         st.divider()
                         st.markdown(f"#### ⚡ Quick Trade Execution ({segment_lbl})")
