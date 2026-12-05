@@ -1021,15 +1021,18 @@ def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
         use_container_width=True, hide_index=True
     )
     # ==========================================================================
-    # LIVE FYERS MONITOR & EXECUTION (GROUPED: SPOT vs OPTIONS)
+    # LIVE FYERS MONITOR & EXECUTION (GROUPED: SPOT vs OPTIONS + CONFLUENCE)
     # ==========================================================================
     segment_lbl = "Indices" if key_prefix.startswith("index1") else "Stocks"
     st.markdown(f"### 📡 Fyers Live Breakout & Option Monitor — {segment_lbl} (09:15 AM – 10:00 AM)")
     is_idx_mode = key_prefix.startswith("index1")
+    EXCLUDED_NON_TRADABLE = {"FOCIT", "INDIAVIX", "NIFTYIT", "NIFTYMIDSELECT"}
 
     mon_rows = []
     for _, r in fut_df.iterrows():
         sym = str(r["SYMBOL"]).strip()
+        if sym in EXCLUDED_NON_TRADABLE:
+            continue
         act = str(r["ACTION"])
         rad = str(r["BREAKOUT_RADAR"])
         if act == "-" and rad == "⚪ NO COIL":
@@ -1077,21 +1080,33 @@ def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
                         lot_sz = int(m_row.iloc[0][lcol])
                         break
 
+        # Confluence Score: Dual Signal (Tab 1 + Tab 4) + OI Score + 3D OI Surge
+        dual_bonus = 10.0 if (act != "-" and rad != "⚪ NO COIL") else 0.0
+        oi_3d_val = float(r["3D_OI_CHG_%"]) if pd.notna(r.get("3D_OI_CHG_%", np.nan)) else 0.0
+        conf_score = round(dual_bonus + abs(float(r.get("OI_SCORE", 0))) + max(oi_3d_val, 0.0) * 0.25, 1)
+
         mon_rows.append({
-            "SYMBOL": sym, "Setup_Source": act if act != "-" else rad,
+            "SYMBOL": sym, "Setup_Source": f"{act} + {rad}" if (act != "-" and rad != "⚪ NO COIL") else (act if act != "-" else rad),
             "Bias": f"🟢 {side}" if side == "BULLISH" else f"🔴 {side}",
-            "EOD_Close": round(float(r["CLOSE"]), 2), "Trigger_Level": round(trig_px, 2),
-            "Option_Strike": strike_txt, "EOD_Prem": round(eod_prem, 2),
-            "spot_fsym": spot_fsym, "opt_fsym": opt_fsym, "lot_size": lot_sz
+            "Confluence": conf_score, "EOD_Close": round(float(r["CLOSE"]), 2),
+            "Trigger_Level": round(trig_px, 2), "Option_Strike": strike_txt,
+            "EOD_Prem": round(eod_prem, 2), "spot_fsym": spot_fsym,
+            "opt_fsym": opt_fsym, "lot_size": lot_sz
         })
 
     if not mon_rows:
-        st.info(f"No active {segment_lbl} setups found on this date to monitor.")
+        st.info(f"No active tradable {segment_lbl} setups found on this date to monitor.")
         return
 
-    mon_df = pd.DataFrame(mon_rows).drop_duplicates(subset=["SYMBOL"], keep="first").reset_index(drop=True)
+    mon_df = pd.DataFrame(mon_rows).drop_duplicates(subset=["SYMBOL"], keep="first").sort_values(by="Confluence", ascending=False).reset_index(drop=True)
 
-    with st.expander(f"🔌 {segment_lbl} Live Monitor Queue ({len(mon_df)} Picks)", expanded=True):
+    with st.expander(f"🔌 {segment_lbl} Live Monitor Queue ({len(mon_df)} Total Picks)", expanded=True):
+        if not is_idx_mode:
+            top_only = st.checkbox("🏆 Top 8 High-Conviction Confluence Stocks Only (Recommended)", value=True, key=f"{key_prefix}_top8")
+            if top_only:
+                mon_df = mon_df.head(8).reset_index(drop=True)
+                st.caption(f"Showing Top {len(mon_df)} Confluence Picks: {', '.join(mon_df['SYMBOL'].tolist())}")
+
         view_mode = st.radio(
             f"📂 Choose {segment_lbl} Grouping View",
             [
@@ -1106,6 +1121,10 @@ def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
             st.session_state[f"{key_prefix}_live_on"] = True
         only_trig = f_c2.checkbox("🔔 Show Triggered Only", value=False, key=f"{key_prefix}_only_trig")
         poll_s1 = f_c3.checkbox("⏱️ Auto-Refresh (10s)", key=f"{key_prefix}_poll")
+        if f_c4.button("🛑 Stop", key=f"{key_prefix}_stop"):
+            st.session_state[f"{key_prefix}_live_on"] = False
+
+        if st.session_state.get(f"{key_prefix}_live_on", False) or poll_s1:
         if f_c4.button("🛑 Stop", key=f"{key_prefix}_stop"):
             st.session_state[f"{key_prefix}_live_on"] = False
 
@@ -1127,17 +1146,38 @@ def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
                     if q_res.get("s") != "ok":
                         st.error(f"Fyers Quotes Error: {q_res}")
                     else:
-                        ltp_dict = {item.get("n"): float(item.get("v", {}).get("lp", 0.0)) for item in q_res.get("d", [])}
+                        q_info = {}
+                        for item in q_res.get("d", []):
+                            v_d = item.get("v", {})
+                            q_info[item.get("n")] = {
+                                "lp": float(v_d.get("lp", 0.0)),
+                                "open": float(v_d.get("open_price", 0.0)),
+                                "vol": float(v_d.get("volume", 0.0))
+                            }
+
                         spot_rows, opt_rows = [], []
                         for _, mr in mon_df.iterrows():
-                            s_ltp = ltp_dict.get(mr["spot_fsym"], 0.0)
-                            o_ltp = ltp_dict.get(mr["opt_fsym"], 0.0) if mr["opt_fsym"] else 0.0
+                            s_data = q_info.get(mr["spot_fsym"], {"lp": 0.0, "open": 0.0, "vol": 0.0})
+                            o_data = q_info.get(mr["opt_fsym"], {"lp": 0.0, "open": 0.0, "vol": 0.0}) if mr["opt_fsym"] else {"lp": 0.0, "open": 0.0, "vol": 0.0}
+
+                            s_ltp, s_open = s_data["lp"], s_data["open"]
+                            o_ltp, o_vol = o_data["lp"], o_data["vol"]
                             spot_chg = (((s_ltp - mr["EOD_Close"]) / mr["EOD_Close"]) * 100.0) if (s_ltp > 0 and mr["EOD_Close"] > 0) else 0.0
                             prem_chg = (((o_ltp - mr["EOD_Prem"]) / mr["EOD_Prem"]) * 100.0) if (o_ltp > 0 and mr["EOD_Prem"] > 0) else 0.0
                             is_bull = "BULLISH" in mr["Bias"]
 
+                            # Pre-Market Gap-Up / Gap-Down Guard (>1.5% past Trigger Level at 9:15 Open)
+                            gap_past_pct = 0.0
+                            if s_open > 0 and mr["Trigger_Level"] > 0:
+                                if is_bull and s_open > mr["Trigger_Level"]:
+                                    gap_past_pct = ((s_open - mr["Trigger_Level"]) / mr["Trigger_Level"]) * 100.0
+                                elif (not is_bull) and s_open < mr["Trigger_Level"]:
+                                    gap_past_pct = ((mr["Trigger_Level"] - s_open) / mr["Trigger_Level"]) * 100.0
+
                             if s_ltp <= 0:
                                 s_stat, is_trig = "⚠️ No Quote", False
+                            elif gap_past_pct > 1.5:
+                                s_stat, is_trig = f"⚠️ Gapped Past Trigger (+{gap_past_pct:.1f}%) — Wait 15m", False
                             elif is_bull and s_ltp > mr["Trigger_Level"]:
                                 s_stat, is_trig = "🚀 SPOT BREAKOUT TRIGGERED", True
                             elif (not is_bull) and s_ltp < mr["Trigger_Level"]:
@@ -1146,8 +1186,28 @@ def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
                                 cmp_txt = f"Need > {mr['Trigger_Level']}" if is_bull else f"Need < {mr['Trigger_Level']}"
                                 s_stat, is_trig = f"👀 Watching ({cmp_txt})", False
 
-                            spot_rows.append({"SYMBOL": mr["SYMBOL"], "Bias": mr["Bias"], "Setup_Source": mr["Setup_Source"], "EOD_Close": mr["EOD_Close"], "Live_Spot": round(s_ltp, 2), "Spot_Chg%": round(spot_chg, 2), "Trigger_Level": mr["Trigger_Level"], "Spot_Status": s_stat, "_trig": is_trig})
-                            opt_rows.append({"SYMBOL": mr["SYMBOL"], "Bias": mr["Bias"], "Option_Strike": mr["Option_Strike"], "Fyers_Option": mr["opt_fsym"], "EOD_Prem": round(mr["EOD_Prem"], 2), "Live_Opt_LTP": round(o_ltp, 2), "Prem_Chg%": round(prem_chg, 2), "Option_Signal": f"🔥 BUY {mr['Option_Strike']}" if is_trig else "⏳ Wait Spot Trigger", "_trig": is_trig})
+                            # Illiquid / Zero-Volume Option Guard
+                            if o_ltp <= 0 or o_vol <= 0:
+                                o_stat = "⚠️ Illiquid / Zero Vol"
+                            elif is_trig:
+                                o_stat = f"🔥 BUY {mr['Option_Strike']}"
+                            else:
+                                o_stat = "⏳ Wait Spot Trigger"
+
+                            spot_rows.append({
+                                "SYMBOL": mr["SYMBOL"], "Confluence": mr["Confluence"], "Bias": mr["Bias"],
+                                "Setup_Source": mr["Setup_Source"], "EOD_Close": mr["EOD_Close"],
+                                "Open_915": round(s_open, 2), "Live_Spot": round(s_ltp, 2),
+                                "Spot_Chg%": round(spot_chg, 2), "Trigger_Level": mr["Trigger_Level"],
+                                "Spot_Status": s_stat, "_trig": is_trig
+                            })
+                            opt_rows.append({
+                                "SYMBOL": mr["SYMBOL"], "Confluence": mr["Confluence"], "Bias": mr["Bias"],
+                                "Option_Strike": mr["Option_Strike"], "Fyers_Option": mr["opt_fsym"],
+                                "EOD_Prem": round(mr["EOD_Prem"], 2), "Live_Opt_LTP": round(o_ltp, 2),
+                                "Prem_Chg%": round(prem_chg, 2), "Opt_Vol": int(o_vol),
+                                "Option_Signal": o_stat, "_trig": is_trig
+                            })
 
                         df_spot_live, df_opt_live = pd.DataFrame(spot_rows), pd.DataFrame(opt_rows)
                         if only_trig:
