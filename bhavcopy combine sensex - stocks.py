@@ -2007,175 +2007,175 @@ if bse_files or nse_files:
             stk1_fut, stk1_opt = compute_scanner_1_tables(fo_df, dt, is_index=False, strict_mode=stk1_strict)
             render_scanner_1_tabs(stk1_fut, stk1_opt, key_prefix=f"stocks1_{dt}")
 
-    # ==============================================================================
-    # SEGMENT: TOP 8 F&O STOCKS EOD TRAP SHORTLIST & LIVE BATCH EXECUTION ENGINE
-    # ==============================================================================
-    st.divider()
-    st.subheader(f"🏆 Top 8 F&O Stock Seller Traps & Live Batch Scanner ({dt})")
-    _fo_src = day_fo if "day_fo" in locals() and not day_fo.empty else (fo_df[fo_df["TradDt"] == dt] if "fo_df" in locals() and not fo_df.empty else pd.DataFrame())
-    _eq_src = day_eq if "day_eq" in locals() and not day_eq.empty else (eq_df[eq_df["TradDt"] == dt] if "eq_df" in locals() and not eq_df.empty else pd.DataFrame())
-    top_stocks_df, stock_trap_map = rank_top_fo_stocks(_fo_src, top_n=8, eq_ref_df=_eq_src)
-
-
-    
-    if top_stocks_df.empty:
-        st.info("No F&O stock option data (`STO`) with positive ATM/OTM OI buildup found for this date.")
-    else:
-        st.dataframe(top_stocks_df, use_container_width=True, hide_index=True)
-    
-        sc1, sc2, sc3 = st.columns([1.6, 1.4, 2])
-        sel_fo_stock = sc1.selectbox(
-            "🎯 Select Shortlisted Stock to Trade",
-            top_stocks_df["Stock"].tolist(),
-            key=f"sel_top_sto_{dt}"
-        )
-        stk_exec_mode = sc2.selectbox(
-            "Execution Mode",
-            ["🧪 Paper / Signal Only", "🚀 Live Fyers Order (INTRADAY)"],
-            key=f"sto_exec_mode_{dt}"
-        )
-        run_batch_sto = sc3.button(
-            "⚡ Scan All Top 8 Stocks Live (1-Call Fyers Batch)",
-            key=f"batch_scan_sto_{dt}"
-        )
-    
-        fy_cid_s = st.session_state.get("fyers_client_id", "")
-        fy_tok_s = st.session_state.get("fyers_access_token", "")
-    
-        if run_batch_sto:
-            if not fy_cid_s or not fy_tok_s:
-                st.warning("⚠️ Enter your Fyers App ID & Access Token in the sidebar to run the live 8-stock batch scan.")
+            # ==============================================================================
+            # SEGMENT: TOP 8 F&O STOCKS EOD TRAP SHORTLIST & LIVE BATCH EXECUTION ENGINE
+            # ==============================================================================
+            st.divider()
+            st.subheader(f"🏆 Top 8 F&O Stock Seller Traps & Live Batch Scanner ({dt})")
+            _fo_src = day_fo if "day_fo" in locals() and not day_fo.empty else (fo_df[fo_df["TradDt"] == dt] if "fo_df" in locals() and not fo_df.empty else pd.DataFrame())
+            _eq_src = day_eq if "day_eq" in locals() and not day_eq.empty else (eq_df[eq_df["TradDt"] == dt] if "eq_df" in locals() and not eq_df.empty else pd.DataFrame())
+            top_stocks_df, stock_trap_map = rank_top_fo_stocks(_fo_src, top_n=8, eq_ref_df=_eq_src)
+        
+        
+            
+            if top_stocks_df.empty:
+                st.info("No F&O stock option data (`STO`) with positive ATM/OTM OI buildup found for this date.")
             else:
-                try:
-                    from fyers_apiv3 import fyersModel
-                    from datetime import datetime
-                    import pytz
-    
-                    fy_s = fyersModel.FyersModel(
-                        client_id=fy_cid_s.strip(), is_async=False,
-                        token=fy_tok_s.strip(), log_path=""
-                    )
-                    all_syms = []
-                    for s_name in top_stocks_df["Stock"]:
-                        t_info = stock_trap_map[s_name]
-                        all_syms.extend([t_info["ce_fsym"], t_info["pe_fsym"]])
-    
-                    q_batch = fy_s.quotes({"symbols": ",".join(all_syms)})
-                    if q_batch.get("s") == "ok":
-                        q_dict = {item.get("n"): float(item.get("v", {}).get("lp", 0.0)) for item in q_batch.get("d", [])}
-                        live_rows = []
-                        for s_name in top_stocks_df["Stock"]:
-                            t_info = stock_trap_map[s_name]
-                            c_ltp = q_dict.get(t_info["ce_fsym"], 0.0)
-                            p_ltp = q_dict.get(t_info["pe_fsym"], 0.0)
-                            if c_ltp > 0 and p_ltp > 0:
-                                ev = evaluate_index_playbook(t_info, c_ltp, p_ltp, ce_15m_close=None, pe_15m_close=None)
-                                live_rows.append({
-                                    "Stock": s_name,
-                                    "Lot_Size": t_info["lot_size"],
-                                    "CE_Strike / EOD": f"{t_info['ce_strike']} CE (₹{t_info['ce_eod_close']})",
-                                    "CE_Live": f"₹{c_ltp}",
-                                    "PE_Strike / EOD": f"{t_info['pe_strike']} PE (₹{t_info['pe_eod_close']})",
-                                    "PE_Live": f"₹{p_ltp}",
-                                    "Live_Verdict": ev["regime"],
-                                    "Action_Signal": f"BUY {ev['strike_lbl']} ({ev['dist_pct']:+.1f}%)" if ev["action"] != "NO_TRADE" else "SIT OUT",
-                                    "Ideal_Entry": ev["entry_zone"]
-                                })
-                        if live_rows:
-                            ist_now_s = datetime.now(pytz.timezone("Asia/Kolkata")).strftime("%H:%M:%S")
-                            st.caption(f"📡 Live 8-Stock Batch Scan Completed @ {ist_now_s} IST (1 API Call)")
-                            st.dataframe(pd.DataFrame(live_rows), use_container_width=True, hide_index=True)
+                st.dataframe(top_stocks_df, use_container_width=True, hide_index=True)
+            
+                sc1, sc2, sc3 = st.columns([1.6, 1.4, 2])
+                sel_fo_stock = sc1.selectbox(
+                    "🎯 Select Shortlisted Stock to Trade",
+                    top_stocks_df["Stock"].tolist(),
+                    key=f"sel_top_sto_{dt}"
+                )
+                stk_exec_mode = sc2.selectbox(
+                    "Execution Mode",
+                    ["🧪 Paper / Signal Only", "🚀 Live Fyers Order (INTRADAY)"],
+                    key=f"sto_exec_mode_{dt}"
+                )
+                run_batch_sto = sc3.button(
+                    "⚡ Scan All Top 8 Stocks Live (1-Call Fyers Batch)",
+                    key=f"batch_scan_sto_{dt}"
+                )
+            
+                fy_cid_s = st.session_state.get("fyers_client_id", "")
+                fy_tok_s = st.session_state.get("fyers_access_token", "")
+            
+                if run_batch_sto:
+                    if not fy_cid_s or not fy_tok_s:
+                        st.warning("⚠️ Enter your Fyers App ID & Access Token in the sidebar to run the live 8-stock batch scan.")
                     else:
-                        st.error(f"Fyers Batch Quote Error: {q_batch}")
-                except Exception as b_err:
-                    st.error(f"Batch Scan Error: {b_err}")
-    
-        # Single-Stock Detailed Evaluation & Order Execution Panel
-        s_trap = stock_trap_map[sel_fo_stock]
-        s_lot = s_trap["lot_size"]
-        with st.expander(f"🎯 Detailed Live Evaluation & Order Execution: {sel_fo_stock} (Lot = {s_lot})", expanded=True):
-            sc_a, sc_b, sc_c = st.columns([1.2, 1.2, 1.6])
-            s_lots = sc_a.number_input(f"Lots (1 Lot = {s_lot} Qty)", min_value=1, max_value=25, value=1, step=1, key=f"s_lots_{sel_fo_stock}_{dt}")
-            s_req15 = sc_b.checkbox("Require 15m Close > EOD Line", value=True, key=f"s_req15_{sel_fo_stock}_{dt}")
-            s_eval_btn = sc_c.button(f"🔍 Evaluate {sel_fo_stock} Live Now", key=f"s_eval_btn_{sel_fo_stock}_{dt}")
-    
-            if s_eval_btn:
-                if not fy_cid_s or not fy_tok_s:
-                    st.warning("⚠️ Connect Fyers in the sidebar first.")
-                else:
-                    try:
-                        from fyers_apiv3 import fyersModel
-                        from datetime import datetime
-                        import pytz
-    
-                        fy_one = fyersModel.FyersModel(
-                            client_id=fy_cid_s.strip(), is_async=False,
-                            token=fy_tok_s.strip(), log_path=""
-                        )
-                        today_s = datetime.now(pytz.timezone("Asia/Kolkata")).strftime("%Y-%m-%d")
-                        q_one = fy_one.quotes({"symbols": f"{s_trap['ce_fsym']},{s_trap['pe_fsym']}"})
-                        q_m = {item.get("n"): float(item.get("v", {}).get("lp", 0.0)) for item in q_one.get("d", [])}
-                        c_px = q_m.get(s_trap["ce_fsym"], 0.0)
-                        p_px = q_m.get(s_trap["pe_fsym"], 0.0)
-    
-                        c15_s, p15_s = None, None
-                        for ok_s, fs_s in [("CE", s_trap["ce_fsym"]), ("PE", s_trap["pe_fsym"])]:
-                            h_s = fy_one.history({
-                                "symbol": fs_s, "resolution": "15", "date_format": "1",
-                                "range_from": today_s, "range_to": today_s, "cont_flag": "1"
-                            })
-                            cl_s = h_s.get("candles", [])
-                            lc_s = float(cl_s[-2][4]) if len(cl_s) >= 2 else None
-                            if ok_s == "CE":
-                                c15_s = lc_s
-                            else:
-                                p15_s = lc_s
-    
-                        if c_px > 0 and p_px > 0:
-                            s_plan = evaluate_index_playbook(s_trap, c_px, p_px, c15_s, p15_s)
-                            if s_plan["action"] == "NO_TRADE":
-                                st.warning(f"**{sel_fo_stock} Verdict:** {s_plan['regime']} — **{s_plan['entry_zone']}**")
-                            else:
-                                st.success(f"**{sel_fo_stock} Verdict:** {s_plan['regime']}")
-                                st.dataframe(pd.DataFrame([{
-                                    "Stock": sel_fo_stock,
-                                    "Action": f"BUY {s_plan['strike_lbl']}",
-                                    "Fyers_Symbol": s_plan["target_sym"],
-                                    "EOD_Green_Line": f"₹{s_plan['eod_line']}",
-                                    "Live_LTP": f"₹{s_plan['live_px']} ({s_plan['dist_pct']:+.1f}%)",
-                                    "15m_Confirm": "✅ Confirmed" if s_plan["c15_ok"] else "⏳ Waiting 15m Close",
-                                    "Ideal_Entry": s_plan["entry_zone"],
-                                    "Stop_Loss": f"₹{s_plan['stop_loss']}",
-                                    "Target_1 / Target_2": f"₹{s_plan['target_1']} / ₹{s_plan['target_2']}"
-                                }]), use_container_width=True, hide_index=True)
-    
-                                s_qty = int(s_lots * s_lot)
-                                s_lock = f"exec_sto_{sel_fo_stock}_{s_plan['target_sym']}_{dt}"
-                                if st.button(f"⚡ Execute {sel_fo_stock} {s_plan['action']} ({s_qty} Qty)", key=f"btn_exec_sto_{sel_fo_stock}_{dt}"):
-                                    if st.session_state.get(s_lock, False):
-                                        st.info("🔒 Order already placed today for this stock option.")
-                                    elif stk_exec_mode.startswith("🧪"):
-                                        st.session_state[s_lock] = True
-                                        st.success(f"🧪 PAPER ORDER LOGGED: BUY {s_qty} Qty `{s_plan['target_sym']}` @ ~₹{s_plan['live_px']} | SL: ₹{s_plan['stop_loss']} | T1: ₹{s_plan['target_1']}")
-                                    else:
-                                        ord_s = fy_one.place_order(data={
-                                            "symbol": s_plan["target_sym"],
-                                            "qty": s_qty,
-                                            "type": 2,
-                                            "side": 1,
-                                            "productType": "INTRADAY",
-                                            "limitPrice": 0,
-                                            "stopPrice": 0,
-                                            "validity": "DAY",
-                                            "disclosedQty": 0,
-                                            "offlineOrder": False
+                        try:
+                            from fyers_apiv3 import fyersModel
+                            from datetime import datetime
+                            import pytz
+            
+                            fy_s = fyersModel.FyersModel(
+                                client_id=fy_cid_s.strip(), is_async=False,
+                                token=fy_tok_s.strip(), log_path=""
+                            )
+                            all_syms = []
+                            for s_name in top_stocks_df["Stock"]:
+                                t_info = stock_trap_map[s_name]
+                                all_syms.extend([t_info["ce_fsym"], t_info["pe_fsym"]])
+            
+                            q_batch = fy_s.quotes({"symbols": ",".join(all_syms)})
+                            if q_batch.get("s") == "ok":
+                                q_dict = {item.get("n"): float(item.get("v", {}).get("lp", 0.0)) for item in q_batch.get("d", [])}
+                                live_rows = []
+                                for s_name in top_stocks_df["Stock"]:
+                                    t_info = stock_trap_map[s_name]
+                                    c_ltp = q_dict.get(t_info["ce_fsym"], 0.0)
+                                    p_ltp = q_dict.get(t_info["pe_fsym"], 0.0)
+                                    if c_ltp > 0 and p_ltp > 0:
+                                        ev = evaluate_index_playbook(t_info, c_ltp, p_ltp, ce_15m_close=None, pe_15m_close=None)
+                                        live_rows.append({
+                                            "Stock": s_name,
+                                            "Lot_Size": t_info["lot_size"],
+                                            "CE_Strike / EOD": f"{t_info['ce_strike']} CE (₹{t_info['ce_eod_close']})",
+                                            "CE_Live": f"₹{c_ltp}",
+                                            "PE_Strike / EOD": f"{t_info['pe_strike']} PE (₹{t_info['pe_eod_close']})",
+                                            "PE_Live": f"₹{p_ltp}",
+                                            "Live_Verdict": ev["regime"],
+                                            "Action_Signal": f"BUY {ev['strike_lbl']} ({ev['dist_pct']:+.1f}%)" if ev["action"] != "NO_TRADE" else "SIT OUT",
+                                            "Ideal_Entry": ev["entry_zone"]
                                         })
-                                        if ord_s.get("s") == "ok":
-                                            st.session_state[s_lock] = True
-                                            st.success(f"🚀 LIVE STOCK OPTION ORDER PLACED! ID: {ord_s.get('id')} | BUY {s_qty} Qty `{s_plan['target_sym']}`")
-                                        else:
-                                            st.error(f"❌ Fyers Order Rejected: {ord_s}")
-                    except Exception as se_err:
-                        st.error(f"Stock Evaluation Error: {se_err}")
+                                if live_rows:
+                                    ist_now_s = datetime.now(pytz.timezone("Asia/Kolkata")).strftime("%H:%M:%S")
+                                    st.caption(f"📡 Live 8-Stock Batch Scan Completed @ {ist_now_s} IST (1 API Call)")
+                                    st.dataframe(pd.DataFrame(live_rows), use_container_width=True, hide_index=True)
+                            else:
+                                st.error(f"Fyers Batch Quote Error: {q_batch}")
+                        except Exception as b_err:
+                            st.error(f"Batch Scan Error: {b_err}")
+            
+                # Single-Stock Detailed Evaluation & Order Execution Panel
+                s_trap = stock_trap_map[sel_fo_stock]
+                s_lot = s_trap["lot_size"]
+                with st.expander(f"🎯 Detailed Live Evaluation & Order Execution: {sel_fo_stock} (Lot = {s_lot})", expanded=True):
+                    sc_a, sc_b, sc_c = st.columns([1.2, 1.2, 1.6])
+                    s_lots = sc_a.number_input(f"Lots (1 Lot = {s_lot} Qty)", min_value=1, max_value=25, value=1, step=1, key=f"s_lots_{sel_fo_stock}_{dt}")
+                    s_req15 = sc_b.checkbox("Require 15m Close > EOD Line", value=True, key=f"s_req15_{sel_fo_stock}_{dt}")
+                    s_eval_btn = sc_c.button(f"🔍 Evaluate {sel_fo_stock} Live Now", key=f"s_eval_btn_{sel_fo_stock}_{dt}")
+            
+                    if s_eval_btn:
+                        if not fy_cid_s or not fy_tok_s:
+                            st.warning("⚠️ Connect Fyers in the sidebar first.")
+                        else:
+                            try:
+                                from fyers_apiv3 import fyersModel
+                                from datetime import datetime
+                                import pytz
+            
+                                fy_one = fyersModel.FyersModel(
+                                    client_id=fy_cid_s.strip(), is_async=False,
+                                    token=fy_tok_s.strip(), log_path=""
+                                )
+                                today_s = datetime.now(pytz.timezone("Asia/Kolkata")).strftime("%Y-%m-%d")
+                                q_one = fy_one.quotes({"symbols": f"{s_trap['ce_fsym']},{s_trap['pe_fsym']}"})
+                                q_m = {item.get("n"): float(item.get("v", {}).get("lp", 0.0)) for item in q_one.get("d", [])}
+                                c_px = q_m.get(s_trap["ce_fsym"], 0.0)
+                                p_px = q_m.get(s_trap["pe_fsym"], 0.0)
+            
+                                c15_s, p15_s = None, None
+                                for ok_s, fs_s in [("CE", s_trap["ce_fsym"]), ("PE", s_trap["pe_fsym"])]:
+                                    h_s = fy_one.history({
+                                        "symbol": fs_s, "resolution": "15", "date_format": "1",
+                                        "range_from": today_s, "range_to": today_s, "cont_flag": "1"
+                                    })
+                                    cl_s = h_s.get("candles", [])
+                                    lc_s = float(cl_s[-2][4]) if len(cl_s) >= 2 else None
+                                    if ok_s == "CE":
+                                        c15_s = lc_s
+                                    else:
+                                        p15_s = lc_s
+            
+                                if c_px > 0 and p_px > 0:
+                                    s_plan = evaluate_index_playbook(s_trap, c_px, p_px, c15_s, p15_s)
+                                    if s_plan["action"] == "NO_TRADE":
+                                        st.warning(f"**{sel_fo_stock} Verdict:** {s_plan['regime']} — **{s_plan['entry_zone']}**")
+                                    else:
+                                        st.success(f"**{sel_fo_stock} Verdict:** {s_plan['regime']}")
+                                        st.dataframe(pd.DataFrame([{
+                                            "Stock": sel_fo_stock,
+                                            "Action": f"BUY {s_plan['strike_lbl']}",
+                                            "Fyers_Symbol": s_plan["target_sym"],
+                                            "EOD_Green_Line": f"₹{s_plan['eod_line']}",
+                                            "Live_LTP": f"₹{s_plan['live_px']} ({s_plan['dist_pct']:+.1f}%)",
+                                            "15m_Confirm": "✅ Confirmed" if s_plan["c15_ok"] else "⏳ Waiting 15m Close",
+                                            "Ideal_Entry": s_plan["entry_zone"],
+                                            "Stop_Loss": f"₹{s_plan['stop_loss']}",
+                                            "Target_1 / Target_2": f"₹{s_plan['target_1']} / ₹{s_plan['target_2']}"
+                                        }]), use_container_width=True, hide_index=True)
+            
+                                        s_qty = int(s_lots * s_lot)
+                                        s_lock = f"exec_sto_{sel_fo_stock}_{s_plan['target_sym']}_{dt}"
+                                        if st.button(f"⚡ Execute {sel_fo_stock} {s_plan['action']} ({s_qty} Qty)", key=f"btn_exec_sto_{sel_fo_stock}_{dt}"):
+                                            if st.session_state.get(s_lock, False):
+                                                st.info("🔒 Order already placed today for this stock option.")
+                                            elif stk_exec_mode.startswith("🧪"):
+                                                st.session_state[s_lock] = True
+                                                st.success(f"🧪 PAPER ORDER LOGGED: BUY {s_qty} Qty `{s_plan['target_sym']}` @ ~₹{s_plan['live_px']} | SL: ₹{s_plan['stop_loss']} | T1: ₹{s_plan['target_1']}")
+                                            else:
+                                                ord_s = fy_one.place_order(data={
+                                                    "symbol": s_plan["target_sym"],
+                                                    "qty": s_qty,
+                                                    "type": 2,
+                                                    "side": 1,
+                                                    "productType": "INTRADAY",
+                                                    "limitPrice": 0,
+                                                    "stopPrice": 0,
+                                                    "validity": "DAY",
+                                                    "disclosedQty": 0,
+                                                    "offlineOrder": False
+                                                })
+                                                if ord_s.get("s") == "ok":
+                                                    st.session_state[s_lock] = True
+                                                    st.success(f"🚀 LIVE STOCK OPTION ORDER PLACED! ID: {ord_s.get('id')} | BUY {s_qty} Qty `{s_plan['target_sym']}`")
+                                                else:
+                                                    st.error(f"❌ Fyers Order Rejected: {ord_s}")
+                            except Exception as se_err:
+                                st.error(f"Stock Evaluation Error: {se_err}")
 else:
                 st.info("Upload files above to start.")
