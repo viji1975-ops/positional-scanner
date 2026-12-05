@@ -950,7 +950,7 @@ def compute_scanner_1_tables(fo_df, target_dt, is_index=False, strict_mode=False
 
     out_fut = pd.DataFrame(records)
     return out_fut, o_df
-def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
+    def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
     """Renders the 4-Tab Positional & Option Buying UI + Grouped Fyers Live Monitor."""
     if fut_df.empty:
         st.info("Upload multi-day NSE F&O Bhavcopy files (with Futures & Options) to populate all 4 scanner tabs.")
@@ -2252,7 +2252,7 @@ if bse_files or nse_files:
                 st.info("Active: Standard Mode (Coil <= 2.5% | 3D OI >= 5% | Massive OI >= 20% | Score >= 4 | PCR >= 1.25 / <= 0.65)")
 
             stk1_fut, stk1_opt = compute_scanner_1_tables(fo_df, dt, is_index=False, strict_mode=stk1_strict)
-            _scanner_1_tabs(stk1_fut, stk1_opt, key_prefix=f"stocks1_{dt}")
+            render_scanner_1_tabs(stk1_fut, stk1_opt, key_prefix=f"stocks1_{dt}")
 
             # ==============================================================================
             # SEGMENT: TOP 8 F&O STOCKS EOD TRAP SHORTLIST & LIVE BATCH EXECUTION ENGINE
