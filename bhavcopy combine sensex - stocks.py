@@ -724,8 +724,305 @@ def rank_top_fo_stocks(active_fo, top_n=8, eq_ref_df=None):
         return pd.DataFrame(), {}
     ranked_df = pd.DataFrame(rows).sort_values(["Turnover_Cr", "Score"], ascending=False).head(top_n).reset_index(drop=True)
     return ranked_df, trap_map
+# ==============================================================================
+# PART 1: ENGINE FOR INDEX1 & STOCKS1 (4-TAB POSITIONAL & OPTION SCANNER)
+# ==============================================================================
+def compute_scanner_1_tables(fo_df, target_dt, is_index=False, strict_mode=False):
+    """Builds the 4-Tab Positional & Option Buying dataset from multi-day F&O Bhavcopy."""
+    if fo_df is None or fo_df.empty or "FinInstrmTp" not in fo_df.columns:
+        return pd.DataFrame(), pd.DataFrame()
+
+    inst_fut = "IDF" if is_index else "STF"
+    inst_opt = "IDO" if is_index else "STO"
+    massive_pct = 30.0 if strict_mode else 20.0
+    coil_lim = 1.0 if strict_mode else 2.5
+    oi_3d_lim = 15.0 if strict_mode else 5.0
+    min_score = 6 if strict_mode else 4
+    pcr_bull = 1.30 if strict_mode else 1.25
+    pcr_bear = 0.60 if strict_mode else 0.65
+
+    df = fo_df[fo_df["TradDt"] <= target_dt].copy()
+    df["TckrSymb"] = df["TckrSymb"].astype(str).str.strip()
+
+    f_df = df[(df["FinInstrmTp"] == inst_fut) & (df["XpryDt"] >= df["TradDt"])].copy()
+    if f_df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    f_df = f_df.sort_values(["TckrSymb", "TradDt", "XpryDt"]).drop_duplicates(subset=["TckrSymb", "TradDt"], keep="first").copy()
+    g_c = f_df.groupby("TckrSymb")["ClsPric"]
+    g_o = f_df.groupby("TckrSymb")["OpnIntrst"]
+
+    for col_n, lag in [("1D_CHG_%", 1), ("3D_CHG_%", 3), ("5D_CHG_%", 5), ("20D_CHG_%", 20), ("22D_CHG_%", 22)]:
+        prev_c = g_c.shift(lag)
+        f_df[col_n] = np.where(prev_c > 0, ((f_df["ClsPric"] - prev_c) / prev_c) * 100.0, np.nan)
+
+    prev_o1 = g_o.shift(1)
+    prev_o3 = g_o.shift(3)
+    f_df["FUT_OI_CHG_%"] = np.where(prev_o1 > 0, ((f_df["OpnIntrst"] - prev_o1) / prev_o1) * 100.0, 0.0)
+    f_df["3D_OI_CHG_%"] = np.where(prev_o3 > 0, ((f_df["OpnIntrst"] - prev_o3) / prev_o3) * 100.0, np.nan)
+
+    lat_f = f_df[f_df["TradDt"] == target_dt].copy().reset_index(drop=True)
+    if lat_f.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    lat_f = lat_f.rename(columns={
+        "TckrSymb": "SYMBOL", "ClsPric": "CLOSE", "HghPric": "HIGH",
+        "LwPric": "LOW", "OpnIntrst": "OPEN_INT", "ChngInOpnIntrst": "CHG_IN_OI"
+    })
+
+    o_df = df[(df["FinInstrmTp"] == inst_opt) & (df["TradDt"] == target_dt) & (df["XpryDt"] > target_dt) & (df["OpnIntrst"] > 0)].copy()
+    if o_df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    if is_index:
+        nifty_exps = o_df[o_df["TckrSymb"] == "NIFTY"]["XpryDt"]
+        nifty_exp = nifty_exps.min() if not nifty_exps.empty else None
+        other_o = o_df[o_df["TckrSymb"] != "NIFTY"].copy()
+        if not other_o.empty:
+            other_o["YM"] = pd.to_datetime(other_o["XpryDt"]).dt.to_period("M")
+            monthly_exp = other_o.groupby(["TckrSymb", "YM"])["XpryDt"].transform("max")
+            other_m = other_o[other_o["XpryDt"] == monthly_exp]
+            near_other = other_m.sort_values("XpryDt").drop_duplicates("TckrSymb").set_index("TckrSymb")["XpryDt"]
+            other_f = other_m[other_m["XpryDt"] == other_m["TckrSymb"].map(near_other)]
+        else:
+            other_f = pd.DataFrame()
+        nifty_f = o_df[(o_df["TckrSymb"] == "NIFTY") & (o_df["XpryDt"] == nifty_exp)] if nifty_exp else pd.DataFrame()
+        o_df = pd.concat([nifty_f, other_f], ignore_index=True)
+    else:
+        near_exp = o_df.sort_values("XpryDt").drop_duplicates("TckrSymb").set_index("TckrSymb")["XpryDt"]
+        o_df = o_df[o_df["XpryDt"] == o_df["TckrSymb"].map(near_exp)].copy()
+
+    o_df = o_df.rename(columns={
+        "TckrSymb": "SYMBOL", "StrkPric": "STRIKE", "OptnTp": "OPTION_TYP",
+        "ClsPric": "CLOSE", "OpnIntrst": "OPEN_INT", "ChngInOpnIntrst": "CHG_IN_OI"
+    })
+    o_df["PREV_OI"] = o_df["OPEN_INT"] - o_df["CHG_IN_OI"]
+    o_df["OI_CHG_%"] = np.where(o_df["PREV_OI"] > 0, (o_df["CHG_IN_OI"] / o_df["PREV_OI"]) * 100.0, 0.0)
+    o_df["OI_ACTION"] = "Neutral"
+    o_df.loc[o_df["OI_CHG_%"] >= 5.0, "OI_ACTION"] = "Addition"
+    o_df.loc[(o_df["OI_CHG_%"] >= massive_pct) | ((o_df["PREV_OI"] <= 0) & (o_df["CHG_IN_OI"] > 0)), "OI_ACTION"] = "Massive Addition"
+    o_df.loc[o_df["OI_CHG_%"] <= -5.0, "OI_ACTION"] = "Windup"
+    o_df.loc[o_df["OI_CHG_%"] <= -massive_pct, "OI_ACTION"] = "Massive Windup"
+
+    fmt_k = lambda v: int(v) if float(v).is_integer() else round(float(v), 2)
+    records = []
+
+    for _, r in lat_f.iterrows():
+        sym = r["SYMBOL"]
+        spot = float(r["CLOSE"])
+        chg1 = float(r["1D_CHG_%"]) if pd.notna(r["1D_CHG_%"]) else 0.0
+        chg3 = float(r["3D_CHG_%"]) if pd.notna(r["3D_CHG_%"]) else 0.0
+        fut_oi_1d = float(r["FUT_OI_CHG_%"]) if pd.notna(r["FUT_OI_CHG_%"]) else 0.0
+        fut_oi_3d = float(r["3D_OI_CHG_%"]) if pd.notna(r["3D_OI_CHG_%"]) else 0.0
+
+        sub_o = o_df[o_df["SYMBOL"] == sym]
+        if sub_o.empty:
+            continue
+
+        ce = sub_o[sub_o["OPTION_TYP"] == "CE"].copy()
+        pe = sub_o[sub_o["OPTION_TYP"] == "PE"].copy()
+        if ce.empty or pe.empty:
+            continue
+
+        tot_ce_oi = float(ce["OPEN_INT"].sum())
+        tot_pe_oi = float(pe["OPEN_INT"].sum())
+        pcr = round(tot_pe_oi / tot_ce_oi, 2) if tot_ce_oi > 0 else 0.0
+
+        net_ce_chg = float(ce["CHG_IN_OI"].sum())
+        net_pe_chg = float(pe["CHG_IN_OI"].sum())
+
+        call_wall_k = fmt_k(ce.loc[ce["OPEN_INT"].idxmax(), "STRIKE"])
+        put_floor_k = fmt_k(pe.loc[pe["OPEN_INT"].idxmax(), "STRIKE"])
+        call_wall = f"{call_wall_k} CE"
+        put_floor = f"{put_floor_k} PE"
+
+        all_k = sorted(sub_o["STRIKE"].unique())
+        min_pain, max_pain = float("inf"), all_k[0]
+        for k in all_k:
+            pain = ((k - ce["STRIKE"]).clip(lower=0) * ce["OPEN_INT"]).sum() + ((pe["STRIKE"] - k).clip(lower=0) * pe["OPEN_INT"]).sum()
+            if pain < min_pain:
+                min_pain, max_pain = pain, k
+        max_pain = fmt_k(max_pain)
+
+        ce_act = ce[ce["OI_ACTION"] != "Neutral"].copy()
+        ce_act["ABS_OI"] = ce_act["CHG_IN_OI"].abs()
+        pe_act = pe[pe["OI_ACTION"] != "Neutral"].copy()
+        pe_act["ABS_OI"] = pe_act["CHG_IN_OI"].abs()
+
+        top_ce_str = ", ".join([f"{fmt_k(x['STRIKE'])}CE ({x['OI_ACTION']})" for _, x in ce_act.sort_values("ABS_OI", ascending=False).head(3).iterrows()]) or "-"
+        top_pe_str = ", ".join([f"{fmt_k(x['STRIKE'])}PE ({x['OI_ACTION']})" for _, x in pe_act.sort_values("ABS_OI", ascending=False).head(3).iterrows()]) or "-"
+
+        ce_mass_wind = (ce["OI_ACTION"] == "Massive Windup").sum()
+        pe_mass_wind = (pe["OI_ACTION"] == "Massive Windup").sum()
+        ce_mass_add = (ce["OI_ACTION"] == "Massive Addition").sum()
+        pe_mass_add = (pe["OI_ACTION"] == "Massive Addition").sum()
+
+        oi_score = int((ce_mass_wind - ce_mass_add + pe_mass_add - pe_mass_wind) * 4)
+        if chg1 > 0 and fut_oi_1d > 0:
+            oi_score += 4
+        elif chg1 < 0 and fut_oi_1d > 0:
+            oi_score -= 4
+
+        if chg1 > 1.5 and (oi_score >= 4 or pcr >= pcr_bull):
+            sentiment = "STRONG BULLISH"
+        elif chg1 < -1.5 and (oi_score <= -4 or pcr <= pcr_bear):
+            sentiment = "STRONG BEARISH"
+        elif chg1 > 0.4 and oi_score > 0:
+            sentiment = "BULLISH"
+        elif chg1 < -0.4 and oi_score < 0:
+            sentiment = "BEARISH"
+        elif (chg1 > 0 and chg3 < -1.0) or (chg1 < 0 and chg3 > 1.0):
+            sentiment = "REVERSAL WATCH"
+        else:
+            sentiment = "NEUTRAL / SIDEWAYS"
+
+        if pcr >= pcr_bull and net_pe_chg > 0 and net_ce_chg <= 0:
+            inst_bias = "STRONG BULLISH (Heavy Put Writing)"
+        elif pcr <= pcr_bear and net_ce_chg > 0 and net_pe_chg <= 0:
+            inst_bias = "STRONG BEARISH (Heavy Call Writing)"
+        elif net_pe_chg > 0 and net_ce_chg < 0:
+            inst_bias = "BULLISH (Put Add + Call Unwind)"
+        elif net_ce_chg > 0 and net_pe_chg < 0:
+            inst_bias = "BEARISH (Call Add + Put Unwind)"
+        elif net_ce_chg > 0 and net_pe_chg > 0 and 0.75 <= pcr <= 1.25:
+            inst_bias = "RANGEBOUND (Short Strangle)"
+        else:
+            inst_bias = "NEUTRAL / MIXED"
+
+        action, strike_pick, prem_pick, score, reason = "-", "-", 0.0, 0, "-"
+        ce_unwind_any = (ce["OI_ACTION"].isin(["Windup", "Massive Windup"])).any()
+        pe_unwind_any = (pe["OI_ACTION"].isin(["Windup", "Massive Windup"])).any()
+
+        if chg1 >= 1.8 and (fut_oi_1d >= 2.0 or ce_unwind_any):
+            ce_cand = ce[ce["STRIKE"] <= spot * 1.02].sort_values("STRIKE", ascending=False)
+            pick = ce_cand.iloc[0] if not ce_cand.empty else ce.iloc[(ce["STRIKE"] - spot).abs().argsort()[:1]].iloc[0]
+            strike_pick = f"{fmt_k(pick['STRIKE'])} CE"
+            prem_pick = round(float(pick["CLOSE"]), 2)
+            score = 8 if (fut_oi_1d >= 2.0 and ce_unwind_any) else 6
+            if score >= min_score:
+                action = "🟢 BUY CALL (CE)"
+                tag = f"Fut Long (OI {fut_oi_1d:+.1f}%)" if fut_oi_1d >= 2.0 else f"Momentum +{chg1:.1f}%"
+                reason = f"{tag} + CE Unwind" if ce_unwind_any else tag
+        elif chg1 <= -1.8 and (fut_oi_1d >= 2.0 or pe_unwind_any):
+            pe_cand = pe[pe["STRIKE"] >= spot * 0.98].sort_values("STRIKE", ascending=True)
+            pick = pe_cand.iloc[0] if not pe_cand.empty else pe.iloc[(pe["STRIKE"] - spot).abs().argsort()[:1]].iloc[0]
+            strike_pick = f"{fmt_k(pick['STRIKE'])} PE"
+            prem_pick = round(float(pick["CLOSE"]), 2)
+            score = -8 if (fut_oi_1d >= 2.0 and pe_unwind_any) else -6
+            if abs(score) >= min_score:
+                action = "🔴 BUY PUT (PE)"
+                tag = f"Fut Short (OI {fut_oi_1d:+.1f}%)" if fut_oi_1d >= 2.0 else f"Momentum {chg1:.1f}%"
+                reason = f"{tag} + PE Unwind" if pe_unwind_any else tag
+
+        b_radar, b_level, r_notes = "⚪ NO COIL", "-", "-"
+        dist_put = ((spot - float(put_floor_k)) / spot * 100.0) if spot > 0 else 99.0
+        dist_call = ((float(call_wall_k) - spot) / spot * 100.0) if spot > 0 else 99.0
+
+        if fut_oi_3d >= oi_3d_lim and chg3 <= -2.5:
+            b_radar = "❄️ 3D STEALTH DISTRIBUTION"
+            b_level = f"Below {fmt_k(r['LOW'])}"
+            r_notes = f"3D Price {chg3:.1f}% with 3D Fut OI +{fut_oi_3d:.1f}%"
+        elif fut_oi_3d >= oi_3d_lim and chg3 >= 2.5:
+            b_radar = "🔥 3D INSTITUTIONAL ACCUMULATION"
+            b_level = f"Above {fmt_k(r['HIGH'])}"
+            r_notes = f"3D Price +{chg3:.1f}% with 3D Fut OI +{fut_oi_3d:.1f}%"
+        elif 0 <= dist_put <= coil_lim and pcr < 1.0:
+            b_radar = "🔻 IMMINENT DOWNSIDE BREAKDOWN"
+            b_level = f"Below {put_floor_k}"
+            r_notes = f"Spot within {dist_put:.1f}% of {put_floor_k} Put Floor + Call Resistance"
+        elif 0 <= dist_call <= coil_lim and pcr >= 0.8:
+            b_radar = "🚀 IMMINENT UPSIDE BREAKOUT"
+            b_level = f"Above {call_wall_k}"
+            r_notes = f"Spot within {dist_call:.1f}% of {call_wall_k} Call Wall + Put Support"
+
+        records.append({
+            **r.to_dict(),
+            "OI_SCORE": oi_score, "SENTIMENT": sentiment,
+            "TOP_CE": top_ce_str, "TOP_PE": top_pe_str,
+            "ACTION": action, "STRIKE": strike_pick, "PREM": prem_pick,
+            "SCORE": score, "REASON": reason,
+            "PCR": pcr, "MAX_PAIN": max_pain,
+            "PUT_FLOOR": put_floor, "CALL_WALL": call_wall,
+            "NET_PE_CHG": net_pe_chg, "NET_CE_CHG": net_ce_chg,
+            "INST_BIAS": inst_bias,
+            "BREAKOUT_RADAR": b_radar, "BREAKOUT_LEVEL": b_level, "RADAR_NOTES": r_notes
+        })
+
+    out_fut = pd.DataFrame(records)
+    return out_fut, o_df
+
+def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
+    """Renders the 4-Tab Positional & Option Buying UI cleanly inside index1 or stocks1."""
+    if fut_df.empty:
+        st.info("Upload multi-day NSE F&O Bhavcopy files (with Futures & Options) to populate all 4 scanner tabs.")
+        return
+
+    t1, t2, t3, t4 = st.tabs([
+        "🎯 Next-Day Option Buying",
+        "📊 EOD Movers & Sentiment",
+        "🏛️ Institutional Bias & Strikes",
+        "🚀 Breakout & 3D Radar"
+    ])
+
+    c1, c2 = t1.columns(2)
+    c1.markdown("### 🟢 Next-Day CALL Buying (BUY CE)")
+    ce_df = fut_df[fut_df["ACTION"] == "🟢 BUY CALL (CE)"].sort_values(by=["SCORE", "1D_CHG_%"], ascending=False)
+    c1.dataframe(ce_df[["SYMBOL", "CLOSE", "HIGH", "STRIKE", "PREM", "SCORE", "REASON"]], use_container_width=True, hide_index=True)
+
+    c2.markdown("### 🔴 Next-Day PUT Buying (BUY PE)")
+    pe_df = fut_df[fut_df["ACTION"] == "🔴 BUY PUT (PE)"].sort_values(by=["SCORE", "1D_CHG_%"], ascending=[True, True])
+    c2.dataframe(pe_df[["SYMBOL", "CLOSE", "LOW", "STRIKE", "PREM", "SCORE", "REASON"]], use_container_width=True, hide_index=True)
+
+    col1, col2 = t2.columns(2)
+    col1.markdown("### 🟢 Top Gainers (1D %)")
+    col1.dataframe(fut_df.nlargest(8, "1D_CHG_%")[["SYMBOL", "CLOSE", "1D_CHG_%", "3D_CHG_%", "5D_CHG_%", "22D_CHG_%", "SENTIMENT"]], use_container_width=True, hide_index=True)
+    col2.markdown("### 🔴 Top Losers (1D %)")
+    col2.dataframe(fut_df.nsmallest(8, "1D_CHG_%")[["SYMBOL", "CLOSE", "1D_CHG_%", "3D_CHG_%", "5D_CHG_%", "22D_CHG_%", "SENTIMENT"]], use_container_width=True, hide_index=True)
+
+    all_sents = ["STRONG BULLISH", "BULLISH", "STRONG BEARISH", "BEARISH", "REVERSAL WATCH", "NEUTRAL / SIDEWAYS"]
+    s_filt = t2.multiselect("Filter by EOD Auto-Sentiment", all_sents, default=all_sents, key=f"{key_prefix}_sfilt")
+    t2.dataframe(
+        fut_df[fut_df["SENTIMENT"].isin(s_filt)].sort_values(by="1D_CHG_%", ascending=False, na_position="last")[
+            ["SYMBOL", "SENTIMENT", "OI_SCORE", "CLOSE", "1D_CHG_%", "3D_CHG_%", "5D_CHG_%", "20D_CHG_%", "22D_CHG_%", "TOP_CE", "TOP_PE"]
+        ],
+        use_container_width=True, hide_index=True
+    )
+
+    t3.markdown("### 🏛️ Overall Institutional Bias (PCR, Max Pain & OI Walls)")
+    biases = sorted(fut_df["INST_BIAS"].unique())
+    b_filt = t3.multiselect("Filter Institutional Bias", biases, default=biases, key=f"{key_prefix}_bfilt")
+    t3.dataframe(
+        fut_df[fut_df["INST_BIAS"].isin(b_filt)].sort_values(by="PCR", ascending=False)[
+            ["SYMBOL", "CLOSE", "1D_CHG_%", "INST_BIAS", "PCR", "MAX_PAIN", "PUT_FLOOR", "CALL_WALL", "NET_PE_CHG", "NET_CE_CHG"]
+        ],
+        use_container_width=True, hide_index=True
+    )
+    t3.divider()
+    sel = t3.selectbox("🔍 Drill Down Into Strike-Level Option Chain", sorted(fut_df["SYMBOL"].unique()), key=f"{key_prefix}_sel")
+    sr = fut_df[fut_df["SYMBOL"] == sel].iloc[0]
+    m1, m2, m3, m4 = t3.columns(4)
+    m1.metric("Institutional Bias", str(sr["INST_BIAS"]).split(" (")[0], f"PCR: {sr['PCR']}")
+    m2.metric("Max Pain Strike", f"{float(sr['MAX_PAIN']):g}", f"Spot: {sr['CLOSE']}")
+    m3.metric("Strongest Put Floor", str(sr["PUT_FLOOR"]), f"Net PE OI: {float(sr['NET_PE_CHG']):+,.0f}")
+    m4.metric("Strongest Call Wall", str(sr["CALL_WALL"]), f"Net CE OI: {float(sr['NET_CE_CHG']):+,.0f}")
+
+    only_act = t3.checkbox("Show only Addition / Windup strikes (>= 5% OI change)", value=False, key=f"{key_prefix}_act")
+    st_df = opt_df[opt_df["SYMBOL"] == sel].copy()
+    st_df["ABS_CHG"] = st_df["CHG_IN_OI"].abs()
+    st_df = st_df.sort_values(by="ABS_CHG", ascending=False)
+    if only_act:
+        st_df = st_df[st_df["OI_ACTION"] != "Neutral"]
+    t3.dataframe(st_df[["STRIKE", "OPTION_TYP", "CLOSE", "PREV_OI", "OPEN_INT", "CHG_IN_OI", "OI_CHG_%", "OI_ACTION"]], use_container_width=True, hide_index=True)
+
+    t4.markdown("### 🚀 Advance Breakout & Multi-Day (3D) Institutional Accumulation Radar")
+    active_radar = fut_df[fut_df["BREAKOUT_RADAR"] != "⚪ NO COIL"].sort_values(by="3D_OI_CHG_%", ascending=False, na_position="last")
+    t4.dataframe(
+        active_radar[["SYMBOL", "BREAKOUT_RADAR", "BREAKOUT_LEVEL", "CLOSE", "1D_CHG_%", "3D_CHG_%", "3D_OI_CHG_%", "PCR", "RADAR_NOTES"]],
+        use_container_width=True, hide_index=True
+    )
 
 c1, c2, c3 = st.columns(3)
+
 bse_files = c1.file_uploader("1. Upload BSE Bhavcopy (.csv/.zip)", type=["csv", "zip"], accept_multiple_files=True)
 nse_files = c2.file_uploader("2. Upload NSE Bhavcopy Equity & F&O (.csv/.zip)", type=["csv", "zip"], accept_multiple_files=True)
 sec_file = c3.file_uploader("3. Optional Sector CSV", type=["csv"])
@@ -1163,6 +1460,23 @@ if bse_files or nse_files:
                         )
                     else:
                         st.info(f"No short-covering squeeze (>8% price jump + OI drop + ₹50 Cr turnover) detected for {sel_sq_idx} on {dt}.")
+            # ==================================================================
+            # HEADING: index1 (4-TAB POSITIONAL & OPTION BUYING SCANNER - INDICES)
+            # ==================================================================
+            st.divider()
+            st.header("📈 index1 — Indices Positional & Next-Day Option Scanner")
+            idx1_strict = st.checkbox(
+                "🔥 Strict / High-Conviction Mode (index1)",
+                value=False,
+                key=f"idx1_strict_{dt}"
+            )
+            if idx1_strict:
+                st.success("Active: Coil <= 1.0% | 3D OI >= 15% | Massive OI >= 30% | Score >= 6 | PCR >= 1.30 / <= 0.60")
+            else:
+                st.info("Active: Standard Mode (Coil <= 2.5% | 3D OI >= 5% | Massive OI >= 20% | Score >= 4 | PCR >= 1.25 / <= 0.65)")
+
+            idx1_fut, idx1_opt = compute_scanner_1_tables(fo_df, dt, is_index=True, strict_mode=idx1_strict)
+            render_scanner_1_tabs(idx1_fut, idx1_opt, key_prefix=f"index1_{dt}")
 
         # SEGMENT 2: STOCKS SCANNER
         else:
@@ -1675,6 +1989,24 @@ if bse_files or nse_files:
                 p1.dataframe(period_df.nlargest(10, "Period_Return%")[p_cols], use_container_width=True, hide_index=True)
                 p2.markdown("**📉 Top 10 Positional Losers (Full Window)**")
                 p2.dataframe(period_df.nsmallest(10, "Period_Return%")[p_cols], use_container_width=True, hide_index=True)
+            # ==================================================================
+            # HEADING: stocks1 (4-TAB POSITIONAL & OPTION BUYING SCANNER - STOCKS)
+            # ==================================================================
+            st.divider()
+            st.header("📈 stocks1 — F&O Stocks Positional & Next-Day Option Scanner")
+            stk1_strict = st.checkbox(
+                "🔥 Strict / High-Conviction Mode (stocks1)",
+                value=False,
+                key=f"stk1_strict_{dt}"
+            )
+            if stk1_strict:
+                st.success("Active: Coil <= 1.0% | 3D OI >= 15% | Massive OI >= 30% | Score >= 6 | PCR >= 1.30 / <= 0.60")
+            else:
+                st.info("Active: Standard Mode (Coil <= 2.5% | 3D OI >= 5% | Massive OI >= 20% | Score >= 4 | PCR >= 1.25 / <= 0.65)")
+
+            stk1_fut, stk1_opt = compute_scanner_1_tables(fo_df, dt, is_index=False, strict_mode=stk1_strict)
+            render_scanner_1_tabs(stk1_fut, stk1_opt, key_prefix=f"stocks1_{dt}")
+
     # ==============================================================================
     # SEGMENT: TOP 8 F&O STOCKS EOD TRAP SHORTLIST & LIVE BATCH EXECUTION ENGINE
     # ==============================================================================
