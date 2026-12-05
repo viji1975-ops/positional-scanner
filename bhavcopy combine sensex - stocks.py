@@ -1020,6 +1020,204 @@ def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
         active_radar[["SYMBOL", "BREAKOUT_RADAR", "BREAKOUT_LEVEL", "CLOSE", "1D_CHG_%", "3D_CHG_%", "3D_OI_CHG_%", "PCR", "RADAR_NOTES"]],
         use_container_width=True, hide_index=True
     )
+    # ==========================================================================
+    # LIVE FYERS MONITOR & EXECUTION FOR INDEX1 / STOCKS1 PICKS
+    # ==========================================================================
+    st.markdown("### 📡 Fyers Live Breakout & Option Monitor (09:15 AM – 10:00 AM)")
+    is_idx_mode = key_prefix.startswith("index1")
+
+    # Collect actionable picks from Tab 1 (Buy CE/PE) and Tab 4 (Breakout Radar)
+    mon_rows = []
+    for _, r in fut_df.iterrows():
+        sym = str(r["SYMBOL"]).strip()
+        act = str(r["ACTION"])
+        rad = str(r["BREAKOUT_RADAR"])
+        if act == "-" and rad == "⚪ NO COIL":
+            continue
+
+        # Determine direction & breakout trigger level
+        if "BUY CALL" in act or "UPSIDE" in rad or "ACCUMULATION" in rad:
+            side = "BULLISH"
+            opt_side = "CE"
+        else:
+            side = "BEARISH"
+            opt_side = "PE"
+
+        # Parse numeric trigger level from BREAKOUT_LEVEL (e.g., "Above 24500") or fallback to High/Low
+        lvl_str = str(r["BREAKOUT_LEVEL"]).replace("Above", "").replace("Below", "").strip()
+        try:
+            trig_px = float(lvl_str)
+        except Exception:
+            trig_px = float(r["HIGH"]) if side == "BULLISH" else float(r["LOW"])
+
+        # Pick strike from Tab 1 if available, otherwise ATM/nearest strike from opt_df
+        strike_txt = str(r["STRIKE"])
+        eod_prem = float(r["PREM"]) if pd.notna(r["PREM"]) else 0.0
+        sub_o_sym = opt_df[(opt_df["SYMBOL"] == sym) & (opt_df["OPTION_TYP"] == opt_side)]
+
+        pick_k = None
+        if strike_txt != "-" and " " in strike_txt:
+            try:
+                pick_k = float(strike_txt.split(" ")[0])
+            except Exception:
+                pick_k = None
+        if pick_k is None and not sub_o_sym.empty:
+            near_row = sub_o_sym.iloc[(sub_o_sym["STRIKE"] - float(r["CLOSE"])).abs().argsort()[:1]].iloc[0]
+            pick_k = float(near_row["STRIKE"])
+            eod_prem = float(near_row["CLOSE"])
+            k_disp = int(pick_k) if pick_k.is_integer() else round(pick_k, 2)
+            strike_txt = f"{k_disp} {opt_side}"
+
+        # Build Fyers Spot & Option Symbols
+        if is_idx_mode:
+            spot_fsym = INDEX_SPOT_FYERS.get(sym, f"NSE:{sym}-INDEX")
+        else:
+            spot_fsym = f"NSE:{sym}-EQ"
+
+        opt_fsym = ""
+        exp_str = ""
+        lot_sz = INDEX_LOT_SIZES.get(sym, 50) if is_idx_mode else 500
+        if not sub_o_sym.empty and pick_k is not None:
+            m_row = sub_o_sym[sub_o_sym["STRIKE"] == pick_k]
+            if not m_row.empty:
+                exp_str = str(m_row.iloc[0]["XpryDt"])
+                all_exps_s = sorted(sub_o_sym["XpryDt"].unique())
+                opt_fsym = format_fyers_option_symbol(sym, exp_str, pick_k, opt_side, all_exps_s)
+                for lcol in ["NewBrdLotQty", "BrdLotQty", "MinLotQty"]:
+                    if lcol in m_row.columns and pd.notna(m_row.iloc[0][lcol]) and int(m_row.iloc[0][lcol]) > 0:
+                        lot_sz = int(m_row.iloc[0][lcol])
+                        break
+
+        mon_rows.append({
+            "SYMBOL": sym,
+            "Setup_Source": act if act != "-" else rad,
+            "Bias": f"🟢 {side}" if side == "BULLISH" else f"🔴 {side}",
+            "EOD_Close": round(float(r["CLOSE"]), 2),
+            "Trigger_Level": round(trig_px, 2),
+            "Option_Strike": strike_txt,
+            "EOD_Prem": round(eod_prem, 2),
+            "spot_fsym": spot_fsym,
+            "opt_fsym": opt_fsym,
+            "lot_size": lot_sz
+        })
+
+    if not mon_rows:
+        st.info("No active Buy CE/PE or Breakout Radar setups found on this date to monitor.")
+        return
+
+    mon_df = pd.DataFrame(mon_rows).drop_duplicates(subset=["SYMBOL"], keep="first").reset_index(drop=True)
+
+    with st.expander(f"🔌 Live Fyers Monitor Queue ({len(mon_df)} Picks: {', '.join(mon_df['SYMBOL'].tolist())})", expanded=True):
+        mc1, mc2, mc3 = st.columns([1.4, 2.0, 0.8])
+        if mc1.button("🔄 Fetch Live Spot & Option LTP", key=f"{key_prefix}_live_btn"):
+            st.session_state[f"{key_prefix}_live_on"] = True
+        poll_s1 = mc2.checkbox("⏱️ Auto-Refresh every 10s", key=f"{key_prefix}_poll")
+        if mc3.button("🛑 Stop", key=f"{key_prefix}_stop"):
+            st.session_state[f"{key_prefix}_live_on"] = False
+
+        if st.session_state.get(f"{key_prefix}_live_on", False) or poll_s1:
+            cid_s1 = st.session_state.get("fyers_client_id", "")
+            tok_s1 = st.session_state.get("fyers_access_token", "")
+            if not cid_s1 or not tok_s1:
+                st.warning("⚠️ Enter your Fyers App ID & Daily Access Token in the left sidebar first.")
+            else:
+                try:
+                    from fyers_apiv3 import fyersModel
+                    from datetime import datetime
+                    import pytz, time
+
+                    fy_m = fyersModel.FyersModel(client_id=cid_s1.strip(), is_async=False, token=tok_s1.strip(), log_path="")
+                    ist_now = datetime.now(pytz.timezone("Asia/Kolkata"))
+
+                    q_syms = list(dict.fromkeys(
+                        [s for s in mon_df["spot_fsym"].tolist() if s] +
+                        [s for s in mon_df["opt_fsym"].tolist() if s]
+                    ))
+                    q_res = fy_m.quotes({"symbols": ",".join(q_syms)})
+                    if q_res.get("s") != "ok":
+                        st.error(f"Fyers Quotes Error: {q_res}")
+                    else:
+                        ltp_dict = {item.get("n"): float(item.get("v", {}).get("lp", 0.0)) for item in q_res.get("d", [])}
+                        live_out = []
+                        for _, mr in mon_df.iterrows():
+                            s_ltp = ltp_dict.get(mr["spot_fsym"], 0.0)
+                            o_ltp = ltp_dict.get(mr["opt_fsym"], 0.0) if mr["opt_fsym"] else 0.0
+                            prem_chg = (((o_ltp - mr["EOD_Prem"]) / mr["EOD_Prem"]) * 100.0) if (o_ltp > 0 and mr["EOD_Prem"] > 0) else 0.0
+                            is_bull = "BULLISH" in mr["Bias"]
+
+                            if s_ltp <= 0:
+                                status = "⚠️ No Live Quote"
+                            elif is_bull and s_ltp > mr["Trigger_Level"]:
+                                status = f"🚀 BREAKOUT TRIGGERED! BUY {mr['Option_Strike']}"
+                            elif (not is_bull) and s_ltp < mr["Trigger_Level"]:
+                                status = f"🔻 BREAKDOWN TRIGGERED! BUY {mr['Option_Strike']}"
+                            else:
+                                cmp_txt = f"Need > {mr['Trigger_Level']}" if is_bull else f"Need < {mr['Trigger_Level']}"
+                                status = f"👀 Watching ({cmp_txt})"
+
+                            live_out.append({
+                                "SYMBOL": mr["SYMBOL"],
+                                "Setup_Source": mr["Setup_Source"],
+                                "Bias": mr["Bias"],
+                                "Live_Spot": round(s_ltp, 2),
+                                "Trigger_Level": mr["Trigger_Level"],
+                                "Option_Strike": mr["Option_Strike"],
+                                "EOD_Prem": f"₹{mr['EOD_Prem']}",
+                                "Live_Opt_LTP": f"₹{round(o_ltp, 2)} ({prem_chg:+.1f}%)" if o_ltp > 0 else "—",
+                                "Live_Status": status
+                            })
+
+                        live_tbl = pd.DataFrame(live_out)
+                        trig_tbl = live_tbl[live_tbl["Live_Status"].str.contains("TRIGGERED")]
+                        if not trig_tbl.empty:
+                            st.success(f"🔔 LIVE TRIGGER ALERT @ {ist_now.strftime('%H:%M:%S')} IST!")
+                            st.dataframe(trig_tbl, use_container_width=True, hide_index=True)
+
+                        st.caption(f"Last Checked: {ist_now.strftime('%H:%M:%S')} IST")
+                        st.dataframe(live_tbl, use_container_width=True, hide_index=True)
+
+                        # Quick One-Click Order Panel for Scanner 1 Picks
+                        st.divider()
+                        oc1, oc2, oc3, oc4 = st.columns([1.4, 1.4, 1.0, 1.4])
+                        pick_sym = oc1.selectbox("Select Symbol to Trade", mon_df["SYMBOL"].tolist(), key=f"{key_prefix}_ord_sym")
+                        pick_row = mon_df[mon_df["SYMBOL"] == pick_sym].iloc[0]
+                        ord_mode = oc2.selectbox("Order Mode", ["🧪 Paper / Signal Only", "🚀 Live Fyers Order (INTRADAY)"], key=f"{key_prefix}_ord_mode")
+                        ord_lots = oc3.number_input(f"Lots (1={pick_row['lot_size']})", min_value=1, max_value=25, value=1, step=1, key=f"{key_prefix}_ord_lots")
+                        qty_ord = int(ord_lots * pick_row["lot_size"])
+
+                        if oc4.button(f"⚡ Buy {pick_row['Option_Strike']} ({qty_ord} Qty)", key=f"{key_prefix}_fire_btn"):
+                            lock_k = f"lock_{key_prefix}_{pick_sym}_{pick_row['opt_fsym']}"
+                            if st.session_state.get(lock_k, False):
+                                st.info("🔒 Order already placed today for this option.")
+                            elif not pick_row["opt_fsym"]:
+                                st.warning("⚠️ Option symbol could not be resolved for this strike.")
+                            elif ord_mode.startswith("🧪"):
+                                st.session_state[lock_k] = True
+                                st.success(f"🧪 PAPER ORDER LOGGED: BUY {qty_ord} Qty `{pick_row['opt_fsym']}`")
+                            else:
+                                resp_o = fy_m.place_order(data={
+                                    "symbol": pick_row["opt_fsym"],
+                                    "qty": qty_ord,
+                                    "type": 2,
+                                    "side": 1,
+                                    "productType": "INTRADAY",
+                                    "limitPrice": 0,
+                                    "stopPrice": 0,
+                                    "validity": "DAY",
+                                    "disclosedQty": 0,
+                                    "offlineOrder": False
+                                })
+                                if resp_o.get("s") == "ok":
+                                    st.session_state[lock_k] = True
+                                    st.success(f"🚀 LIVE ORDER PLACED! ID: {resp_o.get('id')} | BUY {qty_ord} Qty `{pick_row['opt_fsym']}`")
+                                else:
+                                    st.error(f"❌ Order Rejected: {resp_o}")
+
+                    if poll_s1:
+                        time.sleep(10)
+                        st.rerun()
+                except Exception as ex_s1:
+                    st.error(f"Fyers Monitor Error: {ex_s1}")
 
 c1, c2, c3 = st.columns(3)
 
