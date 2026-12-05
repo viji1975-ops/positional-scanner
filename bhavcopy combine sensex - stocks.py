@@ -950,7 +950,7 @@ def compute_scanner_1_tables(fo_df, target_dt, is_index=False, strict_mode=False
 
     out_fut = pd.DataFrame(records)
     return out_fut, o_df
-    def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
+def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
     """Renders the 4-Tab Positional & Option Buying UI + Grouped Fyers Live Monitor."""
     if fut_df.empty:
         st.info("Upload multi-day NSE F&O Bhavcopy files (with Futures & Options) to populate all 4 scanner tabs.")
