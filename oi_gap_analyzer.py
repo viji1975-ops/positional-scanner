@@ -13,6 +13,7 @@ from bhavcopy_analytics import (
     render_eod_vs_live_blocks,
     render_live_institutional,
     render_multi_index_radar,
+    render_smart_checklist,
 )
 
 st.set_page_config(page_title="NSE/BSE OI & Gap Scanner", layout="wide")
@@ -126,6 +127,17 @@ tab_live, tab_eod, tab_both = st.tabs([
 ce_live, pe_live = pd.DataFrame(), pd.DataFrame()
 call_sq, put_sq = False, False
 atm = round(live_price / step) * step
+
+render_smart_checklist(
+    eod_master,
+    ce_live,
+    pe_live,
+    idx,
+    live_price,
+    step,
+    skip_expired,
+    part_file=part_file if "part_file" in globals() else None,
+)
 
 with tab_live:
     if live_chain:
