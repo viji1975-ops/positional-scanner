@@ -1470,11 +1470,11 @@ sec_file = c3.file_uploader("3. Optional Sector CSV", type=["csv"])
 
 sec_map = dict(zip(pd.read_csv(sec_file)["TckrSymb"], pd.read_csv(sec_file)["Sector"])) if sec_file else SECTORS
 
-if bse_files or nse_files:
-    eq_df, fo_df = load_all(
-        tuple((f.name, f.getvalue()) for f in bse_files),
-        tuple((f.name, f.getvalue()) for f in nse_files)
-    )
+    else:
+        st.warning("⚠️ No valid Equity or F&O rows were found in the uploaded files. Please verify the CSV/ZIP files are UDiFF Bhavcopies.")
+else:
+    st.info("Upload files above to start.")
+
     else:
         st.warning("⚠️ No valid Equity or F&O rows were found in the uploaded files. Please verify the CSV/ZIP files are UDiFF Bhavcopies.")
 else:
