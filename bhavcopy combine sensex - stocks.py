@@ -202,6 +202,9 @@ def load_all(bse_blobs, nse_blobs):
 
     fo_df = pd.concat(fo_list, ignore_index=True) if fo_list else pd.DataFrame()
     if not fo_df.empty:
+        fo_df["FinInstrmTp"] = fo_df["FinInstrmTp"].astype(str).str.strip()
+        fo_df["TckrSymb"] = fo_df["TckrSymb"].astype(str).str.strip().str.upper()
+        fo_df["OptnTp"] = fo_df["OptnTp"].astype(str).str.strip()
         fo_df["TradDt"] = pd.to_datetime(fo_df["TradDt"], format="mixed").dt.strftime("%Y-%m-%d")
         fo_df["XpryDt"] = pd.to_datetime(fo_df["XpryDt"], format="mixed").dt.strftime("%Y-%m-%d")
 
@@ -219,6 +222,7 @@ def load_all(bse_blobs, nse_blobs):
             Prev=("PrvsClsgPric", "first"), Vol=("TtlTradgVol", "sum"), Val=("TtlTrfVal", "sum"),
             Exch=("Src", lambda x: "+".join(sorted(set(x))))
         )
+    
     elif not fo_df.empty:
         fut_fallback = fo_df[fo_df["FinInstrmTp"].isin(["STF", "IDF"])].copy()
         if fut_fallback.empty:
@@ -226,14 +230,14 @@ def load_all(bse_blobs, nse_blobs):
         fut_fallback = fut_fallback.sort_values(["TradDt", "TckrSymb", "XpryDt"]).drop_duplicates(["TradDt", "TckrSymb"])
         eq_df = pd.DataFrame({
             "TradDt": fut_fallback["TradDt"].values,
-            "Sym": fut_fallback["TckrSymb"].astype(str).str.strip().values,
+            "Sym": fut_fallback["TckrSymb"].values,
             "High": fut_fallback["HghPric"].values,
             "Low": fut_fallback["LwPric"].values,
             "Close": fut_fallback["ClsPric"].values,
             "Prev": fut_fallback["PrvsClsgPric"].values,
             "Vol": fut_fallback["TtlTradgVol"].values,
             "Val": fut_fallback["TtlTrfVal"].values,
-            "Exch": "FO-ONLY"
+            "Exch": "NSE+BSE-FO"
         })
     else:
         eq_df = pd.DataFrame()
