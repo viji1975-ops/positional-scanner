@@ -352,25 +352,93 @@ def analyze_institutional_radar(fo_df, target_dt, is_index=False):
     return df_out, len(all_dates)
 
 def render_institutional_radar_section(fo_df, target_dt, is_index=False, key_prefix="inst"):
-    """Renders the Tier-1 High-Probability Footprints & All Unusual Institutional Activity tables."""
+    """Renders the Tier-1 High-Probability Footprints & All Unusual Institutional Activity tables with filters & confluence."""
     seg_title = "Indices (NSE + SENSEX)" if is_index else "F&O Stocks"
     st.divider()
     st.subheader(f"🏦 Institutional Bhavcopy Radar — {seg_title} ({target_dt})")
 
-    only_unusual = st.checkbox(
-        f"🕵️ Show Only Unusual Institutional Activity (Hide Normal Flow)",
-        value=True,
-        key=f"{key_prefix}_unusual_{target_dt}"
-    )
+    f_col1, f_col2, f_col3 = st.columns([1.2, 1.3, 1.5])
+    with f_col1:
+        only_unusual = st.checkbox(
+            "🕵️ Show Only Unusual Activity",
+            value=True,
+            key=f"{key_prefix}_unusual_{target_dt}"
+        )
+        only_confluence = st.checkbox(
+            "⚡ Only Dual-Scanner Confluence",
+            value=False,
+            key=f"{key_prefix}_conf_{target_dt}"
+        )
+    with f_col2:
+        min_spike = st.slider(
+            "Min OI or Vol Spike (x)",
+            min_value=0.0,
+            max_value=5.0,
+            value=0.0,
+            step=0.25,
+            key=f"{key_prefix}_spike_{target_dt}"
+        )
+    with f_col3:
+        fp_categories = ["Silent Accumulation", "Long Buildup", "Short Buildup", "Fut OHOL", "Short Covering", "Long Unwinding", "Normal Flow"]
+        sel_fp = st.multiselect(
+            "Filter Institutional Footprint",
+            options=fp_categories,
+            default=[c for c in fp_categories if c != "Normal Flow"],
+            key=f"{key_prefix}_fp_{target_dt}"
+        )
 
     df_inst, days_loaded = analyze_institutional_radar(fo_df, target_dt, is_index=is_index)
-    if only_unusual and not df_inst.empty:
-        df_inst = df_inst[df_inst["Institutional Footprint"] != "Normal Flow"]
-
-    st.caption(f"Analyzed **{days_loaded} Trading Days** up to **{target_dt}** | Unusual Setups Found: **{len(df_inst)}**")
 
     if df_inst.empty:
-        st.info(f"No unusual institutional OI/Volume spikes found for {seg_title} on {target_dt} (requires 3+ uploaded trading days).")
+        st.info(f"No institutional OI/Volume data found for {seg_title} on {target_dt} (requires 3+ uploaded trading days).")
+        return
+
+    # Cross-check with index1 / stocks1 Option Buying & Breakout Radar setups
+    s1_fut, _ = compute_scanner_1_tables(fo_df, target_dt, is_index=is_index, strict_mode=False)
+    s1_matches = {}
+    if not s1_fut.empty:
+        for _, sr in s1_fut.iterrows():
+            s_sym = str(sr["SYMBOL"]).strip().upper()
+            s_act = str(sr.get("ACTION", "-"))
+            s_rad = str(sr.get("BREAKOUT_RADAR", "⚪ NO COIL"))
+            tags = []
+            if s_act != "-":
+                tags.append(s_act)
+            if s_rad != "⚪ NO COIL":
+                tags.append(s_rad)
+            if tags:
+                s1_matches[s_sym] = " + ".join(tags)
+
+    df_inst["Scanner Confluence"] = df_inst["Symbol"].map(s1_matches).fillna("—")
+
+    # Apply interactive filters
+    if only_unusual:
+        df_inst = df_inst[df_inst["Institutional Footprint"] != "Normal Flow"]
+
+    if sel_fp:
+        pattern = "|".join(sel_fp)
+        df_inst = df_inst[df_inst["Institutional Footprint"].str.contains(pattern, na=False)]
+
+    if min_spike > 0:
+        oi_num = pd.to_numeric(df_inst["OI Spike"].astype(str).str.replace("x", "", regex=False), errors="coerce").fillna(0.0)
+        vol_num = pd.to_numeric(df_inst["Vol Spike"].astype(str).str.replace("x", "", regex=False), errors="coerce").fillna(0.0)
+        df_inst = df_inst[(oi_num >= min_spike) | (vol_num >= min_spike)]
+
+    if only_confluence:
+        df_inst = df_inst[df_inst["Scanner Confluence"] != "—"]
+
+    # Reorder columns to show Scanner Confluence prominently next to Symbol
+    col_order = [
+        "Symbol", "Institutional Footprint", "Scanner Confluence", "High Prob",
+        "Fut Close", "Price Chg (%)", "OI Chg (%)", "OI Spike", "Vol Spike",
+        "Fut OHOL", "Max Call Wall (+OI)", "Max Put Wall (+OI)"
+    ]
+    df_inst = df_inst[[c for c in col_order if c in df_inst.columns]]
+
+    st.caption(f"Analyzed **{days_loaded} Trading Days** up to **{target_dt}** | Filtered Setups: **{len(df_inst)}** | Dual-Scanner Matches: **{(df_inst['Scanner Confluence'] != '—').sum()}**")
+
+    if df_inst.empty:
+        st.warning("No setups match the selected filter thresholds. Try lowering the Spike slider or selecting more Footprint types.")
         return
 
     df_high_prob = df_inst[df_inst["High Prob"] == True].drop(columns=["High Prob"])
@@ -378,12 +446,14 @@ def render_institutional_radar_section(fo_df, target_dt, is_index=False, key_pre
 
     long_c = df_display_all["Institutional Footprint"].str.contains("Long Buildup|Short Covering").sum()
     short_c = df_display_all["Institutional Footprint"].str.contains("Short Buildup|Long Unwinding").sum()
+    conf_c = (df_display_all["Scanner Confluence"] != "—").sum()
 
-    ic1, ic2, ic3, ic4 = st.columns(4)
-    ic1.metric("Total Institutional Alerts", len(df_display_all))
-    ic2.metric("🎯 Tier-1 High-Prob Setups", len(df_high_prob))
-    ic3.metric("🟢 Bullish Buildup", int(long_c))
-    ic4.metric("🔴 Bearish Buildup", int(short_c))
+    ic1, ic2, ic3, ic4, ic5 = st.columns(5)
+    ic1.metric("Filtered Alerts", len(df_display_all))
+    ic2.metric("🎯 Tier-1 High-Prob", len(df_high_prob))
+    ic3.metric("⚡ Dual Confluence", int(conf_c))
+    ic4.metric("🟢 Bullish Buildup", int(long_c))
+    ic5.metric("🔴 Bearish Buildup", int(short_c))
 
     def style_inst(val):
         s = str(val)
@@ -395,19 +465,27 @@ def render_institutional_radar_section(fo_df, target_dt, is_index=False, key_pre
             return "color: #ff5252; font-weight: bold;"
         return ""
 
+    def style_conf(val):
+        s = str(val)
+        if s != "—":
+            return "background-color: #1b5e20; color: #b9f6ca; font-weight: bold;"
+        return ""
+
     if not df_high_prob.empty:
         st.markdown(f"#### 🎯 High-Probability Institutional Footprints ({len(df_high_prob)} Tier-1 Setups)")
         styled_hp = (
             df_high_prob.style
             .map(style_inst, subset=["Institutional Footprint"])
+            .map(style_conf, subset=["Scanner Confluence"])
             .map(lambda v: "color: #00e676; font-weight: bold;" if "Open=Low" in str(v) else ("color: #ff5252; font-weight: bold;" if "Open=High" in str(v) else ""), subset=["Fut OHOL"])
         )
         st.dataframe(styled_hp, use_container_width=True, hide_index=True)
 
-    st.markdown("#### 📋 All Unusual Institutional Activity")
+    st.markdown("#### 📋 All Filtered Institutional Activity")
     styled_inst = (
         df_display_all.style
         .map(style_inst, subset=["Institutional Footprint"])
+        .map(style_conf, subset=["Scanner Confluence"])
         .map(lambda v: "color: #00e676; font-weight: bold;" if "Open=Low" in str(v) else ("color: #ff5252; font-weight: bold;" if "Open=High" in str(v) else ""), subset=["Fut OHOL"])
     )
     st.dataframe(styled_inst, use_container_width=True, hide_index=True)
