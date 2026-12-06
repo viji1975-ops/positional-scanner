@@ -361,7 +361,7 @@ def render_institutional_radar_section(fo_df, target_dt, is_index=False, key_pre
     with f_col1:
         only_unusual = st.checkbox(
             "🕵️ Show Only Unusual Activity",
-            value=True,
+            value=(not is_index),
             key=f"{key_prefix}_unusual_{target_dt}"
         )
         only_confluence = st.checkbox(
@@ -383,7 +383,7 @@ def render_institutional_radar_section(fo_df, target_dt, is_index=False, key_pre
         sel_fp = st.multiselect(
             "Filter Institutional Footprint",
             options=fp_categories,
-            default=[c for c in fp_categories if c != "Normal Flow"],
+            default=fp_categories if is_index else [c for c in fp_categories if c != "Normal Flow"],
             key=f"{key_prefix}_fp_{target_dt}"
         )
 
