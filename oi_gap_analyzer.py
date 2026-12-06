@@ -614,7 +614,7 @@ with tab_live:
                         + (", ".join(breaking_pe[:4]) if breaking_pe else "No Put walls breaking down prematurely.")
                     )
                     st.warning(
-
+                    )
                 # Render Live Execution Cheat Sheet Table
                 if action_rows:
                     st.markdown("**📋 Live Execution Cheat Sheet (Populated From Your Current EOD + Live Data)**")
