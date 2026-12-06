@@ -1472,6 +1472,7 @@ sec_map = dict(zip(pd.read_csv(sec_file)["TckrSymb"], pd.read_csv(sec_file)["Sec
 
 if bse_files or nse_files:
     eq_df, fo_df = load_all(
+    st.caption(f"Loaded {len(eq_df)} Equity/Spot rows & {len(fo_df)} F&O rows across {fo_df['TradDt'].nunique() if not fo_df.empty else 0} days.")
         tuple((f.name, f.getvalue()) for f in bse_files),
         tuple((f.name, f.getvalue()) for f in nse_files)
     )
