@@ -703,3 +703,15 @@ with tab_eod:
             st.warning(f"Detected columns in eod_master: {list(df_fix.columns)}")
     else:
         st.info("Upload 20–25 NSE (.zip) or BSE (.csv) Bhavcopies above to view EOD positional & institutional analysis.")
+with tab_both:
+    render_confluence_tab(
+        eod_master,
+        ce_live,
+        pe_live,
+        idx,
+        live_price,
+        step,
+        skip_expired,
+        call_sq,
+        put_sq,
+    )
