@@ -9,6 +9,7 @@ from bhavcopy_analytics import (
     parse_bhav_master,
     render_bhavcopy_section,
     render_confluence_tab,
+    render_confluence_tab_v2,
     render_eod_vs_live_blocks,
     render_live_institutional,
     render_multi_index_radar,
@@ -704,7 +705,7 @@ with tab_eod:
     else:
         st.info("Upload 20–25 NSE (.zip) or BSE (.csv) Bhavcopies above to view EOD positional & institutional analysis.")
 with tab_both:
-    render_confluence_tab(
+    render_confluence_tab_v2(
         eod_master,
         ce_live,
         pe_live,
