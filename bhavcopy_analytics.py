@@ -387,6 +387,7 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
     with b2:
         st.caption("🚧 Active EOD Walls (Overhead Ceilings & Support Floors)")
         st.dataframe(pd.DataFrame(ceiling_rows) if ceiling_rows else pd.DataFrame(), hide_index=True, use_container_width=True)
+        
 def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, skip_expired, call_sq, put_sq):
     st.subheader(f"🎯 Master Confluence Signal ({idx} @ {live_price})")
     if master is None or ce_live.empty:
@@ -404,8 +405,9 @@ def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, sk
     uw_ce = [int(k) for k, prem in ce_avg.items() if live_price > (k + prem) and k in ce_live.index and ce_live.loc[k, "oich"] < 0]
     uw_pe = [int(k) for k, prem in pe_avg.items() if live_price < (k - prem) and k in pe_live.index and pe_live.loc[k, "oich"] < 0]
 
+    # Filter strictly for POSITIVE EOD OI additions (true writing walls, not unwinding) + ClsPric >= 10
     med_chg = latest_eod["ChngInOpnIntrst"].abs().median()
-    latest_eod["Surge_x"] = (latest_eod["ChngInOpnIntrst"].abs() / (med_chg if med_chg > 0 else 1)).round(1)
+    latest_eod["Surge_x"] = (latest_eod["ChngInOpnIntrst"] / (med_chg if med_chg > 0 else 1)).round(1)
     active_walls = latest_eod[(latest_eod["Surge_x"] >= 3.0) & (latest_eod["ClsPric"] >= 10.0)].copy()
 
     pe_walls = active_walls[(active_walls["OptnTp"] == "PE") & (active_walls["StrkPric"] <= live_price)].sort_values(by="StrkPric", ascending=False)
@@ -424,16 +426,18 @@ def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, sk
     st.divider()
 
     if call_sq or uw_ce:
+        trig_txt = f"EOD Call sellers trapped at `{uw_ce[:3]}`" if uw_ce else f"Live intraday Call squeeze detected (`{call_sq}`)"
         st.success(
             f"🚀 **HIGH-CONVICTION BULLISH CONFLUENCE ({idx})**\n\n"
-            f"• **Trigger:** EOD Call sellers trapped & unwinding at `{uw_ce[:3]}`.\n"
+            f"• **Trigger:** {trig_txt}.\n"
             f"• **Directional Play:** Buy **{int(atm - step)} / {int(atm)} CE** targeting **{top_res}**.\n"
             f"• **Credit Spread Play:** Sell **{top_sup} PE / Buy {int(top_sup - 2 * step)} PE** (Bull Put Spread)."
         )
     elif put_sq or uw_pe:
+        trig_txt = f"EOD Put sellers trapped & unwinding at `{uw_pe[:3]}`" if uw_pe else f"Live intraday Put squeeze detected (`{put_sq}`)"
         st.error(
             f"🔻 **HIGH-CONVICTION BEARISH CONFLUENCE ({idx})**\n\n"
-            f"• **Trigger:** EOD Put sellers trapped & unwinding at `{uw_pe[:3]}`.\n"
+            f"• **Trigger:** {trig_txt}.\n"
             f"• **Directional Play:** Buy **{int(atm + step)} / {int(atm)} PE** targeting **{top_sup}**.\n"
             f"• **Credit Spread Play:** Sell **{top_res} CE / Buy {int(top_res + 2 * step)} CE** (Bear Call Spread)."
         )
