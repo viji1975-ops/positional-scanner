@@ -1479,7 +1479,7 @@ if bse_files or nse_files:
         tuple((f.name, f.getvalue()) for f in bse_files),
         tuple((f.name, f.getvalue()) for f in nse_files)
     )
-    if bse_files or nse_files:
+if bse_files or nse_files:
     eq_df, fo_df = load_all(
         tuple((f.name, f.getvalue()) for f in bse_files),
         tuple((f.name, f.getvalue()) for f in nse_files)
