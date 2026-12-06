@@ -5,7 +5,7 @@ import urllib.parse
 import numpy as np
 import pandas as pd
 import streamlit as st
-from bhavcopy_analytics import (
+from bhavcopy_analytics_v2 import (
     parse_bhav_master,
     render_bhavcopy_section,
     render_confluence_tab,
