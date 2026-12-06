@@ -220,12 +220,20 @@ def load_all(bse_blobs, nse_blobs):
             Exch=("Src", lambda x: "+".join(sorted(set(x))))
         )
     elif not fo_df.empty:
-
-        stf = fo_df[fo_df["FinInstrmTp"] == "STF"].sort_values(["TradDt", "TckrSymb", "XpryDt"]).drop_duplicates(["TradDt", "TckrSymb"])
+        fut_fallback = fo_df[fo_df["FinInstrmTp"].isin(["STF", "IDF"])].copy()
+        if fut_fallback.empty:
+            fut_fallback = fo_df.copy()
+        fut_fallback = fut_fallback.sort_values(["TradDt", "TckrSymb", "XpryDt"]).drop_duplicates(["TradDt", "TckrSymb"])
         eq_df = pd.DataFrame({
-            "TradDt": stf["TradDt"].values, "Sym": stf["TckrSymb"].astype(str).str.strip().values,
-            "High": stf["HghPric"].values, "Low": stf["LwPric"].values, "Close": stf["ClsPric"].values,
-            "Prev": stf["PrvsClsgPric"].values, "Vol": stf["TtlTradgVol"].values, "Val": stf["TtlTrfVal"].values, "Exch": "NSE-FO"
+            "TradDt": fut_fallback["TradDt"].values,
+            "Sym": fut_fallback["TckrSymb"].astype(str).str.strip().values,
+            "High": fut_fallback["HghPric"].values,
+            "Low": fut_fallback["LwPric"].values,
+            "Close": fut_fallback["ClsPric"].values,
+            "Prev": fut_fallback["PrvsClsgPric"].values,
+            "Vol": fut_fallback["TtlTradgVol"].values,
+            "Val": fut_fallback["TtlTrfVal"].values,
+            "Exch": "FO-ONLY"
         })
     else:
         eq_df = pd.DataFrame()
@@ -1467,6 +1475,11 @@ if bse_files or nse_files:
         tuple((f.name, f.getvalue()) for f in bse_files),
         tuple((f.name, f.getvalue()) for f in nse_files)
     )
+    else:
+        st.warning("⚠️ No valid Equity or F&O rows were found in the uploaded files. Please verify the CSV/ZIP files are UDiFF Bhavcopies.")
+else:
+    st.info("Upload files above to start.")
+    
     if not eq_df.empty:
         eq_df = eq_df.sort_values(["Sym", "TradDt"])
         eq_df["Chg%"] = ((eq_df["Close"] - eq_df["Prev"]) / eq_df["Prev"]) * 100
