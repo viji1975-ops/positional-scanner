@@ -602,19 +602,27 @@ with tab_live:
                 with s1:
                     st.info(
                         "**Step 1 — Active Trend Fuel (Trapped EOD Blocks):**\n\n"
-                        + (", ".join(trapped_list[:5]) if trapped_list else "None crossed yet — waiting for initial breakout.")
+                        + (", ".join(str(x) for x in trapped_list[:5]) if trapped_list else "None crossed yet — waiting for initial breakout.")
                     )
                     st.success(
                         "**Step 3 — True Support Floors (`DEFENDING FLOOR`):**\n\n"
-                        + (", ".join(defending_pe[:4]) if defending_pe else "No active Put defense (+3,000 lots) detected yet.")
+                        + (", ".join(str(x) for x in defending_pe[:4]) if defending_pe else "No active Put defense (+3,000 lots) detected yet.")
                     )
                 with s2:
                     st.error(
                         "**Step 2 — Trap Filter (`BREAKING DOWN` — Do NOT Buy Bounces):**\n\n"
-                        + (", ".join(breaking_pe[:4]) if breaking_pe else "No Put walls breaking down prematurely.")
+                        + (", ".join(str(x) for x in breaking_pe[:4]) if breaking_pe else "No Put walls breaking down prematurely.")
                     )
                     st.warning(
+                        "**Step 4 — Overhead Ceilings (`DEFENDING CEILING`):**\n\n"
+                        + (", ".join(str(x) for x in defending_ce[:4]) if defending_ce else "No active Call ceilings (+3,000 lots) detected.")
                     )
+
+                if breaking_ce:
+                    ce_msg = ", ".join(str(x) for x in breaking_ce)
+                    st.toast(f"🚨 CALL CEILING BREAKING DOWN: {ce_msg}", icon="🚨")
+                    st.error(f"🚨 **EARLY REVERSAL ALERT — Call Ceiling Breaking Down:** {ce_msg} → Exit all Put trades immediately!")
+
                 # Render Live Execution Cheat Sheet Table
                 if action_rows:
                     st.markdown("**📋 Live Execution Cheat Sheet (Populated From Your Current EOD + Live Data)**")
