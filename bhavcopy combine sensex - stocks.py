@@ -1479,9 +1479,37 @@ if bse_files or nse_files:
         tuple((f.name, f.getvalue()) for f in bse_files),
         tuple((f.name, f.getvalue()) for f in nse_files)
     )
+    if bse_files or nse_files:
+    eq_df, fo_df = load_all(
+        tuple((f.name, f.getvalue()) for f in bse_files),
+        tuple((f.name, f.getvalue()) for f in nse_files)
+    )
+    if eq_df.empty and not fo_df.empty:
+        fo_df["FinInstrmTp"] = fo_df["FinInstrmTp"].astype(str).str.strip()
+        fo_df["TckrSymb"] = fo_df["TckrSymb"].astype(str).str.strip().str.upper()
+        if "OptnTp" in fo_df.columns:
+            fo_df["OptnTp"] = fo_df["OptnTp"].astype(str).str.strip()
+        fut_fb = fo_df[fo_df["FinInstrmTp"].isin(["STF", "IDF"])].copy()
+        if fut_fb.empty:
+            fut_fb = fo_df.copy()
+        fut_fb = fut_fb.sort_values(["TradDt", "TckrSymb", "XpryDt"]).drop_duplicates(["TradDt", "TckrSymb"])
+        eq_df = pd.DataFrame({
+            "TradDt": fut_fb["TradDt"].values,
+            "Sym": fut_fb["TckrSymb"].values,
+            "High": pd.to_numeric(fut_fb["HghPric"], errors="coerce").fillna(0.0).values,
+            "Low": pd.to_numeric(fut_fb["LwPric"], errors="coerce").fillna(0.0).values,
+            "Close": pd.to_numeric(fut_fb["ClsPric"], errors="coerce").fillna(0.0).values,
+            "Prev": pd.to_numeric(fut_fb["PrvsClsgPric"], errors="coerce").fillna(0.0).values,
+            "Vol": pd.to_numeric(fut_fb["TtlTradgVol"], errors="coerce").fillna(0.0).values,
+            "Val": pd.to_numeric(fut_fb["TtlTrfVal"], errors="coerce").fillna(0.0).values,
+            "Exch": "NSE+BSE-FO"
+        })
     st.caption(f"Loaded {len(eq_df)} Equity/Spot rows & {len(fo_df)} F&O rows across {fo_df['TradDt'].nunique() if not fo_df.empty else 0} days.")
     if not eq_df.empty:
         eq_df = eq_df.sort_values(["Sym", "TradDt"])
+        eq_df["Chg%"] = ((eq_df["Close"] - eq_df["Prev"]) / eq_df["Prev"]) * 100
+
+    st.caption(f"Loaded {len(eq_df)} Equity/Spot rows & {len(fo_df)} F&O rows across {fo_df['TradDt'].nunique() if not fo_df.empty else 0} days.")
     if not eq_df.empty:
         eq_df = eq_df.sort_values(["Sym", "TradDt"])
         eq_df["Chg%"] = ((eq_df["Close"] - eq_df["Prev"]) / eq_df["Prev"]) * 100
