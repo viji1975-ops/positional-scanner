@@ -18,7 +18,7 @@ def read_bhav_file(f):
 
 
 def parse_bhav_master(files, syms):
-    frames = []
+    frames = list()
     for f in files[-25:]:
         try:
             df = read_bhav_file(f)
@@ -224,5 +224,3 @@ def render_confluence_tab(master, ce_live, pe_live, idx, live_price, step, skip_
 
     latest_dt = master["TradDt"].max()
     near_exp = next(iter(get_active_expiries(master, latest_dt, skip_expired)))
-    exp_df = master[master["XpryDt"] == near_exp]
-
