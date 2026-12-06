@@ -433,11 +433,36 @@ with tab_live:
         render_live_institutional(lc_df, lot_size)
         render_eod_vs_live_blocks(eod_master, ce_live, pe_live, live_price, lot_size, skip_expired)
         # ==============================================================================
-        # 🧠 AUTOMATED EOD BLOCKS VS. LIVE MARKET ACTION ENGINE (4-STEP PLAYBOOK)
+        # 🧠 AUTOMATED EOD BLOCKS VS. LIVE MARKET ACTION ENGINE (WITH PENNY & DISTANCE FILTER)
         # ==============================================================================
         if eod_master is not None and not lc_df.empty:
             st.divider()
             st.subheader(f"🧠 Automated EOD vs. Live Institutional Action Plan ({idx})")
+
+            # Interactive Filter Controls for Active Walls vs. Penny Hedges
+            f_col1, f_col2, f_col3 = st.columns(3)
+            with f_col1:
+                min_eod_cls = st.number_input(
+                    "Min EOD Option Price (₹) — Filters Penny Hedges:",
+                    min_value=0.0,
+                    value=10.0,
+                    step=1.0,
+                    key=f"min_cls_{idx}",
+                )
+            with f_col2:
+                max_spot_dist = st.number_input(
+                    "Max Strike Distance from Live Spot (pts):",
+                    min_value=100,
+                    value=600,
+                    step=50,
+                    key=f"max_dist_{idx}",
+                )
+            with f_col3:
+                show_hedges = st.checkbox(
+                    "Include Deep OTM Hedge Legs in Cheat Sheet",
+                    value=False,
+                    key=f"show_hedges_{idx}",
+                )
 
             df_blk = eod_master.copy()
 
@@ -453,10 +478,11 @@ with tab_live:
             c_opt = _pick(["opt_type", "OptnTp", "OPTION_TYP"])
             c_strk = _pick(["strike", "StrkPric", "STRIKE_PR"])
             c_chg = _pick(["oi_chg", "ChngInOpnIntrst", "CHG_IN_OI"])
+            c_cls = _pick(["close", "ClsPric", "CLOSE", "SettlePric"])
 
             if all([c_opt, c_strk, c_chg]):
                 if c_sym:
-                    syms_list = INDEX_CFG[idx]["syms"] if "INDEX_CFG" in globals() else [idx]
+                    syms_list = INDEX_CONFIG[idx]["syms"] if "INDEX_CONFIG" in globals() else [idx]
                     df_blk = df_blk[df_blk[c_sym].isin(syms_list)]
                 if c_exp:
                     df_blk[c_exp] = pd.to_datetime(df_blk[c_exp], errors="coerce")
@@ -477,6 +503,20 @@ with tab_live:
                 pos_blk = df_blk[df_blk[c_chg] > 0].copy()
                 med_chg = pos_blk[c_chg].median() if not pos_blk.empty else 1
                 pos_blk["EOD_Surge"] = (pos_blk[c_chg] / max(med_chg, 1)).round(1)
+
+                # Tag Active Wall vs. Penny Margin Hedge
+                if c_cls:
+                    pos_blk["Is_Active_Wall"] = (
+                        (pos_blk[c_cls] >= min_eod_cls)
+                        & ((pos_blk[c_strk] - live_price).abs() <= max_spot_dist)
+                    )
+                else:
+                    pos_blk["Is_Active_Wall"] = (pos_blk[c_strk] - live_price).abs() <= max_spot_dist
+
+                # Filter out penny hedges unless user explicitly checks "Include Deep OTM Hedge Legs"
+                if not show_hedges:
+                    pos_blk = pos_blk[pos_blk["Is_Active_Wall"]].copy()
+
                 top_blocks = pos_blk[pos_blk["EOD_Surge"] >= 3.0].sort_values("EOD_Surge", ascending=False).head(15)
 
                 trapped_list = []
@@ -490,6 +530,8 @@ with tab_live:
                     opt = str(r[c_opt]).strip()
                     strk = float(r[c_strk])
                     surge = float(r["EOD_Surge"])
+                    eod_cls_val = round(float(r[c_cls]), 2) if c_cls else 0.0
+                    is_wall = bool(r["Is_Active_Wall"])
 
                     # Match with Live Option Chain lots change
                     live_lots = 0
@@ -500,45 +542,54 @@ with tab_live:
 
                     crossed = (opt == "PE" and live_price < strk) or (opt == "CE" and live_price > strk)
 
-                    if crossed:
-                        trapped_list.append(f"**{int(strk)} {opt}** ({surge}x EOD → `{live_lots:+,} lots`)")
+                    if not is_wall:
+                        role_label = "🛡️ Margin Hedge"
+                        tag = "⚪ DEEP OTM HEDGE (< ₹10)"
+                        meaning = f"Cheap wing (₹{eod_cls_val}) bought by institutions for margin benefit."
+                        act = "Ignore for intraday support/resistance."
+                    elif crossed:
+                        role_label = "🧱 Active Wall"
+                        trapped_list.append(f"**{int(strk)} {opt}** ({surge}x EOD | ₹{eod_cls_val} → `{live_lots:+,} lots`)")
                         tag = "🔥 TRAPPED & UNWINDING (Fuel)"
                         meaning = f"{opt} sellers crossed by spot; forced liquidation fueling trend."
                         act = f"Ride {'downside (Buy PE)' if opt == 'PE' else 'upside (Buy CE)'} until unwinding stops."
                     else:
+                        role_label = "🧱 Active Wall"
                         if opt == "PE":
                             if live_lots <= -3000:
-                                breaking_pe.append(f"**{int(strk)} PE** ({surge}x EOD → `{live_lots:+,} lots`)")
+                                breaking_pe.append(f"**{int(strk)} PE** ({surge}x EOD | ₹{eod_cls_val} → `{live_lots:+,} lots`)")
                                 tag = "🔻 BREAKING DOWN (PE)"
                                 meaning = "Support wall collapsing before price hits it."
                                 act = f"Do NOT buy support at {int(strk)}; hold Put trades through this strike."
                             elif live_lots >= 3000:
-                                defending_pe.append(f"**{int(strk)} PE** ({surge}x EOD → `{live_lots:+,} lots`)")
+                                defending_pe.append(f"**{int(strk)} PE** ({surge}x EOD | ₹{eod_cls_val} → `{live_lots:+,} lots`)")
                                 tag = "🛡️ DEFENDING FLOOR (PE)"
                                 meaning = "Institutions actively defending this support floor."
                                 act = f"Book Put profits just above {int(strk)}; look for bounce setups."
                             else:
-                                tag = "⚪ STATIC / DEEP OTM (PE)"
-                                meaning = "No live institutional participation (+0 / low lots)."
-                                act = "Ignore for intraday entries."
+                                tag = "🟡 WATCHING FLOOR (PE)"
+                                meaning = "Active EOD wall awaiting live intraday defense."
+                                act = f"Monitor {int(strk)} PE for +3,000 lots defense if spot approaches."
                         else:  # CE
                             if live_lots <= -3000:
-                                breaking_ce.append(f"**{int(strk)} CE** ({surge}x EOD → `{live_lots:+,} lots`)")
+                                breaking_ce.append(f"**{int(strk)} CE** ({surge}x EOD | ₹{eod_cls_val} → `{live_lots:+,} lots`)")
                                 tag = "🔻 BREAKING DOWN (CE)"
                                 meaning = "Call writers retreating from overhead resistance."
                                 act = f"Exit all Put trades immediately; prepare for upside breakout above {int(strk)}."
                             elif live_lots >= 3000:
-                                defending_ce.append(f"**{int(strk)} CE** ({surge}x EOD → `{live_lots:+,} lots`)")
+                                defending_ce.append(f"**{int(strk)} CE** ({surge}x EOD | ₹{eod_cls_val} → `{live_lots:+,} lots`)")
                                 tag = "🛡️ DEFENDING CEILING (CE)"
                                 meaning = "Institutions reinforcing overhead resistance."
                                 act = f"Sell rallies below {int(strk)}; book Call profits before hitting it."
                             else:
-                                tag = "⚪ STATIC / DEEP OTM (CE)"
-                                meaning = "No live institutional participation (+0 / low lots)."
-                                act = "Ignore for intraday entries."
+                                tag = "🟡 WATCHING CEILING (CE)"
+                                meaning = "Active EOD wall awaiting live intraday defense."
+                                act = f"Monitor {int(strk)} CE for +3,000 lots defense if spot rallies."
 
                     action_rows.append({
                         "Strike": f"{int(strk)} {opt}",
+                        "Role": role_label,
+                        "EOD Cls": f"₹{eod_cls_val}",
                         "EOD Surge": f"{surge}x",
                         "Live Lots Chg": f"{live_lots:+,}",
                         "Status Tag": tag,
@@ -563,13 +614,6 @@ with tab_live:
                         + (", ".join(breaking_pe[:4]) if breaking_pe else "No Put walls breaking down prematurely.")
                     )
                     st.warning(
-                        "**Step 4 — Overhead Ceilings (`DEFENDING CEILING`):**\n\n"
-                        + (", ".join(defending_ce[:4]) if defending_ce else "No active Call ceilings (+3,000 lots) detected.")
-                    )
-
-                if breaking_ce:
-                    st.toast(f"🚨 CALL CEILING BREAKING DOWN: {', '.join(breaking_ce)}", icon="🚨")
-                    st.error(f"🚨 **EARLY REVERSAL ALERT — Call Ceiling Breaking Down:** {', '.join(breaking_ce)} → Exit all Put trades immediately!")
 
                 # Render Live Execution Cheat Sheet Table
                 if action_rows:
