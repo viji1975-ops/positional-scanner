@@ -175,9 +175,10 @@ def load_all(bse_blobs, nse_blobs):
             if has_fo_bse:
                 if "FinInstrmTp" in df.columns:
                     df = df[df["FinInstrmTp"].astype(str).isin(["STF", "STO", "IDF", "IDO"])]
+                df["TckrSymb"] = df["TckrSymb"].astype(str).str.strip().str.upper()
+                df = df[df["TckrSymb"] == "SENSEX"]
                 df["Src"] = "BSE"
                 fo_list.append(df)
-            else:
                 df["Src"] = "BSE"
                 if "SctySrs" in df.columns:
                     srs = df["SctySrs"].astype(str).str.strip()
@@ -219,6 +220,7 @@ def load_all(bse_blobs, nse_blobs):
             Exch=("Src", lambda x: "+".join(sorted(set(x))))
         )
     elif not fo_df.empty:
+
         stf = fo_df[fo_df["FinInstrmTp"] == "STF"].sort_values(["TradDt", "TckrSymb", "XpryDt"]).drop_duplicates(["TradDt", "TckrSymb"])
         eq_df = pd.DataFrame({
             "TradDt": stf["TradDt"].values, "Sym": stf["TckrSymb"].astype(str).str.strip().values,
@@ -228,7 +230,182 @@ def load_all(bse_blobs, nse_blobs):
     else:
         eq_df = pd.DataFrame()
     return eq_df, fo_df
+def analyze_institutional_radar(fo_df, target_dt, is_index=False):
+    """Detects abnormal Futures OI buildup, Fut OHOL + OI spikes, and Option Writing Walls for Indices (incl. SENSEX) or Stocks."""
+    if fo_df is None or fo_df.empty or "FinInstrmTp" not in fo_df.columns:
+        return pd.DataFrame(), 0
 
+    inst_fut = "IDF" if is_index else "STF"
+    inst_opt = "IDO" if is_index else "STO"
+
+    df = fo_df[fo_df["TradDt"] <= target_dt].copy()
+    df["TckrSymb"] = df["TckrSymb"].astype(str).str.strip().str.upper()
+
+    num_cols = ("OpnPric", "HghPric", "LwPric", "ClsPric", "OpnIntrst", "ChngInOpnIntrst", "TtlTradgVol", "StrkPric")
+    for col in num_cols:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+
+    all_dates = sorted(df["TradDt"].unique())
+    fut_df = df[(df["FinInstrmTp"] == inst_fut) & (df["XpryDt"] >= df["TradDt"])].copy()
+    if fut_df.empty:
+        return pd.DataFrame(), len(all_dates)
+
+    fut_df = fut_df.sort_values(["TckrSymb", "TradDt", "XpryDt"]).drop_duplicates(subset=["TckrSymb", "TradDt"], keep="first")
+
+    opt_latest = df[(df["TradDt"] == target_dt) & (df["FinInstrmTp"] == inst_opt) & (df["XpryDt"] > target_dt)].copy()
+    if not opt_latest.empty:
+        nearest_exp_map = opt_latest.groupby("TckrSymb")["XpryDt"].min().to_dict()
+        opt_latest = opt_latest[opt_latest["XpryDt"] == opt_latest["TckrSymb"].map(nearest_exp_map)]
+
+    results = []
+    footprint_lookup = st.session_state.get("bhav_footprints", {})
+
+    for sym, grp in fut_df.groupby("TckrSymb"):
+        grp = grp.sort_values("TradDt").reset_index(drop=True)
+        if grp["TradDt"].iloc[-1] != target_dt or len(grp) < 3:
+            continue
+
+        last_r = grp.iloc[-1]
+        prev_r = grp.iloc[-2]
+        price_chg_pct = round(((last_r["ClsPric"] - prev_r["ClsPric"]) / prev_r["ClsPric"]) * 100, 2) if prev_r["ClsPric"] > 0 else 0.0
+        oi_chg = float(last_r["ChngInOpnIntrst"])
+        oi_chg_pct = round((oi_chg / prev_r["OpnIntrst"]) * 100, 2) if prev_r["OpnIntrst"] > 0 else 0.0
+
+        prior_grp = grp.iloc[:-1]
+        avg_abs_oi_chg = prior_grp["ChngInOpnIntrst"].abs().mean()
+        avg_vol = prior_grp["TtlTradgVol"].mean()
+
+        oi_spike_ratio = round(abs(oi_chg) / avg_abs_oi_chg, 2) if avg_abs_oi_chg > 0 else 0.0
+        vol_spike_ratio = round(last_r["TtlTradgVol"] / avg_vol, 2) if avg_vol > 0 else 0.0
+
+        o, h, l = round(float(last_r["OpnPric"]), 2), round(float(last_r["HghPric"]), 2), round(float(last_r["LwPric"]), 2)
+        f_oh = (o > 0 and h != l and o == h)
+        f_ol = (o > 0 and h != l and o == l)
+        fut_ohol = "Fut Open=Low 🟢" if f_ol else ("Fut Open=High 🔴" if f_oh else "—")
+
+        is_high_prob = False
+        if abs(price_chg_pct) <= 0.6 and oi_chg > 0 and oi_spike_ratio >= 2.0:
+            footprint, score, is_high_prob = "🕵️ Silent Accumulation (Flat Price + Huge OI)", 5, True
+        elif price_chg_pct > 0.5 and oi_chg > 0 and (oi_spike_ratio >= 1.8 or vol_spike_ratio >= 1.8):
+            footprint, score, is_high_prob = "🟢 Institutional Long Buildup", 4, True
+        elif price_chg_pct < -0.5 and oi_chg > 0 and (oi_spike_ratio >= 1.8 or vol_spike_ratio >= 1.8):
+            footprint, score, is_high_prob = "🔴 Institutional Short Buildup", 4, True
+        elif (f_ol or f_oh) and oi_spike_ratio >= 2.0:
+            footprint, score, is_high_prob = f"🎯 Fut OHOL + {oi_spike_ratio}x OI Spike", 4, True
+        elif price_chg_pct > 0.8 and oi_chg < 0 and oi_spike_ratio >= 1.8:
+            footprint, score = "⚡ Aggressive Short Covering", 2
+        elif price_chg_pct < -0.8 and oi_chg < 0 and oi_spike_ratio >= 1.8:
+            footprint, score = "⚠️ Long Unwinding", 2
+        else:
+            footprint, score = "Normal Flow", 1
+
+        if footprint != "Normal Flow":
+            footprint_lookup[sym] = f"{footprint} ({oi_spike_ratio}x OI)"
+
+        sym_opts = opt_latest[opt_latest["TckrSymb"] == sym] if not opt_latest.empty else pd.DataFrame()
+        call_wall, put_wall = "—", "—"
+        if not sym_opts.empty:
+            ce_opts = sym_opts[sym_opts["OptnTp"] == "CE"]
+            pe_opts = sym_opts[sym_opts["OptnTp"] == "PE"]
+            if not ce_opts.empty:
+                top_ce = ce_opts.loc[ce_opts["ChngInOpnIntrst"].idxmax()]
+                if top_ce["ChngInOpnIntrst"] > 0:
+                    call_wall = f"{int(top_ce['StrkPric'])} CE (+{int(top_ce['ChngInOpnIntrst']):,})"
+            if not pe_opts.empty:
+                top_pe = pe_opts.loc[pe_opts["ChngInOpnIntrst"].idxmax()]
+                if top_pe["ChngInOpnIntrst"] > 0:
+                    put_wall = f"{int(top_pe['StrkPric'])} PE (+{int(top_pe['ChngInOpnIntrst']):,})"
+
+        results.append({
+            "Symbol": sym,
+            "Institutional Footprint": footprint,
+            "High Prob": is_high_prob,
+            "Fut Close": f"{last_r['ClsPric']:.2f}",
+            "Price Chg (%)": f"{price_chg_pct:+.2f}%",
+            "OI Chg (%)": f"{oi_chg_pct:+.2f}%",
+            "OI Spike": f"{oi_spike_ratio}x",
+            "Vol Spike": f"{vol_spike_ratio}x",
+            "Fut OHOL": fut_ohol,
+            "Max Call Wall (+OI)": call_wall,
+            "Max Put Wall (+OI)": put_wall,
+            "_score": score,
+            "_oi_spike": oi_spike_ratio
+        })
+
+    st.session_state["bhav_footprints"] = footprint_lookup
+    df_out = pd.DataFrame(results)
+    if not df_out.empty:
+        df_out = df_out.sort_values(by=["_score", "_oi_spike"], ascending=[False, False]).drop(columns=["_score", "_oi_spike"])
+    return df_out, len(all_dates)
+
+def render_institutional_radar_section(fo_df, target_dt, is_index=False, key_prefix="inst"):
+    """Renders the Tier-1 High-Probability Footprints & All Unusual Institutional Activity tables."""
+    seg_title = "Indices (NSE + SENSEX)" if is_index else "F&O Stocks"
+    st.divider()
+    st.subheader(f"🏦 Institutional Bhavcopy Radar — {seg_title} ({target_dt})")
+
+    only_unusual = st.checkbox(
+        f"🕵️ Show Only Unusual Institutional Activity (Hide Normal Flow)",
+        value=True,
+        key=f"{key_prefix}_unusual_{target_dt}"
+    )
+
+    df_inst, days_loaded = analyze_institutional_radar(fo_df, target_dt, is_index=is_index)
+    if only_unusual and not df_inst.empty:
+        df_inst = df_inst[df_inst["Institutional Footprint"] != "Normal Flow"]
+
+    st.caption(f"Analyzed **{days_loaded} Trading Days** up to **{target_dt}** | Unusual Setups Found: **{len(df_inst)}**")
+
+    if df_inst.empty:
+        st.info(f"No unusual institutional OI/Volume spikes found for {seg_title} on {target_dt} (requires 3+ uploaded trading days).")
+        return
+
+    df_high_prob = df_inst[df_inst["High Prob"] == True].drop(columns=["High Prob"])
+    df_display_all = df_inst.drop(columns=["High Prob"])
+
+    long_c = df_display_all["Institutional Footprint"].str.contains("Long Buildup|Short Covering").sum()
+    short_c = df_display_all["Institutional Footprint"].str.contains("Short Buildup|Long Unwinding").sum()
+
+    ic1, ic2, ic3, ic4 = st.columns(4)
+    ic1.metric("Total Institutional Alerts", len(df_display_all))
+    ic2.metric("🎯 Tier-1 High-Prob Setups", len(df_high_prob))
+    ic3.metric("🟢 Bullish Buildup", int(long_c))
+    ic4.metric("🔴 Bearish Buildup", int(short_c))
+
+    def style_inst(val):
+        s = str(val)
+        if "Silent Accumulation" in s or "Fut OHOL" in s:
+            return "background-color: #d500f9; color: white; font-weight: bold;"
+        elif "Long Buildup" in s or "Short Covering" in s:
+            return "color: #00e676; font-weight: bold;"
+        elif "Short Buildup" in s or "Long Unwinding" in s:
+            return "color: #ff5252; font-weight: bold;"
+        return ""
+
+    if not df_high_prob.empty:
+        st.markdown(f"#### 🎯 High-Probability Institutional Footprints ({len(df_high_prob)} Tier-1 Setups)")
+        styled_hp = (
+            df_high_prob.style
+            .map(style_inst, subset=["Institutional Footprint"])
+            .map(lambda v: "color: #00e676; font-weight: bold;" if "Open=Low" in str(v) else ("color: #ff5252; font-weight: bold;" if "Open=High" in str(v) else ""), subset=["Fut OHOL"])
+        )
+        st.dataframe(styled_hp, use_container_width=True, hide_index=True)
+
+    st.markdown("#### 📋 All Unusual Institutional Activity")
+    styled_inst = (
+        df_display_all.style
+        .map(style_inst, subset=["Institutional Footprint"])
+        .map(lambda v: "color: #00e676; font-weight: bold;" if "Open=Low" in str(v) else ("color: #ff5252; font-weight: bold;" if "Open=High" in str(v) else ""), subset=["Fut OHOL"])
+    )
+    st.dataframe(styled_inst, use_container_width=True, hide_index=True)
+    st.download_button(
+        f"📥 Download {seg_title} Institutional Radar ({target_dt}).csv",
+        data=df_display_all.to_csv(index=False).encode("utf-8"),
+        file_name=f"institutional_radar_{key_prefix}_{target_dt}.csv",
+        mime="text/csv",
+        key=f"dl_{key_prefix}_{target_dt}"
+    )
 def get_strikes(day_fo, sym, spot, opt_tp, high_px=None, low_px=None, trade_dt=None):
     if day_fo.empty:
         return {
@@ -775,9 +952,13 @@ def compute_scanner_1_tables(fo_df, target_dt, is_index=False, strict_mode=False
         return pd.DataFrame(), pd.DataFrame()
 
     if is_index:
-        nifty_exps = o_df[o_df["TckrSymb"] == "NIFTY"]["XpryDt"]
-        nifty_exp = nifty_exps.min() if not nifty_exps.empty else None
-        other_o = o_df[o_df["TckrSymb"] != "NIFTY"].copy()
+        weekly_syms = ["NIFTY", "SENSEX"]
+        wk_frames = []
+        for ws in weekly_syms:
+            w_exps = o_df[o_df["TckrSymb"] == ws]["XpryDt"]
+            if not w_exps.empty:
+                wk_frames.append(o_df[(o_df["TckrSymb"] == ws) & (o_df["XpryDt"] == w_exps.min())])
+        other_o = o_df[~o_df["TckrSymb"].isin(weekly_syms)].copy()
         if not other_o.empty:
             other_o["YM"] = pd.to_datetime(other_o["XpryDt"]).dt.to_period("M")
             monthly_exp = other_o.groupby(["TckrSymb", "YM"])["XpryDt"].transform("max")
@@ -786,9 +967,7 @@ def compute_scanner_1_tables(fo_df, target_dt, is_index=False, strict_mode=False
             other_f = other_m[other_m["XpryDt"] == other_m["TckrSymb"].map(near_other)]
         else:
             other_f = pd.DataFrame()
-        nifty_f = o_df[(o_df["TckrSymb"] == "NIFTY") & (o_df["XpryDt"] == nifty_exp)] if nifty_exp else pd.DataFrame()
-        o_df = pd.concat([nifty_f, other_f], ignore_index=True)
-    else:
+        o_df = pd.concat(wk_frames + [other_f], ignore_index=True)
         near_exp = o_df.sort_values("XpryDt").drop_duplicates("TckrSymb").set_index("TckrSymb")["XpryDt"]
         o_df = o_df[o_df["XpryDt"] == o_df["TckrSymb"].map(near_exp)].copy()
 
@@ -1085,8 +1264,11 @@ def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
         oi_3d_val = float(r["3D_OI_CHG_%"]) if pd.notna(r.get("3D_OI_CHG_%", np.nan)) else 0.0
         conf_score = round(dual_bonus + abs(float(r.get("OI_SCORE", 0))) + max(oi_3d_val, 0.0) * 0.25, 1)
 
+        bhav_badge = st.session_state.get("bhav_footprints", {}).get(sym, "—")
         mon_rows.append({
-            "SYMBOL": sym, "Setup_Source": f"{act} + {rad}" if (act != "-" and rad != "⚪ NO COIL") else (act if act != "-" else rad),
+            "SYMBOL": sym,
+            "🏦 Bhavcopy Signal": bhav_badge,
+            "Setup_Source": f"{act} + {rad}" if (act != "-" and rad != "⚪ NO COIL") else (act if act != "-" else rad),
             "Bias": f"🟢 {side}" if side == "BULLISH" else f"🔴 {side}",
             "Confluence": conf_score, "EOD_Close": round(float(r["CLOSE"]), 2),
             "Trigger_Level": round(trig_px, 2), "Option_Strike": strike_txt,
@@ -1711,6 +1893,7 @@ if bse_files or nse_files:
                         )
                     else:
                         st.info(f"No short-covering squeeze (>8% price jump + OI drop + ₹50 Cr turnover) detected for {sel_sq_idx} on {dt}.")
+                        render_institutional_radar_section(fo_df, dt, is_index=True, key_prefix="idx_radar")
             # ==================================================================
             # HEADING: index1 (4-TAB POSITIONAL & OPTION BUYING SCANNER - INDICES)
             # ==================================================================
@@ -2240,6 +2423,7 @@ if bse_files or nse_files:
                 p1.dataframe(period_df.nlargest(10, "Period_Return%")[p_cols], use_container_width=True, hide_index=True)
                 p2.markdown("**📉 Top 10 Positional Losers (Full Window)**")
                 p2.dataframe(period_df.nsmallest(10, "Period_Return%")[p_cols], use_container_width=True, hide_index=True)
+                render_institutional_radar_section(fo_df, dt, is_index=False, key_prefix="stk_radar")
             # ==================================================================
             # HEADING: stocks1 (4-TAB POSITIONAL & OPTION BUYING SCANNER - STOCKS)
             # ==================================================================
