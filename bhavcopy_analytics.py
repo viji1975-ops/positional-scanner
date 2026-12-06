@@ -78,10 +78,18 @@ def render_live_institutional(lc_df, lot_size):
     w1, w2 = st.columns(2)
     with w1:
         st.caption("🧱 Institutional Writing Walls (+2,500 Lots Added)")
-        st.dataframe(inst_walls[["strike_price", "option_type", "ltp", "OI_Lots_Chg", "volume"]] if not inst_walls.empty else pd.DataFrame())
+        st.dataframe(
+            inst_walls[["strike_price", "option_type", "ltp", "OI_Lots_Chg", "volume"]]
+            if not inst_walls.empty
+            else pd.DataFrame()
+        )
     with w2:
         st.caption("🏃 Institutional Short Covering (-2,500 Lots Unwound)")
-        st.dataframe(inst_unwind[["strike_price", "option_type", "ltp", "OI_Lots_Chg", "volume"]] if not inst_unwind.empty else pd.DataFrame())
+        st.dataframe(
+            inst_unwind[["strike_price", "option_type", "ltp", "OI_Lots_Chg", "volume"]]
+            if not inst_unwind.empty
+            else pd.DataFrame()
+        )
 
 
 def render_participant_eod(part_file):
@@ -130,7 +138,10 @@ def render_bhavcopy_section(master, idx, live_price, skip_expired, part_file=Non
 
     with c_info:
         if next_dt is not None:
-            st.info(f"🧪 **Backtest Mode Active:** Viewing EOD data as of **{ref_dt.strftime('%d %b %Y')}** and verifying outcome on **{next_dt.strftime('%d %b %Y')}**.")
+            st.info(
+                f"🧪 **Backtest Mode Active:** Viewing EOD data as of **{ref_dt.strftime('%d %b %Y')}** "
+                f"and verifying outcome on **{next_dt.strftime('%d %b %Y')}**."
+            )
         else:
             st.success(f"📅 **Latest EOD Mode:** Analyzing **{ref_dt.strftime('%d %b %Y')}** against Live Spot (**{live_price}**).")
 
@@ -214,8 +225,4 @@ def render_confluence_tab(master, ce_live, pe_live, idx, live_price, step, skip_
     latest_dt = master["TradDt"].max()
     near_exp = next(iter(get_active_expiries(master, latest_dt, skip_expired)))
     exp_df = master[master["XpryDt"] == near_exp]
-
-    ce_avg = exp_df[exp_df["OptnTp"] == "CE"].groupby("StrkPric")["ClsPric"].mean()
-    pe_avg = exp_df[exp_df["OptnTp"] == "PE"].groupby("StrkPric")["ClsPric"].mean()
-
 
