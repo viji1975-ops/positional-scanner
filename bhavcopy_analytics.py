@@ -115,14 +115,13 @@ def render_bhavcopy_section(master, idx, live_price, skip_expired, part_file=Non
         render_participant_eod(part_file)
         st.divider()
 
-    # EOD Backtest Date Selector (Rewind to any Bhavcopy date)
     avail_dates = sorted(master["TradDt"].unique(), reverse=True)
     c_dt, c_info = st.columns(2)
     with c_dt:
         ref_dt = st.selectbox(
             "⏮️ Select EOD Analysis / Backtest Date",
             avail_dates,
-            format_func=lambda d: d.strftime("%d %b %Y") + (" (Latest)" if d == avail_dates else " (Backtest)"),
+            format_func=lambda d: d.strftime("%d %b %Y") + (" (Latest)" if d == avail_dates[0] else " (Backtest)"),
         )
 
     hist_upto_dt = master[master["TradDt"] <= ref_dt].copy()
@@ -131,7 +130,10 @@ def render_bhavcopy_section(master, idx, live_price, skip_expired, part_file=Non
 
     with c_info:
         if next_dt is not None:
-            st.info(f"🧪 **Backtest Mode Active:** Viewing EOD data as of **{ref_dt.strftime('%d %b %Y')}** and verifying outcome on **{next_dt.strftime('%d %b %Y')}**.")
+            st.info(
+                f"🧪 **Backtest Mode Active:** Viewing EOD data as of **{ref_dt.strftime('%d %b %Y')}** "
+                f"and verifying outcome on **{next_dt.strftime('%d %b %Y')}**."
+            )
         else:
             st.success(f"📅 **Latest EOD Mode:** Analyzing **{ref_dt.strftime('%d %b %Y')}** against Live Spot (**{live_price}**).")
 
@@ -151,14 +153,26 @@ def render_bhavcopy_section(master, idx, live_price, skip_expired, part_file=Non
         nxt_vals = master[(master["TradDt"] == next_dt) & (master["XpryDt"] == chosen_exp)]["UndrlygPric"].dropna()
         if not nxt_vals.empty:
             eval_price = float(next(iter(nxt_vals)))
-    
+
     med_chg = ref_eod["ChngInOpnIntrst"].abs().median()
     eod_inst = ref_eod.copy()
     eod_inst["OI_Surge_x"] = (eod_inst["ChngInOpnIntrst"].abs() / (med_chg if med_chg > 0 else 1)).round(1)
+    eod_inst["Role"] = eod_inst["ClsPric"].apply(lambda p: "🧱 Active Wall" if p >= 10.0 else "🛡️ Margin Hedge")
+
     spikes = eod_inst[eod_inst["OI_Surge_x"] >= 3.0].sort_values(by="OI_Surge_x", ascending=False)
     if not spikes.empty:
         st.subheader(f"🏦 EOD Institutional Block OI Surges (>= 3.0x Median) — {ref_dt.strftime('%d %b')}")
-        st.dataframe(spikes[["OptnTp", "StrkPric", "ClsPric", "OpnIntrst", "ChngInOpnIntrst", "OI_Surge_x"]].head(8))
+        hide_penny_eod = st.checkbox(
+            "Filter Out Penny Margin Hedges (ClsPric < ₹10.0)",
+            value=True,
+            key=f"eod_hide_penny_{idx}",
+        )
+        disp_spikes = spikes[spikes["ClsPric"] >= 10.0] if hide_penny_eod else spikes
+        st.dataframe(
+            disp_spikes[["Role", "OptnTp", "StrkPric", "ClsPric", "OpnIntrst", "ChngInOpnIntrst", "OI_Surge_x"]].head(10),
+            hide_index=True,
+            use_container_width=True,
+        )
 
     ce_hist = exp_hist[exp_hist["OptnTp"] == "CE"]
     pe_hist = exp_hist[exp_hist["OptnTp"] == "PE"]
@@ -325,31 +339,51 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
     st.divider()
     st.subheader(f"🧱 EOD Institutional Blocks vs. Live Market ({latest_dt.strftime('%d %b')} EOD → Exp: {near_exp.strftime('%d %b')})")
 
-    trapped_rows, ceiling_rows = [], []
+    fc1, fc2 = st.columns(2)
+    with fc1:
+        min_cls = st.number_input("Min EOD Closing Price (₹):", min_value=0.0, value=10.0, step=1.0, key="blocks_min_cls")
+    with fc2:
+        max_dist = st.number_input("Max Distance from Spot (pts):", min_value=100, value=600, step=50, key="blocks_max_dist")
+
+    blocks = blocks[(blocks["ClsPric"] >= min_cls) & ((blocks["StrkPric"] - live_price).abs() <= max_dist)].copy()
+
+    trapped_rows = list()
+    ceiling_rows = list()
     for _, r in blocks.iterrows():
         strike = float(r["StrkPric"])
         opt = str(r["OptnTp"]).strip()
         surge = r["Surge_x"]
+        eod_cls = round(float(r["ClsPric"]), 2)
         live_tbl = ce_live if opt == "CE" else pe_live
         live_lots = int(round(live_tbl.loc[strike, "oich"] / lot_size)) if strike in live_tbl.index else 0
 
         if opt == "CE" and strike < live_price:
             status = "🏃 TRAPPED & UNWINDING (Fuel)" if live_lots < 0 else "⚠️ Breached (Holding)"
-            trapped_rows.append({"Strike": f"{int(strike)} CE", "EOD Surge": f"{surge}x", "Live Lots Chg": f"{live_lots:+,}", "Status": status})
+            trapped_rows.append({"Strike": f"{int(strike)} CE", "EOD Cls": f"₹{eod_cls}", "EOD Surge": f"{surge}x", "Live Lots Chg": f"{live_lots:+,}", "Status": status})
         elif opt == "CE" and strike >= live_price:
-            status = "🛡️ DEFENDING CEILING (Book Profit)" if live_lots >= 0 else "🚀 BREAKING OUT (Unwinding)"
-            ceiling_rows.append({"Strike": f"{int(strike)} CE", "EOD Surge": f"{surge}x", "Live Lots Chg": f"{live_lots:+,}", "Status": status})
+            if live_lots >= 2500:
+                status = "🛡️ DEFENDING CEILING (Book Profit)"
+            elif live_lots <= -2500:
+                status = "🚀 BREAKING OUT (Unwinding)"
+            else:
+                status = "⚪ STATIC (No Live Lots)"
+            ceiling_rows.append({"Strike": f"{int(strike)} CE", "EOD Cls": f"₹{eod_cls}", "EOD Surge": f"{surge}x", "Live Lots Chg": f"{live_lots:+,}", "Status": status})
         elif opt == "PE" and strike > live_price:
             status = "🏃 TRAPPED & UNWINDING (Drop Fuel)" if live_lots < 0 else "⚠️ Breached (Holding)"
-            trapped_rows.append({"Strike": f"{int(strike)} PE", "EOD Surge": f"{surge}x", "Live Lots Chg": f"{live_lots:+,}", "Status": status})
+            trapped_rows.append({"Strike": f"{int(strike)} PE", "EOD Cls": f"₹{eod_cls}", "EOD Surge": f"{surge}x", "Live Lots Chg": f"{live_lots:+,}", "Status": status})
         elif opt == "PE" and strike <= live_price:
-            status = "🛡️ DEFENDING FLOOR (Buy Support)" if live_lots >= 0 else "🔻 BREAKING DOWN (Unwinding)"
-            ceiling_rows.append({"Strike": f"{int(strike)} PE", "EOD Surge": f"{surge}x", "Live Lots Chg": f"{live_lots:+,}", "Status": status})
+            if live_lots >= 2500:
+                status = "🛡️ DEFENDING FLOOR (Buy Support)"
+            elif live_lots <= -2500:
+                status = "🔻 BREAKING DOWN (Unwinding)"
+            else:
+                status = "⚪ STATIC (No Live Lots)"
+            ceiling_rows.append({"Strike": f"{int(strike)} PE", "EOD Cls": f"₹{eod_cls}", "EOD Surge": f"{surge}x", "Live Lots Chg": f"{live_lots:+,}", "Status": status})
 
     b1, b2 = st.columns(2)
     with b1:
         st.caption("🔥 Trapped EOD Blocks (Crossed by Live Spot)")
-        st.dataframe(pd.DataFrame(trapped_rows) if trapped_rows else pd.DataFrame(), use_container_width=True)
+        st.dataframe(pd.DataFrame(trapped_rows) if trapped_rows else pd.DataFrame(), hide_index=True, use_container_width=True)
     with b2:
         st.caption("🚧 Active EOD Walls (Overhead Ceilings & Support Floors)")
-        st.dataframe(pd.DataFrame(ceiling_rows) if ceiling_rows else pd.DataFrame(), use_container_width=True)
+        st.dataframe(pd.DataFrame(ceiling_rows) if ceiling_rows else pd.DataFrame(), hide_index=True, use_container_width=True)
