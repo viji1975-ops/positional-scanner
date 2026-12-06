@@ -471,3 +471,96 @@ def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, sk
 
     st.markdown(f"**📊 Combined EOD + Live Strike Matrix (Exp: {near_exp.strftime('%d %b')})**")
     st.dataframe(pd.DataFrame(merged_rows), hide_index=True, use_container_width=True)
+def render_smart_checklist(master, ce_live, pe_live, idx, live_price, step, skip_expired, part_file=None):
+    with st.expander("📋 Smart Pre-Market & Live Execution Checklist (Auto-Populated)", expanded=True):
+        # Default placeholders before files are uploaded
+        fii_status = "⏳ Upload Participant OI CSV in sidebar"
+        sup_txt = "⏳ Upload Bhavcopy to detect PE floors"
+        res_txt = "⏳ Upload Bhavcopy to detect CE ceilings"
+        be_txt = "⏳ Upload Bhavcopy to compute Writer_BE"
+        live_bias_txt = "⏳ Connect Fyers Live token in sidebar"
+        strat_txt = "⏳ Waiting for both EOD + Live data"
+
+        # 1. Extract FII Positioning if Participant OI file is uploaded
+        if part_file is not None:
+            try:
+                part_file.seek(0)
+                p_df = pd.read_csv(part_file, skiprows=1)
+                p_df.columns = p_df.columns.str.strip()
+                p_df["Client Type"] = p_df["Client Type"].astype(str).str.strip()
+                fii = p_df[p_df["Client Type"] == "FII"].iloc[0]
+                f_long, f_short = float(fii["Future Index Long"]), float(fii["Future Index Short"])
+                fii_pct = round((f_long / (f_long + f_short)) * 100, 1)
+                fii_net = int(f_long - f_short)
+                tone = "🟢 Bullish" if fii_pct > 55 else ("🔴 Bearish" if fii_pct < 40 else "🟡 Neutral")
+                fii_status = f"**{fii_pct}% Long** ({fii_net:+,} net contracts) → {tone}"
+            except Exception:
+                fii_status = "⚠️ Could not parse Participant OI CSV"
+
+        # 2. Extract Top 2 Active Walls & Writer Breakevens from Bhavcopy
+        top_sup, top_res = None, None
+        if master is not None:
+            latest_dt = master["TradDt"].max()
+            near_exp = next(iter(get_active_expiries(master, latest_dt, skip_expired)))
+            eod = master[(master["TradDt"] == latest_dt) & (master["XpryDt"] == near_exp)].copy()
+
+            if not eod.empty:
+                med_chg = eod["ChngInOpnIntrst"].abs().median()
+                eod["Surge_x"] = (eod["ChngInOpnIntrst"] / (med_chg if med_chg > 0 else 1)).round(1)
+                walls = eod[(eod["Surge_x"] >= 3.0) & (eod["ClsPric"] >= 10.0)].copy()
+
+                pe_w = walls[(walls["OptnTp"] == "PE") & (walls["StrkPric"] <= live_price)].sort_values(by="Surge_x", ascending=False)
+                ce_w = walls[(walls["OptnTp"] == "CE") & (walls["StrkPric"] >= live_price)].sort_values(by="Surge_x", ascending=False)
+
+                if not pe_w.empty:
+                    sup_items = [f"**{int(r['StrkPric'])} PE** ({r['Surge_x']}x)" for _, r in pe_w.head(2).iterrows()]
+                    sup_txt = " | ".join(sup_items)
+                    top_sup = int(pe_w.sort_values(by="StrkPric", ascending=False)["StrkPric"].iloc[0])
+
+                if not ce_w.empty:
+                    res_items = [f"**{int(r['StrkPric'])} CE** ({r['Surge_x']}x)" for _, r in ce_w.head(2).iterrows()]
+                    res_txt = " | ".join(res_items)
+                    top_res = int(ce_w.sort_values(by="StrkPric", ascending=True)["StrkPric"].iloc[0])
+
+                # Nearest ATM Put & Call Writer Breakevens
+                atm = round(live_price / step) * step
+                pe_atm = eod[(eod["OptnTp"] == "PE") & (eod["StrkPric"] == atm)]
+                ce_atm = eod[(eod["OptnTp"] == "CE") & (eod["StrkPric"] == atm)]
+                pe_be = round(atm - float(pe_atm["ClsPric"].iloc[0]), 1) if not pe_atm.empty else "N/A"
+                ce_be = round(atm + float(ce_atm["ClsPric"].iloc[0]), 1) if not ce_atm.empty else "N/A"
+                be_txt = f"ATM ({int(atm)}) Put BE: **{pe_be}** | Call BE: **{ce_be}**"
+
+        # 3. Extract Live Intraday Flow & Auto-Suggest Strategy
+        if not ce_live.empty and not pe_live.empty:
+            pe_lots = int(pe_live["oich"].sum())
+            ce_lots = int(ce_live["oich"].sum())
+            if pe_lots > ce_lots * 1.25:
+                live_bias_txt = f"🟢 **Bullish Live Flow** (PE OI Chg: `{pe_lots:+,}` vs CE: `{ce_lots:+,}`)"
+                if top_sup:
+                    strat_txt = f"**Bull Put Spread:** Buy `{top_sup - 2*step} PE` + Sell `{top_sup} PE`"
+            elif ce_lots > pe_lots * 1.25:
+                live_bias_txt = f"🔴 **Bearish Live Flow** (CE OI Chg: `{ce_lots:+,}` vs PE: `{pe_lots:+,}`)"
+                if top_res:
+                    strat_txt = f"**Bear Call Spread:** Buy `{top_res + 2*step} CE` + Sell `{top_res} CE`"
+            else:
+                live_bias_txt = f"🟡 **Rangebound / Straddle Flow** (PE: `{pe_lots:+,}` vs CE: `{ce_lots:+,}`)"
+                if top_sup and top_res:
+                    strat_txt = f"**Iron Condor:** Buy `{top_sup - 2*step} PE` / Sell `{top_sup} PE` + Buy `{top_res + 2*step} CE` / Sell `{top_res} CE`"
+
+        # Render 2-Column Populated Checklist
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**⏰ Phase 1: Pre-Market Prep (Auto-Populated)**")
+            st.checkbox(f"1. Bhavcopy Loaded: {'✅ Ready' if master is not None else '❌ Pending'}", value=(master is not None), key="sc_1")
+            st.markdown(f"• **FII Futures Bias:** {fii_status}")
+            st.markdown(f"• **Active Support Floors:** {sup_txt}")
+            st.markdown(f"• **Active Resistance Ceilings:** {res_txt}")
+            st.markdown(f"• **Hard Stop-Loss Lines:** {be_txt}")
+
+        with c2:
+            st.markdown("**⚡ Phase 2 & 3: Live Execution Plan (Auto-Populated)**")
+            st.checkbox(f"2. Fyers Live Connected: {'✅ Ready' if not ce_live.empty else '❌ Pending'}", value=(not ce_live.empty), key="sc_2")
+            st.markdown(f"• **Intraday Smart Flow:** {live_bias_txt}")
+            st.markdown(f"• **Suggested Setup:** {strat_txt}")
+            st.checkbox("3. Confirmed 9:30 AM opening range & executed BUY wings first", key="sc_3")
+            st.checkbox("4. Exit on 15-min close past Writer_BE or book at 65%–75% decay", key="sc_4")
