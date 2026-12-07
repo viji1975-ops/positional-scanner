@@ -438,3 +438,57 @@ st.subheader(f"1. F&O Stocks Status ({header_count_text})")
 if stock_rows:
     st.dataframe(pd.DataFrame(stock_rows), use_container_width=True, hide_index=True)
 else:
+    st.info(f"No F&O stocks matched for '{view_mode}'.")
+
+st.subheader(f"2. Matching Call (CE) & Put (PE) Options Status ({view_mode})")
+scan_targets = todays_matches if only_today else (todays_matches if todays_matches else matched_stocks[:20])
+
+opt_tasks = list()
+for item in scan_targets:
+    expiry, strike_pairs = get_strikes_from_master(item["symbol"], item["spot_price"], item["opt_type"])
+    for strike, opt_key in strike_pairs:
+        opt_tasks.append((item["symbol"], item["opt_type"], strike, expiry, item["occ_time"], opt_key, today_prefix))
+
+option_rows = list()
+if opt_tasks:
+    opt_progress = st.progress(0, text=f"Scanning {len(opt_tasks)} option contracts in parallel...")
+    opt_done = 0
+    opt_total = len(opt_tasks)
+    opt_results = list()
+
+    with ThreadPoolExecutor(max_workers=12) as executor:
+        futures = [executor.submit(scan_single_option, t) for t in opt_tasks]
+        for future in as_completed(futures):
+            opt_done += 1
+            opt_progress.progress(opt_done / opt_total, text=f"Scanned {opt_done}/{opt_total} option contracts...")
+            opt_results.append(future.result())
+
+    opt_progress.empty()
+    opt_results.sort(key=lambda x: (x["symbol"], x["strike"]))
+
+    for r in opt_results:
+        if only_today and not (r["opt_aligned"] and r["opt_is_today"]):
+            continue
+        opt_info = r["opt_info"]
+        opt_type = r["opt_type"]
+        option_rows.append({
+            "Stock": r["symbol"],
+            "Direction": "🟢 CALL (CE)" if opt_type == "CE" else "🔴 PUT (PE)",
+            "Contract": f"{r['strike']:g} {opt_type}",
+            "Expiry": r["expiry"],
+            "Stock Signal Since": r["occ_time"],
+            "Opt Close": opt_info["close"],
+            "Opt 200 SMA": opt_info["sma200"],
+            "Opt SuperTrend": opt_info["st"],
+            "Open = Low / High": opt_info["open_lh"],
+            "Institutional Activity": opt_info["inst"],
+            "200 SMA Crossed": opt_info["sma_cross"],
+            "SuperTrend Crossed": opt_info["st_cross"],
+            "Signal": f"🚀 CONFIRMED BUY {opt_type}" if r["opt_aligned"] else f"⏳ {opt_type} Not Aligned",
+            "Opt Signal Since (IST)": r["opt_occ_time"]
+        })
+
+if option_rows:
+    st.dataframe(pd.DataFrame(option_rows), use_container_width=True, hide_index=True)
+else:
+    st.info(f"No matching F&O Stock CE/PE options found for '{view_mode}'.")
