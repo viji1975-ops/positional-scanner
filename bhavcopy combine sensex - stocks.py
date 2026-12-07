@@ -1220,6 +1220,95 @@ def compute_scanner_1_tables(fo_df, target_dt, is_index=False, strict_mode=False
     out_fut = pd.DataFrame(records)
     return out_fut, o_df
 
+def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
+    """Scans all F&O stocks live using Bhavcopy 5D baselines + Fyers real-time Spot & Futures quotes."""
+    from datetime import datetime
+    import pytz
+
+    ist = pytz.timezone("Asia/Kolkata")
+    now = datetime.now(ist)
+    mins_elapsed = max((now.hour * 60 + now.minute) - (9 * 60 + 15), 5)
+    expected_vol_fraction = min(max((mins_elapsed / 375.0) * 1.8, 0.04), 1.0)
+
+    base_eq = eq_df[eq_df["TradDt"] == latest_dt].copy()
+    if base_eq.empty:
+        return pd.DataFrame()
+
+    fut_sub = fo_df[(fo_df["TradDt"] == latest_dt) & (fo_df["FinInstrmTp"] == "STF")].copy()
+    fut_sub = fut_sub.sort_values("XpryDt").drop_duplicates("TckrSymb")
+    fo_syms = sorted(fut_sub["TckrSymb"].unique())
+
+    fut_sym_map = {}
+    for _, r in fut_sub.iterrows():
+        s = r["TckrSymb"]
+        dt_e = pd.to_datetime(r["XpryDt"])
+        fut_sym_map[s] = f"NSE:{s}{dt_e.strftime('%y%b').upper()}FUT"
+
+    spot_symbols = [f"NSE:{s}-EQ" for s in fo_syms]
+    fut_symbols = [fut_sym_map[s] for s in fo_syms]
+    combined_queries = spot_symbols + fut_symbols
+
+    live_data = {}
+    for i in range(0, len(combined_queries), 50):
+        batch = combined_queries[i:i+50]
+        resp = fy_model.quotes({"symbols": ",".join(batch)})
+        if resp.get("s") == "ok":
+            for item in resp.get("d", []):
+                live_data[item.get("n")] = item.get("v", {})
+
+    avg_vol_map = eq_df.groupby("Sym")["Vol"].apply(lambda x: x.tail(5).mean()).to_dict()
+    prev_close_map = dict(zip(base_eq["Sym"], base_eq["Close"]))
+    prev_high_map = dict(zip(base_eq["Sym"], base_eq["High"]))
+    prev_low_map = dict(zip(base_eq["Sym"], base_eq["Low"]))
+    prev_oi_map = dict(zip(fut_sub["TckrSymb"], fut_sub["OpnIntrst"]))
+
+    rows = []
+    for sym in fo_syms:
+        sv = live_data.get(f"NSE:{sym}-EQ", {})
+        fv = live_data.get(fut_sym_map[sym], {})
+
+        ltp = float(sv.get("lp", 0.0))
+        atp = float(sv.get("atp", 0.0))
+        live_vol = float(sv.get("volume", 0.0))
+
+        p_close = prev_close_map.get(sym, 0.0)
+        avg_5d_vol = avg_vol_map.get(sym, 0.0)
+        if ltp <= 0 or p_close <= 0 or avg_5d_vol <= 0:
+            continue
+
+        chg_pct = ((ltp - p_close) / p_close) * 100.0
+        proj_vol_spike = (live_vol / expected_vol_fraction) / avg_5d_vol
+
+        live_oi = float(fv.get("oi", 0.0))
+        p_oi = float(prev_oi_map.get(sym, 0.0))
+        oi_chg = live_oi - p_oi if live_oi > 0 and p_oi > 0 else 0.0
+
+        if chg_pct > 0 and oi_chg > 0:
+            oi_sig = "🟢 Long Buildup"
+        elif chg_pct < 0 and oi_chg > 0:
+            oi_sig = "🔴 Short Buildup"
+        elif chg_pct > 0 and oi_chg < 0:
+            oi_sig = "🟡 Short Covering"
+        else:
+            oi_sig = "🟠 Long Unwinding"
+
+        if proj_vol_spike >= 1.8 and abs(chg_pct) >= 1.5:
+            vwap_ok = (chg_pct > 0 and ltp > atp) or (chg_pct < 0 and ltp < atp)
+            pdh_break = ltp > prev_high_map.get(sym, 999999) if chg_pct > 0 else ltp < prev_low_map.get(sym, 0)
+            rows.append({
+                "Sym": sym,
+                "Sector": sec_map.get(sym, "Other"),
+                "Live_LTP": round(ltp, 2),
+                "Chg%": round(chg_pct, 2),
+                "Proj_Vol_Spike": round(proj_vol_spike, 2),
+                "Live_OI_Signal": oi_sig,
+                "VWAP_Aligned": "✅ Above VWAP" if (chg_pct > 0 and vwap_ok) else ("✅ Below VWAP" if vwap_ok else "⚠️ Extended"),
+                "Prev_Day_Break": "🚀 PDH Break" if (chg_pct > 0 and pdh_break) else ("🔻 PDL Break" if pdh_break else "Inside Range")
+            })
+
+    out = pd.DataFrame(rows)
+    return out.sort_values("Proj_Vol_Spike", ascending=False) if not out.empty else out
+
 def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
     """Renders the 4-Tab Positional & Option Buying UI cleanly inside index1 or stocks1."""
     if fut_df.empty:
@@ -2048,6 +2137,33 @@ if bse_files or nse_files:
                 d_eq["OI_Signal"] = "N/A"
     
             liq = d_eq[d_eq["Cr"] >= 5.0] if not d_eq[d_eq["Cr"] >= 5.0].empty else d_eq
+                        st.divider()
+            st.subheader("⚡ Live Market-Wide Morning Mover Scanner (09:15 AM – 10:00 AM)")
+            m_c1, m_c2 = st.columns([1.5, 2.5])
+            run_morn_btn = m_c1.button("🚀 Scan All ~180 F&O Stocks Live", key=f"morn_scan_btn_{dt}")
+            auto_morn = m_c2.checkbox("⏱️ Auto-Refresh Every 15s", key=f"morn_auto_{dt}")
+
+            if run_morn_btn or auto_morn:
+                m_cid = st.session_state.get("fyers_client_id", "")
+                m_tok = st.session_state.get("fyers_access_token", "")
+                if not m_cid or not m_tok:
+                    st.warning("⚠️ Enter your Fyers App ID & Access Token in the left sidebar first.")
+                else:
+                    from fyers_apiv3 import fyersModel
+                    import time
+                    fy_morn = fyersModel.FyersModel(
+                        client_id=m_cid.strip(), is_async=False,
+                        token=m_tok.strip(), log_path=""
+                    )
+                    df_morn = run_live_morning_scanner(fy_morn, eq_df, fo_df, dt, sec_map)
+                    if not df_morn.empty:
+                        st.dataframe(df_morn, use_container_width=True, hide_index=True)
+                    else:
+                        st.info("No F&O stocks currently exceed 1.8x projected volume spike and ±1.5% move.")
+                    if auto_morn:
+                        time.sleep(15)
+                        st.rerun()
+
             st.subheader(f"🔥 Top 10 Gainers & Losers ({dt})")
             g_col, l_col = st.columns(2)
             g_col.dataframe(liq.nlargest(10, "Chg%")[["Sym", "Exch", "Close", "Chg%", "Vol_Spike", "OI_Signal"]], use_container_width=True, hide_index=True)
