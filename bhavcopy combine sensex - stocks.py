@@ -1221,7 +1221,7 @@ def compute_scanner_1_tables(fo_df, target_dt, is_index=False, strict_mode=False
     return out_fut, o_df
 
 def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
-    """Scans all F&O stocks live and ranks them by a 100-point Morning Conviction Score."""
+    """Scans all F&O stocks live and ranks them by a 100-point Morning Conviction Score with Fyers symbols."""
     from datetime import datetime
     import pytz
 
@@ -1250,7 +1250,7 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
         fut_sym_map[s] = f"NSE:{s}{dt_e.strftime('%y%b').upper()}FUT"
         v_c, p_c, val_c = float(r.get("TtlTradgVol", 0)), float(r.get("ClsPric", 0)), float(r.get("TtlTrfVal", 0))
         calc_lot = round(val_c / (v_c * p_c)) if (v_c > 0 and p_c > 0 and val_c > 0) else 1.0
-        lot_map[s] = max(float(calc_lot), 1.0)
+        lot_map[s] = max(int(calc_lot), 1)
 
     combined_queries = [f"NSE:{s}-EQ" for s in fo_syms] + [fut_sym_map[s] for s in fo_syms]
     live_data = {}
@@ -1277,7 +1277,8 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
         raw_vol = float(sv.get("volume", 0.0))
         fut_ltp = float(fv.get("lp", 0.0))
 
-        live_vol = (raw_vol / lot_map.get(sym, 1.0)) if is_fo_fallback else raw_vol
+        lot_sz = lot_map.get(sym, 1)
+        live_vol = (raw_vol / float(lot_sz)) if is_fo_fallback else raw_vol
         p_close = prev_close_map.get(sym, 0.0)
         avg_5d_vol = avg_vol_map.get(sym, 0.0)
         if ltp <= 0 or p_close <= 0 or avg_5d_vol <= 0:
@@ -1303,15 +1304,17 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
 
             opt_side = "CE" if chg_pct > 0 else "PE"
             sub_o = day_opts[(day_opts["TckrSymb"] == sym) & (day_opts["OptnTp"] == opt_side)]
-            strike_pick = "—"
+            strike_pick, fyers_opt_sym, eod_opt_close = "—", "", 0.0
             if not sub_o.empty:
                 near_e = sub_o["XpryDt"].min()
                 sub_e = sub_o[sub_o["XpryDt"] == near_e]
                 atm_r = sub_e.iloc[(sub_e["StrkPric"] - ltp).abs().argsort()[:1]].iloc[0]
                 k_val = int(atm_r["StrkPric"]) if float(atm_r["StrkPric"]).is_integer() else atm_r["StrkPric"]
                 strike_pick = f"{k_val} {opt_side}"
+                eod_opt_close = round(float(atm_r["ClsPric"]), 2)
+                all_exps_s = sorted(sub_o["XpryDt"].unique())
+                fyers_opt_sym = format_fyers_option_symbol(sym, str(near_e), atm_r["StrkPric"], opt_side, all_exps_s)
 
-            # Base score (up to 70 pts before sector cluster bonus)
             vol_pts = min(proj_vol_spike, 6.0) * 5.0
             brk_pts = 15.0 if pdh_break else 0.0
             vwap_pts = 10.0 if vwap_ok else 0.0
@@ -1327,6 +1330,9 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
                 "VWAP_Aligned": "✅ Above VWAP" if (chg_pct > 0 and vwap_ok) else ("✅ Below VWAP" if vwap_ok else "⚠️ Extended"),
                 "Prev_Day_Break": "🚀 PDH Break" if (chg_pct > 0 and pdh_break) else ("🔻 PDL Break" if pdh_break else "Inside Range"),
                 "ATM_Option_Pick": strike_pick,
+                "EOD_Opt_Close": eod_opt_close,
+                "Lot_Size": lot_sz,
+                "Fyers_Opt_Sym": fyers_opt_sym,
                 "_base_score": vol_pts + brk_pts + vwap_pts + fut_pts
             })
 
@@ -1334,7 +1340,6 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
     if out.empty:
         return out
 
-    # Add Sector Cluster Bonus (up to 30 pts when 2+ peers move in the same direction)
     peer_counts = out.groupby(["Sector", "Direction"])["Sym"].transform("count")
     out["Sector_Peers"] = np.where(out["Sector"] == "Other", 1, peer_counts)
     sec_pts = np.where(out["Sector"] == "Other", 0.0, np.minimum((out["Sector_Peers"] - 1) * 10.0, 30.0))
@@ -1342,7 +1347,7 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
     out["Conviction_Score"] = (out["_base_score"] + sec_pts).round(1)
     out = out.sort_values(by=["Conviction_Score", "Proj_Vol_Spike"], ascending=[False, False]).reset_index(drop=True)
     return out.drop(columns=["Direction", "_base_score"])
-    
+
 def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
     """Renders the 4-Tab Positional & Option Buying UI cleanly inside index1 or stocks1."""
     if fut_df.empty:
@@ -2178,41 +2183,114 @@ if bse_files or nse_files:
             auto_morn = m_c2.checkbox("⏱️ Auto-Refresh Every 15s", key=f"morn_auto_{dt}")
             only_vwap_brk = m_c3.checkbox("🎯 Strict Filter (VWAP + PDH/PDL Break Only)", value=True, key=f"morn_strict_{dt}")
 
+            m_cid = st.session_state.get("fyers_client_id", "")
+            m_tok = st.session_state.get("fyers_access_token", "")
+            cache_key = f"morn_scan_cache_{dt}"
+
             if run_morn_btn or auto_morn:
-                m_cid = st.session_state.get("fyers_client_id", "")
-                m_tok = st.session_state.get("fyers_access_token", "")
                 if not m_cid or not m_tok:
                     st.warning("⚠️ Enter your Fyers App ID & Access Token in the left sidebar first.")
                 else:
                     from fyers_apiv3 import fyersModel
-                    import time
                     fy_morn = fyersModel.FyersModel(
                         client_id=m_cid.strip(), is_async=False,
                         token=m_tok.strip(), log_path=""
                     )
-                    df_morn = run_live_morning_scanner(fy_morn, eq_df, fo_df, dt, sec_map)
-                    if not df_morn.empty:
-                        sniper_morn = df_morn.copy()
-                        if only_vwap_brk:
-                            sniper_morn = sniper_morn[
-                                sniper_morn["VWAP_Aligned"].str.startswith("✅") &
-                                (sniper_morn["Prev_Day_Break"] != "Inside Range")
-                            ]
+                    st.session_state[cache_key] = run_live_morning_scanner(fy_morn, eq_df, fo_df, dt, sec_map)
 
-                        st.markdown("### 🏆 Top 5 Highest-Conviction Morning Picks (Best to Trade)")
-                        if not sniper_morn.empty:
-                            st.dataframe(sniper_morn.head(5), use_container_width=True, hide_index=True)
+            df_morn = st.session_state.get(cache_key, pd.DataFrame())
+            if not df_morn.empty:
+                sniper_morn = df_morn.copy()
+                if only_vwap_brk:
+                    sniper_morn = sniper_morn[
+                        sniper_morn["VWAP_Aligned"].str.startswith("✅") &
+                        (sniper_morn["Prev_Day_Break"] != "Inside Range")
+                    ]
+
+                top5_df = sniper_morn.head(5) if not sniper_morn.empty else df_morn.head(5)
+                disp_cols = [c for c in top5_df.columns if c not in ("Fyers_Opt_Sym", "EOD_Opt_Close")]
+
+                st.markdown("### 🏆 Top 5 Highest-Conviction Morning Picks (Best to Trade)")
+                if sniper_morn.empty:
+                    st.info("No stocks passed the strict VWAP + PDH/PDL filter yet. Showing top 5 overall:")
+                st.dataframe(top5_df[disp_cols], use_container_width=True, hide_index=True)
+
+                # --- 1-CLICK OPTION BUY PANEL ---
+                st.markdown("#### ⚡ 1-Click Option Buy Execution (Top 5 Sniper Queue)")
+                tradable_q = top5_df[top5_df["Fyers_Opt_Sym"] != ""].reset_index(drop=True)
+                if not tradable_q.empty:
+                    oc1, oc2, oc3, oc4, oc5 = st.columns([1.3, 1.3, 1.0, 1.1, 1.5])
+                    pick_stk = oc1.selectbox("1. Pick Stock", tradable_q["Sym"].tolist(), key=f"morn_pick_{dt}")
+                    p_row = tradable_q[tradable_q["Sym"] == pick_stk].iloc[0]
+
+                    ord_mode_m = oc2.selectbox(
+                        "2. Order Mode",
+                        ["🧪 Paper / Simulate", "🚀 Live Fyers (INTRADAY)"],
+                        key=f"morn_mode_{dt}"
+                    )
+                    lots_m = oc3.number_input(
+                        f"3. Lots (1={int(p_row['Lot_Size'])})",
+                        min_value=1, max_value=25, value=1, step=1,
+                        key=f"morn_lots_{dt}"
+                    )
+                    ord_type_m = oc4.selectbox("4. Type", ["MARKET", "LIMIT (LTP)"], key=f"morn_otype_{dt}")
+                    qty_total_m = int(lots_m * int(p_row["Lot_Size"]))
+
+                    btn_text = f"🟢 BUY {p_row['ATM_Option_Pick']} ({qty_total_m} Qty)"
+                    if oc5.button(btn_text, key=f"morn_buy_btn_{dt}"):
+                        lock_m = f"morn_exec_lock_{p_row['Fyers_Opt_Sym']}_{dt}"
+                        if st.session_state.get(lock_m, False):
+                            st.info(f"🔒 Order already placed today for `{p_row['Fyers_Opt_Sym']}`.")
+                        elif ord_mode_m.startswith("🧪"):
+                            st.session_state[lock_m] = True
+                            st.success(
+                                f"🧪 PAPER ORDER LOGGED: BUY {qty_total_m} Qty `{p_row['Fyers_Opt_Sym']}` "
+                                f"({p_row['ATM_Option_Pick']}) | Prev Opt Close: ₹{p_row['EOD_Opt_Close']}"
+                            )
                         else:
-                            st.info("No stocks passed the strict VWAP + PDH/PDL filter yet. Showing top 5 overall below:")
-                            st.dataframe(df_morn.head(5), use_container_width=True, hide_index=True)
+                            if not m_cid or not m_tok:
+                                st.error("⚠️ Missing Fyers credentials in sidebar.")
+                            else:
+                                from fyers_apiv3 import fyersModel
+                                fy_exec = fyersModel.FyersModel(
+                                    client_id=m_cid.strip(), is_async=False,
+                                    token=m_tok.strip(), log_path=""
+                                )
+                                lim_px = 0.0
+                                o_type_code = 2
+                                if ord_type_m.startswith("LIMIT"):
+                                    q_opt = fy_exec.quotes({"symbols": p_row["Fyers_Opt_Sym"]})
+                                    if q_opt.get("s") == "ok" and q_opt.get("d"):
+                                        lim_px = float(q_opt["d"][0].get("v", {}).get("lp", 0.0))
+                                        if lim_px > 0:
+                                            o_type_code = 1
 
-                        with st.expander(f"📋 View All {len(df_morn)} Active Movers"):
-                            st.dataframe(df_morn, use_container_width=True, hide_index=True)
-                    else:
-                        st.info("No F&O stocks currently exceed 1.5x projected volume spike and ±1.5% move.")
-                    if auto_morn:
-                        time.sleep(15)
-                        st.rerun()
+                                res_ord = fy_exec.place_order(data={
+                                    "symbol": p_row["Fyers_Opt_Sym"],
+                                    "qty": qty_total_m,
+                                    "type": o_type_code,
+                                    "side": 1,
+                                    "productType": "INTRADAY",
+                                    "limitPrice": lim_px,
+                                    "stopPrice": 0,
+                                    "validity": "DAY",
+                                    "disclosedQty": 0,
+                                    "offlineOrder": False
+                                })
+                                if res_ord.get("s") == "ok":
+                                    st.session_state[lock_m] = True
+                                    st.success(f"🚀 LIVE ORDER PLACED! ID: {res_ord.get('id')} | {btn_text} `{p_row['Fyers_Opt_Sym']}`")
+                                else:
+                                    st.error(f"❌ Fyers Order Rejected: {res_ord}")
+
+                with st.expander(f"📋 View All {len(df_morn)} Active Movers"):
+                    st.dataframe(df_morn[disp_cols], use_container_width=True, hide_index=True)
+
+            if auto_morn:
+                import time
+                time.sleep(15)
+                st.rerun()
+
             st.subheader(f"🔥 Top 10 Gainers & Losers ({dt})")
             g_col, l_col = st.columns(2)
             g_col.dataframe(liq.nlargest(10, "Chg%")[["Sym", "Exch", "Close", "Chg%", "Vol_Spike", "OI_Signal"]], use_container_width=True, hide_index=True)
