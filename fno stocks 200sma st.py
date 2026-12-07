@@ -1,6 +1,5 @@
 import gzip
 import json
-import calendar
 import datetime
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -24,10 +23,19 @@ NSE_MASTER_URL = "https:" + S + S + CDN_HOST + S + "market-quote" + S + "instrum
 
 INDEX_SYMBOLS = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "INDIAVIX"}
 
+def get_ist_now():
+    return datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=5, minutes=30)
+
+def is_market_hours(ist_dt):
+    return ist_dt.weekday() < 5 and datetime.time(9, 15) <= ist_dt.time() <= datetime.time(15, 30)
+
 @st.cache_data(ttl=86400)
 def fetch_live_fno_universe():
+    """Loads ALL ~218 active F&O stocks AND their nearest monthly CE/PE option keys from NSE master."""
     eq_map = {}
-    fno_underlyings = set()
+    opt_contracts = {}
+    today_ms = int(datetime.datetime.combine(get_ist_now().date(), datetime.time.min).timestamp() * 1000)
+
     try:
         res = requests.get(NSE_MASTER_URL, timeout=25)
         if res.status_code == 200 and res.content:
@@ -41,17 +49,33 @@ def fetch_live_fno_universe():
                     sym = str(item.get("trading_symbol", "")).upper().strip()
                     if sym:
                         eq_map[sym] = item["instrument_key"]
-                elif seg == "NSE_FO" and itype in ("FUT", "CE", "PE"):
+                elif seg == "NSE_FO" and itype in ("CE", "PE"):
                     u_sym = str(item.get("underlying_symbol") or item.get("name") or "").upper().strip()
-                    if u_sym and u_sym not in INDEX_SYMBOLS:
-                        fno_underlyings.add(u_sym)
+                    exp_ms = item.get("expiry", 0)
+                    if u_sym and u_sym not in INDEX_SYMBOLS and exp_ms >= today_ms:
+                        exp_str = datetime.datetime.fromtimestamp(exp_ms / 1000.0).strftime("%Y-%m-%d")
+                        strike = float(item.get("strike_price", 0))
+                        ikey = item.get("instrument_key")
+                        if strike > 0 and ikey:
+                            opt_contracts.setdefault(u_sym, {}).setdefault(exp_str, {}).setdefault(itype, []).append((strike, ikey))
     except Exception as e:
         st.error(f"Failed to download Upstox F&O master list: {e}")
 
-    active_fno_stocks = sorted([s for s in fno_underlyings if s in eq_map])
-    return active_fno_stocks, eq_map
+    # Keep only the nearest active expiry per stock for fast lookup
+    nearest_opt_map = {}
+    for sym, exp_dict in opt_contracts.items():
+        if sym in eq_map and exp_dict:
+            nearest_exp = sorted(exp_dict.keys())[0]
+            nearest_opt_map[sym] = {
+                "expiry": nearest_exp,
+                "CE": sorted(exp_dict[nearest_exp].get("CE", []), key=lambda x: x[0]),
+                "PE": sorted(exp_dict[nearest_exp].get("PE", []), key=lambda x: x[0], reverse=True)
+            }
 
-ALL_FNO_STOCKS, isin_map = fetch_live_fno_universe()
+    active_fno_stocks = sorted(nearest_opt_map.keys())
+    return active_fno_stocks, eq_map, nearest_opt_map
+
+ALL_FNO_STOCKS, isin_map, nearest_opt_map = fetch_live_fno_universe()
 
 # ==========================================
 # 2. SIDEBAR CONTROLS & WATCHLIST
@@ -72,15 +96,13 @@ if st.sidebar.button("🔄 Reload Master F&O List from Upstox"):
 custom_symbols = st.sidebar.text_area(
     f"Live Upstox F&O Stocks ({len(ALL_FNO_STOCKS)} Active)",
     value=", ".join(ALL_FNO_STOCKS),
-    height=140,
-    help="Automatically synced with Upstox NSE_FO master list."
+    height=140
 )
 
 view_mode = st.sidebar.radio(
     "📌 Display Filter",
     options=["Today's Signals Only", "Full List (All Watchlist)"],
-    index=0,
-    help="Toggle between signals triggered today vs. all scanned stocks/options"
+    index=0
 )
 
 show_only_matched_stocks = st.sidebar.checkbox(
@@ -93,7 +115,7 @@ if st.sidebar.button("🚀 Run Stock Scan Now", type="primary"):
     st.rerun()
 
 if not access_token:
-    st.warning("⚠️ Please enter your Upstox Access Token in the left sidebar to start scanning F&O stocks.")
+    st.warning("⚠️ Please enter your Upstox Access Token in the left sidebar to start scanning.")
     st.stop()
 
 if not ALL_FNO_STOCKS:
@@ -103,28 +125,8 @@ if not ALL_FNO_STOCKS:
 HEADERS = {"Accept": "application/json", "Authorization": f"Bearer {access_token}"}
 
 # ==========================================
-# 3. HELPER & OPTION CHAIN FUNCTIONS
+# 3. CANDLE & STRIKE SELECTOR FUNCTIONS
 # ==========================================
-def get_ist_now():
-    return datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=5, minutes=30)
-
-def is_market_hours(ist_dt):
-    return ist_dt.weekday() < 5 and datetime.time(9, 15) <= ist_dt.time() <= datetime.time(15, 30)
-
-def get_monthly_candidate_expiries():
-    ist_today = get_ist_now().date()
-    candidates = list()
-    for m_offset in (0, 1):
-        m = ist_today.month + m_offset
-        y = ist_today.year + (1 if m > 12 else 0)
-        m = m if m <= 12 else 1
-        _, last_day = calendar.monthrange(y, m)
-        for day in range(last_day, max(0, last_day - 10), -1):
-            d = datetime.date(y, m, day)
-            if d >= ist_today and d.weekday() < 5:
-                candidates.append(d.strftime("%Y-%m-%d"))
-    return list(dict.fromkeys(candidates))
-
 def safe_get_json(url, params=None):
     try:
         res = requests.get(url, headers=HEADERS, params=params, timeout=10, allow_redirects=False)
@@ -137,29 +139,17 @@ def safe_get_json(url, params=None):
     except Exception as e:
         return None, str(e)
 
-@st.cache_data(ttl=1800)
-def fetch_stock_option_chain_cached(symbol, eq_key, date_str):
-    url = f"{BASE_API}{S}option{S}chain"
-    candidates = get_monthly_candidate_expiries()
-    last_err = "No active F&O option chain found"
-    for exp in candidates:
-        data, err = safe_get_json(url, params={"instrument_key": eq_key, "expiry_date": exp})
-        if err:
-            last_err = err
-        if data and data.get("data"):
-            return exp, data["data"], None
-    return next(iter(candidates), "-"), list(), last_err
-
-def get_stock_strikes_from_chain(chain_data, spot_price, option_type="CE"):
-    opt_list = list()
-    for item in chain_data:
-        strike = float(item["strike_price"])
-        if option_type == "CE" and strike >= spot_price * 0.995 and "call_options" in item:
-            opt_list.append((strike, item["call_options"]["instrument_key"]))
-        elif option_type == "PE" and strike <= spot_price * 1.005 and "put_options" in item:
-            opt_list.append((strike, item["put_options"]["instrument_key"]))
-    opt_list.sort(reverse=(option_type == "PE"))
-    return list(opt_list)[:2]
+def get_strikes_from_master(symbol, spot_price, option_type="CE"):
+    info = nearest_opt_map.get(symbol)
+    if not info:
+        return "-", []
+    expiry = info["expiry"]
+    strikes = info.get(option_type, [])
+    if option_type == "CE":
+        filtered = [(s, k) for s, k in strikes if s >= spot_price * 0.995]
+    else:
+        filtered = [(s, k) for s, k in strikes if s <= spot_price * 1.005]
+    return expiry, filtered[:2]
 
 def get_candles(instrument_key):
     encoded_key = urllib.parse.quote(instrument_key, safe="")
@@ -345,6 +335,24 @@ def scan_single_stock(symbol, eq_key, today_prefix):
         "info": info
     }, None
 
+def scan_single_option(task):
+    symbol, opt_type, strike, expiry, occ_time, opt_key, today_prefix = task
+    df_opt, _ = get_candles(opt_key)
+    opt_dir, opt_occ_time, opt_info = evaluate_setup(df_opt, check_bearish=False)
+    opt_aligned = (opt_dir == "BULLISH")
+    opt_is_today = opt_occ_time.startswith(today_prefix)
+    return {
+        "symbol": symbol,
+        "opt_type": opt_type,
+        "strike": strike,
+        "expiry": expiry,
+        "occ_time": occ_time,
+        "opt_info": opt_info,
+        "opt_aligned": opt_aligned,
+        "opt_is_today": opt_is_today,
+        "opt_occ_time": opt_occ_time
+    }
+
 now_ist = get_ist_now()
 today_prefix = now_ist.strftime("%d-%b")
 only_today = (view_mode == "Today's Signals Only")
@@ -365,7 +373,6 @@ valid_tasks = [(sym, isin_map[sym]) for sym in watchlist if sym in isin_map]
 STATUS_MAP = {"BULLISH": "🟢 BULLISH (Look for CE)", "BEARISH": "🔴 BEARISH (Look for PE)"}
 stock_rows = list()
 matched_stocks = list()
-first_api_err = None
 
 progress = st.progress(0, text=f"Scanning {len(valid_tasks)} F&O Stocks in parallel...")
 completed = 0
@@ -378,16 +385,11 @@ with ThreadPoolExecutor(max_workers=12) as executor:
         sym = future_map[future]
         completed += 1
         progress.progress(completed / total, text=f"Scanned {completed}/{total} F&O Stocks...")
-        res_data, err = future.result()
-        if err and not first_api_err:
-            first_api_err = err
+        res_data, _ = future.result()
         if res_data:
             results_by_symbol[sym] = res_data
 
 progress.empty()
-
-if not results_by_symbol and first_api_err:
-    st.error(f"⚠️ Upstox API returned an error (check if your daily access token is valid): `{first_api_err}`")
 
 for sym, _ in valid_tasks:
     res = results_by_symbol.get(sym)
@@ -421,7 +423,6 @@ for sym, _ in valid_tasks:
     if signal_dir in ("BULLISH", "BEARISH"):
         matched_stocks.append({
             "symbol": sym,
-            "eq_key": res["eq_key"],
             "spot_price": res["spot_price"],
             "opt_type": res["opt_type"],
             "occ_time": occ_time,
@@ -437,12 +438,3 @@ st.subheader(f"1. F&O Stocks Status ({header_count_text})")
 if stock_rows:
     st.dataframe(pd.DataFrame(stock_rows), use_container_width=True, hide_index=True)
 else:
-    st.info(f"No F&O stocks matched for '{view_mode}'.")
-
-st.subheader(f"2. Matching Call (CE) & Put (PE) Options Status ({view_mode})")
-option_rows = list()
-today_str = str(now_ist.date())
-
-scan_targets = todays_matches if only_today else (todays_matches[:15] if todays_matches else matched_stocks[:12])
-
-opt_progress = st.progress(0, text="Scanning matching stock options...")
