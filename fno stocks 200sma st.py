@@ -363,14 +363,14 @@ def detect_morning_momentum(df):
     return "-"
 
 def evaluate_setup(df, check_bearish=False):
-    if df is None or len(df) < 15:
+    if df is None or len(df) < 3:
         return "NONE", "-", {
             "close": "-", "sma200": "-", "st": "No Trades Yet",
             "sma_cross": "-", "st_cross": "-", "open_lh": "-",
             "inst": "-", "morning_move": "-"
         }
 
-    df["SMA_200"] = df["close"].rolling(window=200, min_periods=20).mean()
+    df["SMA_200"] = df["close"].rolling(window=200, min_periods=3).mean()
     df["ST_DIR"], atr = calculate_supertrend(df, period=10, multiplier=3)
 
     above_sma = df["close"] > df["SMA_200"]
@@ -575,7 +575,7 @@ if opt_tasks:
     opt_results.sort(key=lambda x: (x["symbol"], x["strike"]))
 
     for r in opt_results:
-        if only_today and not (r["opt_aligned"] and r["opt_is_today"]):
+        if only_today and not only_morning_drive and not (r["opt_aligned"] and r["opt_is_today"]):
             continue
         opt_info = r["opt_info"]
         opt_type = r["opt_type"]
@@ -598,7 +598,12 @@ if opt_tasks:
         })
 
 if option_rows:
-    option_rows.sort(key=lambda x: (0 if "⚡" in x["9:15–9:30 Momentum"] else 1, x["Stock"], x["Contract"]))
+    option_rows.sort(key=lambda x: (
+        0 if "🚀" in x["Signal"] else 1,
+        0 if "⚡" in x["9:15–9:30 Momentum"] else 1,
+        x["Stock"],
+        x["Contract"]
+    ))
     st.dataframe(pd.DataFrame(option_rows), use_container_width=True, hide_index=True)
 else:
     st.info(f"No matching F&O Stock CE/PE options found for '{view_mode}'.")
