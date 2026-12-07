@@ -2137,7 +2137,7 @@ if bse_files or nse_files:
                 d_eq["OI_Signal"] = "N/A"
     
             liq = d_eq[d_eq["Cr"] >= 5.0] if not d_eq[d_eq["Cr"] >= 5.0].empty else d_eq
-                        st.divider()
+            st.divider()
             st.subheader("⚡ Live Market-Wide Morning Mover Scanner (09:15 AM – 10:00 AM)")
             m_c1, m_c2 = st.columns([1.5, 2.5])
             run_morn_btn = m_c1.button("🚀 Scan All ~180 F&O Stocks Live", key=f"morn_scan_btn_{dt}")
