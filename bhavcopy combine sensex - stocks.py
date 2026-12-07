@@ -1221,7 +1221,7 @@ def compute_scanner_1_tables(fo_df, target_dt, is_index=False, strict_mode=False
     return out_fut, o_df
 
 def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
-    """Scans all F&O stocks live with exact Bhavcopy-derived lot scaling, Futures Premium, and ATM strikes."""
+    """Scans all F&O stocks live and ranks them by a 100-point Morning Conviction Score."""
     from datetime import datetime
     import pytz
 
@@ -1248,7 +1248,6 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
         s = r["TckrSymb"]
         dt_e = pd.to_datetime(r["XpryDt"])
         fut_sym_map[s] = f"NSE:{s}{dt_e.strftime('%y%b').upper()}FUT"
-        # Derive exact lot size from Turnover / (Contracts * Close)
         v_c, p_c, val_c = float(r.get("TtlTradgVol", 0)), float(r.get("ClsPric", 0)), float(r.get("TtlTrfVal", 0))
         calc_lot = round(val_c / (v_c * p_c)) if (v_c > 0 and p_c > 0 and val_c > 0) else 1.0
         lot_map[s] = max(float(calc_lot), 1.0)
@@ -1268,7 +1267,7 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
     prev_low_map = dict(zip(base_eq["Sym"], base_eq["Low"]))
     day_opts = fo_df[(fo_df["TradDt"] == latest_dt) & (fo_df["FinInstrmTp"] == "STO") & (fo_df["XpryDt"] > latest_dt)].copy()
 
-    rows = []
+    raw_rows = []
     for sym in fo_syms:
         sv = live_data.get(f"NSE:{sym}-EQ", {})
         fv = live_data.get(fut_sym_map[sym], {})
@@ -1278,9 +1277,7 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
         raw_vol = float(sv.get("volume", 0.0))
         fut_ltp = float(fv.get("lp", 0.0))
 
-        # Convert Fyers share volume into contracts when baseline is F&O Bhavcopy
         live_vol = (raw_vol / lot_map.get(sym, 1.0)) if is_fo_fallback else raw_vol
-
         p_close = prev_close_map.get(sym, 0.0)
         avg_5d_vol = avg_vol_map.get(sym, 0.0)
         if ltp <= 0 or p_close <= 0 or avg_5d_vol <= 0:
@@ -1289,17 +1286,16 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
         chg_pct = ((ltp - p_close) / p_close) * 100.0
         proj_vol_spike = (live_vol / expected_vol_fraction) / avg_5d_vol
 
-        # Futures vs Spot Basis Signal
         if fut_ltp > 0:
             basis_pct = ((fut_ltp - ltp) / ltp) * 100.0
             if chg_pct > 0 and basis_pct >= 0.15:
-                fut_sig = f"🟢 Aggressive Fut Buy (+{basis_pct:.2f}%)"
+                fut_sig, fut_pts = f"🟢 Aggressive Fut Buy (+{basis_pct:.2f}%)", 15
             elif chg_pct < 0 and basis_pct <= 0.0:
-                fut_sig = f"🔴 Aggressive Fut Short ({basis_pct:.2f}%)"
+                fut_sig, fut_pts = f"🔴 Aggressive Fut Short ({basis_pct:.2f}%)", 15
             else:
-                fut_sig = f"⚪ Basis {basis_pct:+.2f}%"
+                fut_sig, fut_pts = f"⚪ Basis {basis_pct:+.2f}%", 5
         else:
-            fut_sig = "⚪ Spot Move"
+            fut_sig, fut_pts = "⚪ Spot Move", 0
 
         if proj_vol_spike >= 1.5 and abs(chg_pct) >= 1.5:
             vwap_ok = (chg_pct > 0 and ltp > atp) or (chg_pct < 0 and ltp < atp)
@@ -1315,23 +1311,38 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
                 k_val = int(atm_r["StrkPric"]) if float(atm_r["StrkPric"]).is_integer() else atm_r["StrkPric"]
                 strike_pick = f"{k_val} {opt_side}"
 
-            rows.append({
+            # Base score (up to 70 pts before sector cluster bonus)
+            vol_pts = min(proj_vol_spike, 6.0) * 5.0
+            brk_pts = 15.0 if pdh_break else 0.0
+            vwap_pts = 10.0 if vwap_ok else 0.0
+
+            raw_rows.append({
                 "Sym": sym,
                 "Sector": sec_map.get(sym, "Other"),
+                "Direction": "BULL" if chg_pct > 0 else "BEAR",
                 "Live_LTP": round(ltp, 2),
                 "Chg%": round(chg_pct, 2),
                 "Proj_Vol_Spike": round(proj_vol_spike, 2),
                 "Fut_Flow_Signal": fut_sig,
                 "VWAP_Aligned": "✅ Above VWAP" if (chg_pct > 0 and vwap_ok) else ("✅ Below VWAP" if vwap_ok else "⚠️ Extended"),
                 "Prev_Day_Break": "🚀 PDH Break" if (chg_pct > 0 and pdh_break) else ("🔻 PDL Break" if pdh_break else "Inside Range"),
-                "ATM_Option_Pick": strike_pick
+                "ATM_Option_Pick": strike_pick,
+                "_base_score": vol_pts + brk_pts + vwap_pts + fut_pts
             })
 
-    out = pd.DataFrame(rows)
-    if not out.empty:
-        out = out.sort_values(by="Proj_Vol_Spike", ascending=False).reset_index(drop=True)
-    return out
+    out = pd.DataFrame(raw_rows)
+    if out.empty:
+        return out
 
+    # Add Sector Cluster Bonus (up to 30 pts when 2+ peers move in the same direction)
+    peer_counts = out.groupby(["Sector", "Direction"])["Sym"].transform("count")
+    out["Sector_Peers"] = np.where(out["Sector"] == "Other", 1, peer_counts)
+    sec_pts = np.where(out["Sector"] == "Other", 0.0, np.minimum((out["Sector_Peers"] - 1) * 10.0, 30.0))
+
+    out["Conviction_Score"] = (out["_base_score"] + sec_pts).round(1)
+    out = out.sort_values(by=["Conviction_Score", "Proj_Vol_Spike"], ascending=[False, False]).reset_index(drop=True)
+    return out.drop(columns=["Direction", "_base_score"])
+    
 def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
     """Renders the 4-Tab Positional & Option Buying UI cleanly inside index1 or stocks1."""
     if fut_df.empty:
@@ -2162,9 +2173,10 @@ if bse_files or nse_files:
             liq = d_eq[d_eq["Cr"] >= 5.0] if not d_eq[d_eq["Cr"] >= 5.0].empty else d_eq
             st.divider()
             st.subheader("⚡ Live Market-Wide Morning Mover Scanner (09:15 AM – 10:00 AM)")
-            m_c1, m_c2 = st.columns([1.5, 2.5])
+            m_c1, m_c2, m_c3 = st.columns([1.4, 1.4, 1.6])
             run_morn_btn = m_c1.button("🚀 Scan All ~180 F&O Stocks Live", key=f"morn_scan_btn_{dt}")
             auto_morn = m_c2.checkbox("⏱️ Auto-Refresh Every 15s", key=f"morn_auto_{dt}")
+            only_vwap_brk = m_c3.checkbox("🎯 Strict Filter (VWAP + PDH/PDL Break Only)", value=True, key=f"morn_strict_{dt}")
 
             if run_morn_btn or auto_morn:
                 m_cid = st.session_state.get("fyers_client_id", "")
@@ -2180,13 +2192,27 @@ if bse_files or nse_files:
                     )
                     df_morn = run_live_morning_scanner(fy_morn, eq_df, fo_df, dt, sec_map)
                     if not df_morn.empty:
-                        st.dataframe(df_morn, use_container_width=True, hide_index=True)
+                        sniper_morn = df_morn.copy()
+                        if only_vwap_brk:
+                            sniper_morn = sniper_morn[
+                                sniper_morn["VWAP_Aligned"].str.startswith("✅") &
+                                (sniper_morn["Prev_Day_Break"] != "Inside Range")
+                            ]
+
+                        st.markdown("### 🏆 Top 5 Highest-Conviction Morning Picks (Best to Trade)")
+                        if not sniper_morn.empty:
+                            st.dataframe(sniper_morn.head(5), use_container_width=True, hide_index=True)
+                        else:
+                            st.info("No stocks passed the strict VWAP + PDH/PDL filter yet. Showing top 5 overall below:")
+                            st.dataframe(df_morn.head(5), use_container_width=True, hide_index=True)
+
+                        with st.expander(f"📋 View All {len(df_morn)} Active Movers"):
+                            st.dataframe(df_morn, use_container_width=True, hide_index=True)
                     else:
-                        st.info("No F&O stocks currently exceed 1.8x projected volume spike and ±1.5% move.")
+                        st.info("No F&O stocks currently exceed 1.5x projected volume spike and ±1.5% move.")
                     if auto_morn:
                         time.sleep(15)
                         st.rerun()
-
             st.subheader(f"🔥 Top 10 Gainers & Losers ({dt})")
             g_col, l_col = st.columns(2)
             g_col.dataframe(liq.nlargest(10, "Chg%")[["Sym", "Exch", "Close", "Chg%", "Vol_Spike", "OI_Signal"]], use_container_width=True, hide_index=True)
