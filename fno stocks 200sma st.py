@@ -3,6 +3,7 @@ import json
 import calendar
 import datetime
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 import numpy as np
 import pandas as pd
@@ -30,7 +31,8 @@ def fetch_live_fno_universe():
     try:
         res = requests.get(NSE_MASTER_URL, timeout=25)
         if res.status_code == 200 and res.content:
-            raw_text = gzip.decompress(res.content).decode("utf-8") if res.content[:2] == b"\x1f\x8b" else res.text
+            is_gz = res.content.startswith(b"\x1f\x8b")
+            raw_text = gzip.decompress(res.content).decode("utf-8") if is_gz else res.text
             data = json.loads(raw_text)
             for item in data:
                 seg = item.get("segment")
@@ -71,7 +73,7 @@ custom_symbols = st.sidebar.text_area(
     f"Live Upstox F&O Stocks ({len(ALL_FNO_STOCKS)} Active)",
     value=", ".join(ALL_FNO_STOCKS),
     height=140,
-    help="Automatically synced with Upstox NSE_FO master list. Add/remove symbols if needed."
+    help="Automatically synced with Upstox NSE_FO master list."
 )
 
 view_mode = st.sidebar.radio(
@@ -95,7 +97,7 @@ if not access_token:
     st.stop()
 
 if not ALL_FNO_STOCKS:
-    st.error("⚠️ Could not load F&O stocks from Upstox CDN. Click 'Reload Master F&O List from Upstox' in the sidebar.")
+    st.error("⚠️ Could not load F&O stocks from Upstox CDN. Click 'Reload Master F&O List from Upstox'.")
     st.stop()
 
 HEADERS = {"Accept": "application/json", "Authorization": f"Bearer {access_token}"}
@@ -125,7 +127,7 @@ def get_monthly_candidate_expiries():
 
 def safe_get_json(url, params=None):
     try:
-        res = requests.get(url, headers=HEADERS, params=params, timeout=12, allow_redirects=False)
+        res = requests.get(url, headers=HEADERS, params=params, timeout=10, allow_redirects=False)
         if not res.text.strip():
             return None, f"HTTP {res.status_code}: Empty response"
         data = res.json()
@@ -157,17 +159,17 @@ def get_stock_strikes_from_chain(chain_data, spot_price, option_type="CE"):
         elif option_type == "PE" and strike <= spot_price * 1.005 and "put_options" in item:
             opt_list.append((strike, item["put_options"]["instrument_key"]))
     opt_list.sort(reverse=(option_type == "PE"))
-    return opt_list[:3]
+    return list(opt_list)[:2]
 
 def get_candles(instrument_key):
     encoded_key = urllib.parse.quote(instrument_key, safe="")
     ist_today = get_ist_now().date()
     to_date = ist_today.strftime("%Y-%m-%d")
     from_date = (ist_today - datetime.timedelta(days=12)).strftime("%Y-%m-%d")
-    
+
     hist_res, hist_err = safe_get_json(f"{BASE_API}{S}historical-candle{S}{encoded_key}{S}1minute{S}{to_date}{S}{from_date}")
     intra_res, intra_err = safe_get_json(f"{BASE_API}{S}historical-candle{S}intraday{S}{encoded_key}{S}1minute")
-    
+
     candles = list()
     if hist_res and hist_res.get("data", {}).get("candles"):
         candles.extend(hist_res["data"]["candles"])
@@ -180,37 +182,42 @@ def get_candles(instrument_key):
     df["timestamp"] = pd.to_datetime(df["timestamp"])
     df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").set_index("timestamp")
     return df.resample("5min").agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}).dropna(), None
-
 # ==========================================
 # 4. INDICATOR, OPEN=LOW/HIGH & INSTITUTIONAL LOGIC
 # ==========================================
 def calculate_supertrend(df, period=10, multiplier=3):
     high, low, close = df["high"], df["low"], df["close"]
     tr = pd.concat([high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()], axis=1).max(axis=1)
-    atr = tr.ewm(alpha=1/period, min_periods=1, adjust=False).mean()
-    hl2 = (high + low) / 2
-    upperband, lowerband = hl2 + (multiplier * atr), hl2 - (multiplier * atr)
-    in_uptrend = [True] * len(df)
-    for i in range(1, len(df)):
-        if close.iat[i] > upperband.iat[i - 1]:
+    atr = tr.ewm(alpha=1.0 / period, min_periods=1, adjust=False).mean()
+    hl2 = (high + low) / 2.0
+    upperband = (hl2 + (multiplier * atr)).tolist()
+    lowerband = (hl2 - (multiplier * atr)).tolist()
+    close_vals = close.tolist()
+    in_uptrend = [True] * len(close_vals)
+
+    for i in range(1, len(close_vals)):
+        prev = i - 1
+        if close_vals[i] > upperband[prev]:
             in_uptrend[i] = True
-        elif close.iat[i] < lowerband.iat[i - 1]:
+        elif close_vals[i] < lowerband[prev]:
             in_uptrend[i] = False
         else:
-            in_uptrend[i] = in_uptrend[i - 1]
-            if in_uptrend[i] and lowerband.iat[i] < lowerband.iat[i - 1]:
-                lowerband.iat[i] = lowerband.iat[i - 1]
-            if not in_uptrend[i] and upperband.iat[i] > upperband.iat[i - 1]:
-                upperband.iat[i] = upperband.iat[i - 1]
+            in_uptrend[i] = in_uptrend[prev]
+            if in_uptrend[i] and lowerband[i] < lowerband[prev]:
+                lowerband[i] = lowerband[prev]
+            if not in_uptrend[i] and upperband[i] > upperband[prev]:
+                upperband[i] = upperband[prev]
     return pd.Series(np.where(in_uptrend, 1, -1), index=df.index), atr
 
 def find_occurrence_timestamp(df, condition_series):
-    if not bool(condition_series.iat[-1]):
+    cond_vals = condition_series.tolist()
+    if not cond_vals or not bool(cond_vals[-1]):
         return "-"
-    start_ts = df.index[-1]
-    for idx in range(len(condition_series) - 1, -1, -1):
-        if bool(condition_series.iat[idx]):
-            start_ts = df.index[idx]
+    idx_list = df.index.tolist()
+    start_ts = idx_list[-1]
+    for idx in range(len(cond_vals) - 1, -1, -1):
+        if bool(cond_vals[idx]):
+            start_ts = idx_list[idx]
         else:
             break
     return start_ts.strftime("%d-%b %H:%M")
@@ -220,7 +227,7 @@ def detect_open_low_high(df):
     today_df = df[df.index.date == last_date]
     if today_df.empty:
         return "-"
-    day_open = float(today_df["open"].iat[0])
+    day_open = float(today_df["open"].tolist()[0])
     day_high = float(today_df["high"].max())
     day_low = float(today_df["low"].min())
     if day_open <= 0:
@@ -241,4 +248,201 @@ def detect_institutional_activity(df, atr):
         return "-"
     vol_ma = df["volume"].rolling(20, min_periods=5).mean()
     body = (df["close"] - df["open"]).abs()
-    recent_df = df.iloc[-6:]
+
+    r_vol = df["volume"].tail(6).tolist()
+    r_vavg = vol_ma.tail(6).tolist()
+    r_body = body.tail(6).tolist()
+    r_atr = atr.tail(6).tolist()
+    r_close = df["close"].tail(6).tolist()
+    r_open = df["open"].tail(6).tolist()
+    r_times = df.tail(6).index.tolist()
+
+    for idx in range(len(r_vol) - 1, -1, -1):
+        v = float(r_vol[idx])
+        v_avg = float(r_vavg[idx])
+        b = float(r_body[idx])
+        a = float(r_atr[idx])
+        c = float(r_close[idx])
+        o = float(r_open[idx])
+        ts = r_times[idx].strftime("%H:%M")
+        if v_avg > 0 and v >= (2.5 * v_avg) and a > 0 and b >= (1.5 * a):
+            mult = round(v / v_avg, 1)
+            if c > o:
+                return f"🏦 Inst. Buying ({mult}x Vol @ {ts})"
+            elif c < o:
+                return f"🏦 Inst. Selling ({mult}x Vol @ {ts})"
+    return "-"
+
+def evaluate_setup(df, check_bearish=False):
+    if df is None or len(df) < 15:
+        return "NONE", "-", {
+            "close": "-", "sma200": "-", "st": "No Trades Yet",
+            "sma_cross": "-", "st_cross": "-", "open_lh": "-", "inst": "-"
+        }
+
+    df["SMA_200"] = df["close"].rolling(window=200, min_periods=20).mean()
+    df["ST_DIR"], atr = calculate_supertrend(df, period=10, multiplier=3)
+
+    above_sma = df["close"] > df["SMA_200"]
+    below_sma = df["close"] < df["SMA_200"]
+    st_bull_series = df["ST_DIR"] == 1
+    st_bear_series = df["ST_DIR"] == -1
+
+    bull_cond = above_sma & st_bull_series
+    bear_cond = below_sma & st_bear_series
+
+    close_price = float(df["close"].tolist()[-1])
+    sma_200 = float(df["SMA_200"].tolist()[-1])
+    st_bull = bool(df["ST_DIR"].tolist()[-1] == 1)
+
+    if bool(above_sma.tolist()[-1]):
+        sma_cross_str = f"🟢 Above ({find_occurrence_timestamp(df, above_sma)})"
+    elif bool(below_sma.tolist()[-1]):
+        sma_cross_str = f"🔴 Below ({find_occurrence_timestamp(df, below_sma)})"
+    else:
+        sma_cross_str = "-"
+
+    if st_bull:
+        st_cross_str = f"🟢 Bull ({find_occurrence_timestamp(df, st_bull_series)})"
+    else:
+        st_cross_str = f"🔴 Bear ({find_occurrence_timestamp(df, st_bear_series)})"
+
+    info = {
+        "close": round(close_price, 2),
+        "sma200": round(sma_200, 2),
+        "st": "🟢 Bullish" if st_bull else "🔴 Bearish",
+        "sma_cross": sma_cross_str,
+        "st_cross": st_cross_str,
+        "open_lh": detect_open_low_high(df),
+        "inst": detect_institutional_activity(df, atr)
+    }
+
+    if bool(bull_cond.tolist()[-1]):
+        return "BULLISH", find_occurrence_timestamp(df, bull_cond), info
+    if check_bearish and bool(bear_cond.tolist()[-1]):
+        return "BEARISH", find_occurrence_timestamp(df, bear_cond), info
+    return "NONE", "-", info
+
+# ==========================================
+# 5. PARALLEL SCANNER WORKERS & UI RENDER
+# ==========================================
+def scan_single_stock(symbol, eq_key, today_prefix):
+    df_stock, err = get_candles(eq_key)
+    if df_stock is None:
+        return None, err
+    signal_dir, occ_time, info = evaluate_setup(df_stock, check_bearish=True)
+    spot_price = info["close"] if isinstance(info["close"], float) else float(df_stock["close"].tolist()[-1])
+    opt_type = "PE" if signal_dir == "BEARISH" else "CE"
+    is_today_signal = occ_time.startswith(today_prefix)
+    return {
+        "symbol": symbol,
+        "eq_key": eq_key,
+        "spot_price": spot_price,
+        "opt_type": opt_type,
+        "signal_dir": signal_dir,
+        "occ_time": occ_time,
+        "is_today_signal": is_today_signal,
+        "info": info
+    }, None
+
+now_ist = get_ist_now()
+today_prefix = now_ist.strftime("%d-%b")
+only_today = (view_mode == "Today's Signals Only")
+
+live_mode = auto_refresh and is_market_hours(now_ist)
+if live_mode:
+    st_autorefresh(interval=60 * 1000, key="fno_stocks_scanner_refresh")
+
+st.caption(
+    f"Last scanned: **{now_ist.strftime('%Y-%m-%d %H:%M:%S')} IST** | "
+    f"Mode: **{'🟢 LIVE AUTO-REFRESH (60s)' if live_mode else '⏸️ MANUAL / MARKET CLOSED'}** | "
+    f"Filter: **{view_mode}** | Active F&O Stocks: **{len(ALL_FNO_STOCKS)}**"
+)
+
+watchlist = [s.strip().upper() for s in custom_symbols.split(",") if s.strip()]
+valid_tasks = [(sym, isin_map[sym]) for sym in watchlist if sym in isin_map]
+
+STATUS_MAP = {"BULLISH": "🟢 BULLISH (Look for CE)", "BEARISH": "🔴 BEARISH (Look for PE)"}
+stock_rows = list()
+matched_stocks = list()
+first_api_err = None
+
+progress = st.progress(0, text=f"Scanning {len(valid_tasks)} F&O Stocks in parallel...")
+completed = 0
+total = max(1, len(valid_tasks))
+results_by_symbol = {}
+
+with ThreadPoolExecutor(max_workers=12) as executor:
+    future_map = {executor.submit(scan_single_stock, sym, key, today_prefix): sym for sym, key in valid_tasks}
+    for future in as_completed(future_map):
+        sym = future_map[future]
+        completed += 1
+        progress.progress(completed / total, text=f"Scanned {completed}/{total} F&O Stocks...")
+        res_data, err = future.result()
+        if err and not first_api_err:
+            first_api_err = err
+        if res_data:
+            results_by_symbol[sym] = res_data
+
+progress.empty()
+
+if not results_by_symbol and first_api_err:
+    st.error(f"⚠️ Upstox API returned an error (check if your daily access token is valid): `{first_api_err}`")
+
+for sym, _ in valid_tasks:
+    res = results_by_symbol.get(sym)
+    if not res:
+        continue
+    signal_dir = res["signal_dir"]
+    occ_time = res["occ_time"]
+    info = res["info"]
+    is_today_signal = res["is_today_signal"]
+
+    include_in_table_1 = False
+    if only_today:
+        include_in_table_1 = (signal_dir in ("BULLISH", "BEARISH")) and is_today_signal
+    else:
+        include_in_table_1 = (not show_only_matched_stocks) or (signal_dir in ("BULLISH", "BEARISH"))
+
+    if include_in_table_1:
+        stock_rows.append({
+            "Stock": sym,
+            "Close": info["close"],
+            "200 SMA": info["sma200"],
+            "SuperTrend (10,3)": info["st"],
+            "Open = Low / High": info["open_lh"],
+            "Institutional Activity": info["inst"],
+            "200 SMA Crossed": info["sma_cross"],
+            "SuperTrend Crossed": info["st_cross"],
+            "Setup Status": STATUS_MAP.get(signal_dir, "⏳ Waiting (Mixed)"),
+            "Signal Since (IST)": occ_time
+        })
+
+    if signal_dir in ("BULLISH", "BEARISH"):
+        matched_stocks.append({
+            "symbol": sym,
+            "eq_key": res["eq_key"],
+            "spot_price": res["spot_price"],
+            "opt_type": res["opt_type"],
+            "occ_time": occ_time,
+            "is_today": is_today_signal
+        })
+
+todays_matches = [m for m in matched_stocks if m["is_today"]]
+header_count_text = (
+    f"{len(todays_matches)} Today's Signals out of {len(valid_tasks)} Scanned" if only_today
+    else f"{len(matched_stocks)} Aligned out of {len(valid_tasks)} Scanned"
+)
+st.subheader(f"1. F&O Stocks Status ({header_count_text})")
+if stock_rows:
+    st.dataframe(pd.DataFrame(stock_rows), use_container_width=True, hide_index=True)
+else:
+    st.info(f"No F&O stocks matched for '{view_mode}'.")
+
+st.subheader(f"2. Matching Call (CE) & Put (PE) Options Status ({view_mode})")
+option_rows = list()
+today_str = str(now_ist.date())
+
+scan_targets = todays_matches if only_today else (todays_matches[:15] if todays_matches else matched_stocks[:12])
+
+opt_progress = st.progress(0, text="Scanning matching stock options...")
