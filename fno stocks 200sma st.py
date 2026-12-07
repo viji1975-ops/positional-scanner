@@ -145,11 +145,19 @@ def get_strikes_from_master(symbol, spot_price, option_type="CE"):
         return "-", []
     expiry = info["expiry"]
     strikes = info.get(option_type, [])
+    if not strikes:
+        return expiry, []
+
     if option_type == "CE":
-        filtered = [(s, k) for s, k in strikes if s >= spot_price * 0.995]
+        itm = [(s, k) for s, k in strikes if s < spot_price * 0.995]
+        atm_otm = [(s, k) for s, k in strikes if s >= spot_price * 0.995]
+        selected = (itm[-1:] if itm else []) + atm_otm[:2]
     else:
-        filtered = [(s, k) for s, k in strikes if s <= spot_price * 1.005]
-    return expiry, filtered[:2]
+        itm = [(s, k) for s, k in strikes if s > spot_price * 1.005]
+        atm_otm = [(s, k) for s, k in strikes if s <= spot_price * 1.005]
+        selected = (itm[-1:] if itm else []) + atm_otm[:2]
+
+    return expiry, selected
 
 def get_candles(instrument_key):
     encoded_key = urllib.parse.quote(instrument_key, safe="")
@@ -263,11 +271,97 @@ def detect_institutional_activity(df, atr):
                 return f"🏦 Inst. Selling ({mult}x Vol @ {ts})"
     return "-"
 
+def detect_morning_momentum(df):
+    """Detects explosive 09:15-09:30 AM opening drives and ORB breakouts."""
+    last_date = df.index[-1].date()
+    today_df = df[df.index.date == last_date]
+    if today_df.empty:
+        return "-"
+
+    vol_ma = df["volume"].rolling(20, min_periods=5).mean()
+    today_vol_ma = vol_ma[df.index.date == last_date]
+
+    first_bar = today_df.iloc[0]
+    f_open = float(first_bar["open"])
+    f_close = float(first_bar["close"])
+    f_high = float(first_bar["high"])
+    f_low = float(first_bar["low"])
+    f_vol = float(first_bar["volume"])
+    f_vavg = float(today_vol_ma.iat[0]) if not today_vol_ma.empty else 0.0
+
+    if f_open <= 0:
+        return "-"
+
+    pct_move = ((f_close - f_open) / f_open) * 100.0
+    vol_ratio = round(f_vol / f_vavg, 1) if f_vavg > 0 else 0.0
+    curr_close = float(today_df["close"].iat[-1])
+
+    # Check 09:15-09:20 / 09:30 Opening Drive
+    if pct_move >= 0.8 and vol_ratio >= 1.8:
+        orb_status = " + Above 9:15 High" if curr_close > f_high else ""
+        return f"⚡ 9:15 Bull Drive (+{pct_move:.1f}%, {vol_ratio}x Vol{orb_status})"
+    elif pct_move <= -0.8 and vol_ratio >= 1.8:
+        orb_status = " + Below 9:15 Low" if curr_close < f_low else ""
+        return f"⚡ 9:15 Bear Drive ({pct_move:.1f}%, {vol_ratio}x Vol{orb_status})"
+
+    # Check 15-min ORB Breakout (09:15-09:30 range)
+    if len(today_df) >= 4:
+        orb_15_high = float(today_df["high"].iloc[:3].max())
+        orb_15_low = float(today_df["low"].iloc[:3].min())
+        if curr_close > orb_15_high:
+            return f"🔓 Above 9:30 ORB High ({orb_15_high:g})"
+        elif curr_close < orb_15_low:
+            return f"🔓 Below 9:30 ORB Low ({orb_15_low:g})"
+
+    return "-"
+
+def detect_morning_momentum(df):
+    last_date = df.index[-1].date()
+    today_df = df[df.index.date == last_date]
+    if today_df.empty:
+        return "-"
+
+    vol_ma = df["volume"].rolling(20, min_periods=5).mean()
+    today_vol_ma = vol_ma[df.index.date == last_date]
+
+    first_bar = today_df.iloc[0]
+    f_open = float(first_bar["open"])
+    f_close = float(first_bar["close"])
+    f_high = float(first_bar["high"])
+    f_low = float(first_bar["low"])
+    f_vol = float(first_bar["volume"])
+    f_vavg = float(today_vol_ma.iat[0]) if not today_vol_ma.empty else 0.0
+
+    if f_open <= 0:
+        return "-"
+
+    pct_move = ((f_close - f_open) / f_open) * 100.0
+    vol_ratio = round(f_vol / f_vavg, 1) if f_vavg > 0 else 0.0
+    curr_close = float(today_df["close"].iat[-1])
+
+    if pct_move >= 0.8 and vol_ratio >= 1.8:
+        orb_status = " + Above 9:15 High" if curr_close > f_high else ""
+        return f"⚡ 9:15 Bull Drive (+{pct_move:.1f}%, {vol_ratio}x Vol{orb_status})"
+    elif pct_move <= -0.8 and vol_ratio >= 1.8:
+        orb_status = " + Below 9:15 Low" if curr_close < f_low else ""
+        return f"⚡ 9:15 Bear Drive ({pct_move:.1f}%, {vol_ratio}x Vol{orb_status})"
+
+    if len(today_df) >= 4:
+        orb_15_high = float(today_df["high"].iloc[:3].max())
+        orb_15_low = float(today_df["low"].iloc[:3].min())
+        if curr_close > orb_15_high:
+            return f"🔓 Above 9:30 ORB High ({orb_15_high:g})"
+        elif curr_close < orb_15_low:
+            return f"🔓 Below 9:30 ORB Low ({orb_15_low:g})"
+
+    return "-"
+
 def evaluate_setup(df, check_bearish=False):
     if df is None or len(df) < 15:
         return "NONE", "-", {
             "close": "-", "sma200": "-", "st": "No Trades Yet",
-            "sma_cross": "-", "st_cross": "-", "open_lh": "-", "inst": "-"
+            "sma_cross": "-", "st_cross": "-", "open_lh": "-",
+            "inst": "-", "morning_move": "-"
         }
 
     df["SMA_200"] = df["close"].rolling(window=200, min_periods=20).mean()
@@ -304,7 +398,8 @@ def evaluate_setup(df, check_bearish=False):
         "sma_cross": sma_cross_str,
         "st_cross": st_cross_str,
         "open_lh": detect_open_low_high(df),
-        "inst": detect_institutional_activity(df, atr)
+        "inst": detect_institutional_activity(df, atr),
+        "morning_move": detect_morning_momentum(df)
     }
 
     if bool(bull_cond.tolist()[-1]):
@@ -413,6 +508,7 @@ for sym, _ in valid_tasks:
             "200 SMA": info["sma200"],
             "SuperTrend (10,3)": info["st"],
             "Open = Low / High": info["open_lh"],
+            "9:15–9:30 Momentum": info["morning_move"],
             "Institutional Activity": info["inst"],
             "200 SMA Crossed": info["sma_cross"],
             "SuperTrend Crossed": info["st_cross"],
@@ -481,6 +577,7 @@ if opt_tasks:
             "Opt 200 SMA": opt_info["sma200"],
             "Opt SuperTrend": opt_info["st"],
             "Open = Low / High": opt_info["open_lh"],
+            "9:15–9:30 Momentum": opt_info["morning_move"],
             "Institutional Activity": opt_info["inst"],
             "200 SMA Crossed": opt_info["sma_cross"],
             "SuperTrend Crossed": opt_info["st_cross"],
