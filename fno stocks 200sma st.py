@@ -117,12 +117,6 @@ only_morning_drive = st.sidebar.checkbox(
     help="Show only stocks & options with a 9:15 Bull/Bear Drive or 9:30 ORB breakout"
 )
 
-only_morning_drive = st.sidebar.checkbox(
-    "⚡ Filter Only 9:15–9:30 Morning Drive / ORB",
-    value=False,
-    help="Show only stocks & options with a 9:15 Bull/Bear Drive or 9:30 ORB breakout"
-)
-
 if st.sidebar.button("🚀 Run Stock Scan Now", type="primary"):
     st.rerun()
 
