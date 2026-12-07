@@ -111,6 +111,18 @@ show_only_matched_stocks = st.sidebar.checkbox(
 )
 auto_refresh = st.sidebar.checkbox("⏱️ Auto-Refresh Every 60s (Market Hours)", value=True)
 
+only_morning_drive = st.sidebar.checkbox(
+    "⚡ Filter Only 9:15–9:30 Morning Drive / ORB",
+    value=False,
+    help="Show only stocks & options with a 9:15 Bull/Bear Drive or 9:30 ORB breakout"
+)
+
+only_morning_drive = st.sidebar.checkbox(
+    "⚡ Filter Only 9:15–9:30 Morning Drive / ORB",
+    value=False,
+    help="Show only stocks & options with a 9:15 Bull/Bear Drive or 9:30 ORB breakout"
+)
+
 if st.sidebar.button("🚀 Run Stock Scan Now", type="primary"):
     st.rerun()
 
@@ -494,12 +506,16 @@ for sym, _ in valid_tasks:
     occ_time = res["occ_time"]
     info = res["info"]
     is_today_signal = res["is_today_signal"]
+    has_morning_move = info["morning_move"] != "-"
 
     include_in_table_1 = False
     if only_today:
         include_in_table_1 = (signal_dir in ("BULLISH", "BEARISH")) and is_today_signal
     else:
         include_in_table_1 = (not show_only_matched_stocks) or (signal_dir in ("BULLISH", "BEARISH"))
+
+    if only_morning_drive and not has_morning_move:
+        include_in_table_1 = False
 
     if include_in_table_1:
         stock_rows.append({
@@ -517,13 +533,14 @@ for sym, _ in valid_tasks:
         })
 
     if signal_dir in ("BULLISH", "BEARISH"):
-        matched_stocks.append({
-            "symbol": sym,
-            "spot_price": res["spot_price"],
-            "opt_type": res["opt_type"],
-            "occ_time": occ_time,
-            "is_today": is_today_signal
-        })
+        if not only_morning_drive or has_morning_move:
+            matched_stocks.append({
+                "symbol": sym,
+                "spot_price": res["spot_price"],
+                "opt_type": res["opt_type"],
+                "occ_time": occ_time,
+                "is_today": is_today_signal
+            })
 
 todays_matches = [m for m in matched_stocks if m["is_today"]]
 header_count_text = (
@@ -532,6 +549,7 @@ header_count_text = (
 )
 st.subheader(f"1. F&O Stocks Status ({header_count_text})")
 if stock_rows:
+    stock_rows.sort(key=lambda x: (0 if "⚡" in x["9:15–9:30 Momentum"] else 1, x["Stock"]))
     st.dataframe(pd.DataFrame(stock_rows), use_container_width=True, hide_index=True)
 else:
     st.info(f"No F&O stocks matched for '{view_mode}'.")
@@ -566,6 +584,8 @@ if opt_tasks:
         if only_today and not (r["opt_aligned"] and r["opt_is_today"]):
             continue
         opt_info = r["opt_info"]
+        if only_morning_drive and opt_info["morning_move"] == "-":
+            continue
         opt_type = r["opt_type"]
         option_rows.append({
             "Stock": r["symbol"],
@@ -586,6 +606,7 @@ if opt_tasks:
         })
 
 if option_rows:
+    option_rows.sort(key=lambda x: (0 if "⚡" in x["9:15–9:30 Momentum"] else 1, x["Stock"], x["Contract"]))
     st.dataframe(pd.DataFrame(option_rows), use_container_width=True, hide_index=True)
 else:
     st.info(f"No matching F&O Stock CE/PE options found for '{view_mode}'.")
