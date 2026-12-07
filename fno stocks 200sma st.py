@@ -578,8 +578,6 @@ if opt_tasks:
         if only_today and not (r["opt_aligned"] and r["opt_is_today"]):
             continue
         opt_info = r["opt_info"]
-        if only_morning_drive and opt_info["morning_move"] == "-":
-            continue
         opt_type = r["opt_type"]
         option_rows.append({
             "Stock": r["symbol"],
