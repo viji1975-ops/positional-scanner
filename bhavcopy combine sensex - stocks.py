@@ -1221,21 +1221,16 @@ def compute_scanner_1_tables(fo_df, target_dt, is_index=False, strict_mode=False
     return out_fut, o_df
 
 def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
-    """Scans all F&O stocks live with lot-adjusted RVOL, true Futures OI, and ATM/OTM strike picks."""
+    """Scans all F&O stocks live with exact Bhavcopy-derived lot scaling, Futures Premium, and ATM strikes."""
     from datetime import datetime
     import pytz
 
     ist = pytz.timezone("Asia/Kolkata")
     now = datetime.now(ist)
     cur_mins = now.hour * 60 + now.minute
-    open_mins = 9 * 60 + 15
-    close_mins = 15 * 60 + 30
+    open_mins, close_mins = 9 * 60 + 15, 15 * 60 + 30
 
-    if cur_mins < open_mins or cur_mins >= close_mins:
-        mins_elapsed = 375
-    else:
-        mins_elapsed = max(cur_mins - open_mins, 5)
-
+    mins_elapsed = 375 if (cur_mins < open_mins or cur_mins >= close_mins) else max(cur_mins - open_mins, 5)
     expected_vol_fraction = min(max((mins_elapsed / 375.0) * 1.6, 0.04), 1.0)
 
     base_eq = eq_df[eq_df["TradDt"] == latest_dt].copy()
@@ -1248,16 +1243,16 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
     fut_sub = fut_sub.sort_values("XpryDt").drop_duplicates("TckrSymb")
     fo_syms = sorted(fut_sub["TckrSymb"].unique())
 
-    lot_col = next((c for c in ["NewBrdLotQty", "BrdLotQty", "MinLotQty"] if c in fut_sub.columns), None)
-    lot_map = {}
-    fut_sym_map = {}
+    lot_map, fut_sym_map = {}, {}
     for _, r in fut_sub.iterrows():
         s = r["TckrSymb"]
         dt_e = pd.to_datetime(r["XpryDt"])
         fut_sym_map[s] = f"NSE:{s}{dt_e.strftime('%y%b').upper()}FUT"
-        lot_map[s] = float(r[lot_col]) if (lot_col and pd.notna(r[lot_col]) and float(r[lot_col]) > 0) else 1.0
+        # Derive exact lot size from Turnover / (Contracts * Close)
+        v_c, p_c, val_c = float(r.get("TtlTradgVol", 0)), float(r.get("ClsPric", 0)), float(r.get("TtlTrfVal", 0))
+        calc_lot = round(val_c / (v_c * p_c)) if (v_c > 0 and p_c > 0 and val_c > 0) else 1.0
+        lot_map[s] = max(float(calc_lot), 1.0)
 
-    # Batch fetch Spot & Futures quotes (max 50 per Fyers API call)
     combined_queries = [f"NSE:{s}-EQ" for s in fo_syms] + [fut_sym_map[s] for s in fo_syms]
     live_data = {}
     for i in range(0, len(combined_queries), 50):
@@ -1271,9 +1266,6 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
     prev_close_map = dict(zip(base_eq["Sym"], base_eq["Close"]))
     prev_high_map = dict(zip(base_eq["Sym"], base_eq["High"]))
     prev_low_map = dict(zip(base_eq["Sym"], base_eq["Low"]))
-    prev_oi_map = dict(zip(fut_sub["TckrSymb"], fut_sub["OpnIntrst"]))
-
-    # Pre-filter active options for strike lookup
     day_opts = fo_df[(fo_df["TradDt"] == latest_dt) & (fo_df["FinInstrmTp"] == "STO") & (fo_df["XpryDt"] > latest_dt)].copy()
 
     rows = []
@@ -1284,9 +1276,10 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
         ltp = float(sv.get("lp", 0.0))
         atp = float(sv.get("atp", 0.0))
         raw_vol = float(sv.get("volume", 0.0))
+        fut_ltp = float(fv.get("lp", 0.0))
 
-        # Adjust share volume to contracts if Bhavcopy baseline is in contracts
-        live_vol = (raw_vol / lot_map.get(sym, 1.0)) if (is_fo_fallback and lot_map.get(sym, 1.0) > 1.0) else raw_vol
+        # Convert Fyers share volume into contracts when baseline is F&O Bhavcopy
+        live_vol = (raw_vol / lot_map.get(sym, 1.0)) if is_fo_fallback else raw_vol
 
         p_close = prev_close_map.get(sym, 0.0)
         avg_5d_vol = avg_vol_map.get(sym, 0.0)
@@ -1296,27 +1289,22 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
         chg_pct = ((ltp - p_close) / p_close) * 100.0
         proj_vol_spike = (live_vol / expected_vol_fraction) / avg_5d_vol
 
-        # Live Futures OI check
-        live_oi = float(fv.get("oi") or fv.get("open_interest") or 0.0)
-        p_oi = float(prev_oi_map.get(sym, 0.0))
-        if live_oi > 0 and p_oi > 0:
-            oi_chg = live_oi - p_oi
-            if chg_pct > 0 and oi_chg > 0:
-                oi_sig = "🟢 Long Buildup"
-            elif chg_pct < 0 and oi_chg > 0:
-                oi_sig = "🔴 Short Buildup"
-            elif chg_pct > 0 and oi_chg < 0:
-                oi_sig = "🟡 Short Covering"
+        # Futures vs Spot Basis Signal
+        if fut_ltp > 0:
+            basis_pct = ((fut_ltp - ltp) / ltp) * 100.0
+            if chg_pct > 0 and basis_pct >= 0.15:
+                fut_sig = f"🟢 Aggressive Fut Buy (+{basis_pct:.2f}%)"
+            elif chg_pct < 0 and basis_pct <= 0.0:
+                fut_sig = f"🔴 Aggressive Fut Short ({basis_pct:.2f}%)"
             else:
-                oi_sig = "🟠 Long Unwinding"
+                fut_sig = f"⚪ Basis {basis_pct:+.2f}%"
         else:
-            oi_sig = "⚪ Spot Move (No Fut OI)"
+            fut_sig = "⚪ Spot Move"
 
         if proj_vol_spike >= 1.5 and abs(chg_pct) >= 1.5:
             vwap_ok = (chg_pct > 0 and ltp > atp) or (chg_pct < 0 and ltp < atp)
             pdh_break = ltp > prev_high_map.get(sym, 999999) if chg_pct > 0 else ltp < prev_low_map.get(sym, 0)
 
-            # Pick ATM Option Strike
             opt_side = "CE" if chg_pct > 0 else "PE"
             sub_o = day_opts[(day_opts["TckrSymb"] == sym) & (day_opts["OptnTp"] == opt_side)]
             strike_pick = "—"
@@ -1333,7 +1321,7 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
                 "Live_LTP": round(ltp, 2),
                 "Chg%": round(chg_pct, 2),
                 "Proj_Vol_Spike": round(proj_vol_spike, 2),
-                "Live_OI_Signal": oi_sig,
+                "Fut_Flow_Signal": fut_sig,
                 "VWAP_Aligned": "✅ Above VWAP" if (chg_pct > 0 and vwap_ok) else ("✅ Below VWAP" if vwap_ok else "⚠️ Extended"),
                 "Prev_Day_Break": "🚀 PDH Break" if (chg_pct > 0 and pdh_break) else ("🔻 PDL Break" if pdh_break else "Inside Range"),
                 "ATM_Option_Pick": strike_pick
@@ -1341,7 +1329,7 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
 
     out = pd.DataFrame(rows)
     if not out.empty:
-        out = out.sort_values(by=["Proj_Vol_Spike", "Chg%"], ascending=[False, False]).reset_index(drop=True)
+        out = out.sort_values(by="Proj_Vol_Spike", ascending=False).reset_index(drop=True)
     return out
 
 def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
