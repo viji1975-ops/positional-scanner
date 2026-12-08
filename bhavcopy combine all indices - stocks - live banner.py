@@ -1948,7 +1948,8 @@ def render_live_index_trap_panel(d_fo, dt, key_prefix="banner_idx_trap"):
 
 def render_live_top8_stocks_panel(d_fo, d_eq, dt, key_prefix="banner_top8"):
     st.subheader(f"🏆 4. Top 8 F&O Stock Seller Traps & Live Batch Scanner ({dt})")
-    top_df, trap_map = rank_top_fo_stocks(d_fo, top_n=8, eq_ref_df=d_eq)
+    eq_fixed = d_eq.rename(columns={"Sym": "TckrSymb", "Close": "ClsPric"}) if (d_eq is not None and not d_eq.empty) else pd.DataFrame()
+    top_df, trap_map = rank_top_fo_stocks(d_fo, top_n=8, eq_ref_df=eq_fixed)
     if top_df.empty:
         st.info("No F&O stock option data (`STO`) with positive ATM/OTM OI buildup found for this date.")
         return
