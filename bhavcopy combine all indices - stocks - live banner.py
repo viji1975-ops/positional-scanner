@@ -2089,12 +2089,8 @@ if bse_files or nse_files:
                 st.divider()
                 render_live_top8_stocks_panel(d_fo, d_eq_live, dt, key_prefix="banner_top8")
 
-        # SEGMENT 1: INDICES SCANNER (EXISTING - UNTOUCHED)
-        elif segment.startswith("🏛️ Indices"):
-
-      
       # SEGMENT 1: INDICES SCANNER
-        if segment.startswith("🏛️ Indices"):
+        elif segment.startswith("🏛️ Indices"):
             st.subheader(f"🏛️ F&O Indices EOD & Weekly Gamma Scanner ({dt})")
             if not d_fo.empty and "FinInstrmTp" in d_fo.columns:
                 active_fo = d_fo[d_fo["XpryDt"] > dt].copy()
