@@ -72,6 +72,16 @@ def read_bhav_file(f):
                 return pd.read_csv(c, low_memory=False)
     return pd.read_csv(f, low_memory=False)
 
+def _parse_bhav_dates(series):
+    """Safely parses YYYY-MM-DD (ISO) without swapping month/day, while supporting DD-MM-YYYY / DD-MMM-YYYY."""
+    s = series.astype(str).str.strip()
+    iso_mask = s.str.match(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}")
+    out = pd.Series(pd.NaT, index=s.index, dtype="datetime64[ns]")
+    if iso_mask.any():
+        out.loc[iso_mask] = pd.to_datetime(s.loc[iso_mask], format="mixed", yearfirst=True, errors="coerce")
+    if (~iso_mask).any():
+        out.loc[~iso_mask] = pd.to_datetime(s.loc[~iso_mask], format="mixed", dayfirst=True, errors="coerce")
+    return out
 
 def parse_bhav_master(files, syms):
     """
@@ -111,8 +121,8 @@ def parse_bhav_master(files, syms):
         return None
 
     master = pd.concat(frames, ignore_index=True)
-    master["TradDt"] = pd.to_datetime(master["TradDt"], format="mixed", dayfirst=True, errors="coerce")
-    master["XpryDt"] = pd.to_datetime(master["XpryDt"], format="mixed", dayfirst=True, errors="coerce")
+    master["TradDt"] = _parse_bhav_dates(master["TradDt"])
+    master["XpryDt"] = _parse_bhav_dates(master["XpryDt"])
     master = master.dropna(subset=["TradDt", "XpryDt"])
 
     for num_col in ["StrkPric", "ClsPric", "OpnIntrst", "ChngInOpnIntrst"]:
