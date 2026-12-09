@@ -659,6 +659,72 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
             ]
             st.dataframe(pd.DataFrame(payoff_rows), hide_index=True, use_container_width=True)
 
+    # 5) Automatic Live Naked Call / Put Buying Opportunity Detector (With Noise Filter)
+    st.markdown("#### 🎯 Live Option Buying Opportunity Radar (Naked CE / PE Trigger)")
+
+    min_unwind_lots = st.number_input(
+        "Min Trapped Unwinding Required to Trigger Buy Alert (Lots):",
+        min_value=100,
+        value=1000,
+        step=250,
+        key=f"min_unwind_buy_{idx}",
+    )
+
+    def _parse_lots(val_str):
+        return int(val_str.split(" ")[0].replace(",", "").replace("+", ""))
+
+    ce_squeeze = [
+        r for r in cheat_sheet_rows
+        if r["Strike"].endswith("CE")
+        and "Left Panel" in r["Dashboard Panel"]
+        and _parse_lots(r["Live Lots Chg"]) <= -min_unwind_lots
+        and "LTP > EOD Cls" in r["Live LTP vs. EOD Cls"]
+    ]
+    pe_squeeze = [
+        r for r in cheat_sheet_rows
+        if r["Strike"].endswith("PE")
+        and "Left Panel" in r["Dashboard Panel"]
+        and _parse_lots(r["Live Lots Chg"]) <= -min_unwind_lots
+        and "LTP > EOD Cls" in r["Live LTP vs. EOD Cls"]
+    ]
+
+    atm_strike = round(live_price / 50) * 50 if idx in ["NIFTY", "FINNIFTY"] else round(live_price / 100) * 100
+
+    if ce_squeeze:
+        top_trig = ce_squeeze[0]["Strike"]
+        unwound_qty = ce_squeeze[0]["Live Lots Chg"].split(" ")[0]
+        buy_ce_strk = atm_strike
+        ce_ltp_now = round(float(ce_live.loc[buy_ce_strk, "ltp"]), 2) if buy_ce_strk in ce_live.index else 0.0
+        ce_eod_ref = round(float(eod[(eod["OptnTp"] == "CE") & (eod["StrkPric"] == buy_ce_strk)]["ClsPric"].iloc[0]), 2) if not eod[(eod["OptnTp"] == "CE") & (eod["StrkPric"] == buy_ce_strk)].empty else round(ce_ltp_now * 0.85, 2)
+        next_res = int(ce_walls["StrkPric"].iloc[0]) if not ce_walls.empty else int(atm_strike + 150)
+        st.success(
+            f"🚀 **ACTIVE CALL (CE) BUYING OPPORTUNITY ({idx})**\n\n"
+            f"• **Squeeze Trigger:** `{top_trig}` sellers are breached and panic-covering (**{unwound_qty} lots** unwound + `Rising LTP`).\n"
+            f"• **Recommended Buy:** **{int(buy_ce_strk)} CE** @ **₹{ce_ltp_now}**\n"
+            f"• **Upside Target:** Spot move toward **{next_res}** ceiling wall\n"
+            f"• **Hard Stop-Loss:** Exit if **{int(buy_ce_strk)} CE** drops below **₹{ce_eod_ref}** (EOD Cls)"
+        )
+    elif pe_squeeze:
+        top_trig = pe_squeeze[0]["Strike"]
+        unwound_qty = pe_squeeze[0]["Live Lots Chg"].split(" ")[0]
+        buy_pe_strk = atm_strike
+        pe_ltp_now = round(float(pe_live.loc[buy_pe_strk, "ltp"]), 2) if buy_pe_strk in pe_live.index else 0.0
+        pe_eod_ref = round(float(eod[(eod["OptnTp"] == "PE") & (eod["StrkPric"] == buy_pe_strk)]["ClsPric"].iloc[0]), 2) if not eod[(eod["OptnTp"] == "PE") & (eod["StrkPric"] == buy_pe_strk)].empty else round(pe_ltp_now * 0.85, 2)
+        next_sup = int(pe_walls["StrkPric"].iloc[0]) if not pe_walls.empty else int(atm_strike - 150)
+        st.error(
+            f"🔻 **ACTIVE PUT (PE) BUYING OPPORTUNITY ({idx})**\n\n"
+            f"• **Squeeze Trigger:** `{top_trig}` sellers are breached and panic-covering (**{unwound_qty} lots** unwound + `Rising LTP`).\n"
+            f"• **Recommended Buy:** **{int(buy_pe_strk)} PE** @ **₹{pe_ltp_now}**\n"
+            f"• **Downside Target:** Spot move toward **{next_sup}** support floor\n"
+            f"• **Hard Stop-Loss:** Exit if **{int(buy_pe_strk)} PE** drops below **₹{pe_eod_ref}** (EOD Cls)"
+        )
+    else:
+        st.info(
+            f"⏸️ **NO NAKED OPTION BUYING SIGNAL YET (Filter: ≥ {min_unwind_lots:,} Trapped Lots Unwound)**\n\n"
+            "• No breached EOD institutional block has unwound enough lots with rising LTP yet.\n"
+            "• **Action:** Avoid buying naked CE/PE; stick to **Credit Spreads / Iron Condor** above until a wall breaks and unwinds."
+        )
+
 def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, skip_expired, call_sq, put_sq):
     st.subheader(f"🎯 Master Confluence Signal ({idx} @ {live_price})")
     if master is None or ce_live.empty:
