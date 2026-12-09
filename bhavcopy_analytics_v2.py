@@ -485,7 +485,12 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
             return
         sel_day = st.selectbox("Select Recorded Trading Day:", idx_keys, key=f"replay_day_{idx}")
         slots = list(timeline[sel_day].keys())
-        sel_time = st.select_slider("Select Intraday Time (09:15 AM – 03:40 PM IST):", options=slots, value=slots[-1], key=f"replay_time_{idx}")
+        if not slots:
+            st.info(f"No snapshots recorded yet inside **{sel_day}** (recording runs automatically between **09:15 AM and 03:40 PM IST**).")
+            return
+        sel_time = slots[0] if len(slots) == 1 else st.select_slider(
+            "Select Intraday Time (09:15 AM – 03:40 PM IST):", options=slots, value=slots[-1], key=f"replay_time_{idx}"
+        )
 
         snap = timeline[sel_day][sel_time]
         ce_live, pe_live, live_price = snap["ce"], snap["pe"], snap["spot"]
