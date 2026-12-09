@@ -459,12 +459,9 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         ltp_diff = round(live_ltp - eod_cls, 2)
         ltp_cmp = "LTP > EOD Cls" if live_ltp > eod_cls else ("LTP < EOD Cls" if live_ltp < eod_cls else "LTP == EOD Cls")
         lots_sign = "Positive (+)" if live_lots > 0 else ("Negative (-)" if live_lots < 0 else "Flat (0)")
-
-        # Squeeze Score: Positive when Breached + LTP rising + Live Lots unwinding (-)
         is_crossed = (opt == "CE" and strike < live_price) or (opt == "PE" and strike > live_price)
         squeeze_score = round(ltp_diff * (-live_lots / 1000.0), 1) if is_crossed else 0.0
 
-        # 1) Populate Original Left & Right Panel Tables (Now with Live LTP & Diff)
         if opt == "CE" and strike < live_price:
             status = "🏃 TRAPPED & UNWINDING (Fuel)" if live_lots < 0 else "⚠️ Breached (Holding)"
             trapped_rows.append({
@@ -517,8 +514,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                 "Live Lots Chg": f"{live_lots:+,}",
                 "Status": status,
             })
-
-        # 2) Map Every Strike Directly to the Live Market Cheat Sheet Rules
         if not is_crossed and opt == "CE":
             panel = "Right Panel (Defending Ceiling)"
             if live_lots > 0 and live_ltp <= eod_cls:
@@ -570,12 +565,10 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         st.caption("🚧 Active EOD Walls (Overhead Ceilings & Support Floors)")
         st.dataframe(pd.DataFrame(ceiling_rows) if ceiling_rows else pd.DataFrame(), hide_index=True, use_container_width=True)
 
-    # 3) Live Market Cheat Sheet Table
     if cheat_sheet_rows:
         st.markdown("#### ⚡ Live Market Cheat Sheet (Auto-Mapped From Live LTP + OI)")
         st.dataframe(pd.DataFrame(cheat_sheet_rows), hide_index=True, use_container_width=True)
 
-    # 4) Live Strategy Risk/Reward & Intraday MTM Calculator (Using Active Walls)
     ce_walls = blocks[(blocks["OptnTp"] == "CE") & (blocks["StrkPric"] >= live_price)].sort_values("StrkPric")
     pe_walls = blocks[(blocks["OptnTp"] == "PE") & (blocks["StrkPric"] <= live_price)].sort_values("StrkPric", ascending=False)
 
@@ -599,11 +592,55 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         lpe_eod, lpe_live = _get_prices("PE", long_pe)
 
         if all(p > 0 for p in [sce_eod, lce_eod, spe_eod, lpe_eod]):
-            # Iron Condor (EOD Entry vs Live MTM)
             ic_credit_eod = round((sce_eod - lce_eod) + (spe_eod - lpe_eod), 2)
             ic_debit_now = round((sce_live - lce_live) + (spe_live - lpe_live), 2)
             ic_mtm = round((ic_credit_eod - ic_debit_now) * lot_size, 2)
             ic_max_prof = round(ic_credit_eod * lot_size, 2)
+            ic_max_loss = round((wing_width - ic_credit_eod) * lot_size, 2)
+
+            bcs_debit_eod = round(sce_eod - lce_eod, 2)
+            bcs_val_now = round(sce_live - lce_live, 2)
+            bcs_mtm = round((bcs_val_now - bcs_debit_eod) * lot_size, 2)
+            bcs_max_prof = round((wing_width - bcs_debit_eod) * lot_size, 2)
+            bcs_max_loss = round(bcs_debit_eod * lot_size, 2)
+
+            bps_debit_eod = round(spe_eod - lpe_eod, 2)
+            bps_val_now = round(spe_live - lpe_live, 2)
+            bps_mtm = round((bps_val_now - bps_debit_eod) * lot_size, 2)
+            bps_max_prof = round((wing_width - bps_debit_eod) * lot_size, 2)
+            bps_max_loss = round(bps_debit_eod * lot_size, 2)
+
+            st.markdown(f"#### 💰 Live Strategy Payoff & Intraday MTM Calculator (Lot Size: {lot_size})")
+            payoff_rows = [
+                {
+                    "Strategy (Auto-Picked Walls)": f"Iron Condor ({int(short_pe)} PE / {int(short_ce)} CE)",
+                    "EOD Net Credit/Debit": f"+{ic_credit_eod} pts",
+                    "Live Spread Value": f"{ic_debit_now} pts",
+                    "Today Intraday MTM": f"₹{ic_mtm:+,.2f}",
+                    "Max Expiry Profit": f"₹{ic_max_prof:,.2f}",
+                    "Max Expiry Loss": f"-₹{ic_max_loss:,.2f}",
+                    "Breakevens": f"{round(short_pe - ic_credit_eod, 1)} – {round(short_ce + ic_credit_eod, 1)}",
+                },
+                {
+                    "Strategy (Auto-Picked Walls)": f"Bull Call Spread ({int(short_ce)}/{int(long_ce)} CE)",
+                    "EOD Net Credit/Debit": f"-{bcs_debit_eod} pts",
+                    "Live Spread Value": f"{bcs_val_now} pts",
+                    "Today Intraday MTM": f"₹{bcs_mtm:+,.2f}",
+                    "Max Expiry Profit": f"₹{bcs_max_prof:,.2f}",
+                    "Max Expiry Loss": f"-₹{bcs_max_loss:,.2f}",
+                    "Breakevens": f"{round(short_ce + bcs_debit_eod, 1)}",
+                },
+                {
+                    "Strategy (Auto-Picked Walls)": f"Bear Put Spread ({int(short_pe)}/{int(long_pe)} PE)",
+                    "EOD Net Credit/Debit": f"-{bps_debit_eod} pts",
+                    "Live Spread Value": f"{bps_val_now} pts",
+                    "Today Intraday MTM": f"₹{bps_mtm:+,.2f}",
+                    "Max Expiry Profit": f"₹{bps_max_prof:,.2f}",
+                    "Max Expiry Loss": f"-₹{bps_max_loss:,.2f}",
+                    "Breakevens": f"{round(short_pe - bps_debit_eod, 1)}",
+                },
+            ]
+            st.dataframe(pd.DataFrame(payoff_rows), hide_index=True, use_container_width=True)
 
 def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, skip_expired, call_sq, put_sq):
     st.subheader(f"🎯 Master Confluence Signal ({idx} @ {live_price})")
