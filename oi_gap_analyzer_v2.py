@@ -336,6 +336,103 @@ with tab_live:
                 box_fn = st.success
             elif atm_pe_oich < 0 and atm_ce_oich > 0:
                 verdict = "🔻 BEARISH BREAKDOWN"
+                action = f"Enter **{int(atm + step)} / {int(atm)} PE**; target **{int(dn_gate)}–{int(dn_gate - 3*step)}**."
+                box_fn = st.error
+            elif atm_ce_oich > 0 and atm_pe_oich > 0:
+                verdict = "⚖️ STRADDLE PIN (CHOPPY / RANGE-BOUND)"
+                action = f"**Do Not Buy Options**; market is pinned around **{int(atm)}**."
+                box_fn = st.warning
+            else:
+                verdict = "⏳ LOW CONVICTION / ROLL-OVER"
+                action = "Both sides unwinding — wait 15 minutes for fresh institutional positioning."
+                box_fn = st.info
+
+            if straddle_diff > 0:
+                straddle_note = f"📈 Straddle Expanding (+₹{straddle_diff}) → True Momentum"
+            elif straddle_diff < 0:
+                straddle_note = f"📉 Straddle Shrinking (₹{straddle_diff}) → Writers Winning Theta"
+            else:
+                straddle_note = f"⏸️ Straddle Flat (₹{atm_straddle_ltp}) → Baseline Captured"
+
+            up_gate_lots = round(up_gate_oich / lot_size)
+            dn_gate_lots = round(dn_gate_oich / lot_size)
+
+            peak_ce_key = f"peak_ce_lots_{idx}_{int(up_gate)}"
+            peak_pe_key = f"peak_pe_lots_{idx}_{int(dn_gate)}"
+            prev_peak_ce = st.session_state.get(peak_ce_key, up_gate_lots)
+            prev_peak_pe = st.session_state.get(peak_pe_key, dn_gate_lots)
+
+            st.session_state[peak_ce_key] = max(prev_peak_ce, up_gate_lots)
+            st.session_state[peak_pe_key] = max(prev_peak_pe, dn_gate_lots)
+
+            ce_unwind_drop = up_gate_lots - st.session_state[peak_ce_key]
+            pe_unwind_drop = dn_gate_lots - st.session_state[peak_pe_key]
+
+            alert_msgs = []
+            if ce_unwind_drop <= -3000 or up_gate_lots <= -3000:
+                alert_msgs.append(f"🚨 **CALL WALL UNWINDING ALERT:** `{int(up_gate)} CE` dropped `{ce_unwind_drop:+,} lots` — Exit Put trades immediately!")
+            if pe_unwind_drop <= -3000 or dn_gate_lots <= -3000:
+                alert_msgs.append(f"🚨 **PUT WALL UNWINDING ALERT:** `{int(dn_gate)} PE` dropped `{pe_unwind_drop:+,} lots` — Support breaking, exit Call trades!")
+
+            gate_note = (
+                f"**{int(up_gate)} CE Gate:** {up_gate_lots:+,} lots ({'Unwinding/Open' if up_gate_lots <= 0 else 'Resistance Wall'}) | "
+                f"**{int(dn_gate)} PE Gate:** {dn_gate_lots:+,} lots ({'Weakening/Open' if dn_gate_lots <= 0 else 'Support Wall'})"
+            )
+
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric(f"ATM {int(atm)} CE Lots", f"{round(atm_ce_oich / lot_size):+,}", delta="Trapped" if atm_ce_oich < 0 else "Writing", delta_color="inverse")
+            k2.metric(f"ATM {int(atm)} PE Lots", f"{round(atm_pe_oich / lot_size):+,}", delta="Trapped" if atm_pe_oich < 0 else "Writing", delta_color="normal")
+            k3.metric("ATM Straddle LTP", f"₹{atm_straddle_ltp}", delta=f"{straddle_diff:+.2f}")
+            k4.metric("Active Battleground", f"{int(dn_gate)} – {int(up_gate)}")
+
+            box_fn(f"**{verdict}** — {action}\n\n• **LTP Rule:** {straddle_note}\n• **Gate Check:** {gate_note}")
+
+            for msg in alert_msgs:
+                st.toast(msg, icon="🚨")
+                st.error(msg)
+
+            range_map = {
+                "⚡ Tight Scalping (±2 Strikes / ±100 pts)": 2,
+                "🎯 Standard Intraday (±4 Strikes / ±200 pts)": 4,
+                "🔭 Wider Positional (±6 Strikes / ±300 pts)": 6,
+            }
+            view_mode = st.radio(
+                "Select Battleground Strike Range:",
+                options=list(range_map.keys()),
+                index=1,
+                horizontal=True,
+                key=f"atm_range_{idx}",
+            )
+            span = range_map[view_mode]
+
+            battle_strikes = [s for s in ce_live.index if (atm - span * step) <= s <= (atm + span * step)]
+            diag_rows = []
+            for s in sorted(battle_strikes):
+                c_oich = int(ce_live.loc[s, "oich"])
+                p_oich = int(pe_live.loc[s, "oich"]) if s in pe_live.index else 0
+                c_ltp = float(ce_live.loc[s, "ltp"])
+                p_ltp = float(pe_live.loc[s, "ltp"]) if s in pe_live.index else 0.0
+
+                if p_oich > 0 and c_oich <= 0:
+                    sig = "🟢 Bullish Support / CE Unwinding"
+                elif c_oich > 0 and p_oich <= 0:
+                    sig = "🔴 Bearish Resistance / PE Unwinding"
+                elif c_oich > 0 and p_oich > 0:
+                    sig = "🟡 Straddle Writing (Pin Zone)"
+                else:
+                    sig = "⚪ Dual Unwinding"
+
+                diag_rows.append({
+                    "Strike": int(s),
+                    "Zone": "📍 ATM" if s == atm else ("🛡️ Support Side" if s < atm else "🧱 Resistance Side"),
+                    "CE LTP": c_ltp,
+                    "CE oich": c_oich,
+                    "PE LTP": p_ltp,
+                    "PE oich": p_oich,
+                    "Automated Market Signal": sig,
+                })
+            st.dataframe(pd.DataFrame(diag_rows), hide_index=True, use_container_width=True)
+
         c1, c2 = st.columns(2)
         cols = [c for c in ["ltp", "prev_eod_oi", "oi", "oich", "volume"] if c in lc_df.columns]
         ce_view = ce_live[(ce_live.index >= atm - 6 * step) & (ce_live.index <= atm + 6 * step)]
