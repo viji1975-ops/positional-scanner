@@ -2,7 +2,63 @@ import datetime
 import io
 import zipfile
 import pandas as pd
+import pytz
 import streamlit as st
+
+IST = pytz.timezone("Asia/Kolkata")
+
+
+def get_effective_cutoff_date(ref_dt):
+    """
+    Returns the active trading cutoff date in IST.
+    - If today is past ref_dt (e.g., ref_dt is 08 Dec EOD and today is 09 Dec),
+      expired contracts (08 Dec) are automatically skipped so 15 Dec becomes active.
+    - On expiry day itself after 15:30 IST, rolls forward to the next trading day.
+    """
+    now_ist = datetime.datetime.now(IST)
+    today_norm = pd.Timestamp(now_ist.date())
+    if now_ist.hour > 15 or (now_ist.hour == 15 and now_ist.minute >= 30):
+        effective_today = today_norm + pd.Timedelta(days=1)
+    else:
+        effective_today = today_norm
+    return max(pd.Timestamp(ref_dt).normalize(), effective_today)
+
+
+def get_active_expiries(master, ref_dt, skip_expired, is_backtest=False):
+    exps = sorted(master[master["TradDt"] == ref_dt]["XpryDt"].dropna().unique())
+    if not skip_expired:
+        return exps
+    cutoff = pd.Timestamp(ref_dt).normalize() if is_backtest else get_effective_cutoff_date(ref_dt)
+    active = [e for e in exps if pd.Timestamp(e).normalize() >= cutoff]
+    return active if active else exps
+
+
+def _normalize_bhav_columns(df):
+    """Normalizes both NSE and BSE UDiFF / Legacy Bhavcopy column names into a unified schema."""
+    df.columns = df.columns.str.strip()
+    col_map = {
+        "TckrSymb": "TckrSymb",
+        "FinInstrmTp": "FinInstrmTp",
+        "TradDt": "TradDt",
+        "XpryDt": "XpryDt",
+        "StrkPric": "StrkPric",
+        "OptnTp": "OptnTp",
+        "ClsPric": "ClsPric",
+        "OpnIntrst": "OpnIntrst",
+        "ChngInOpnIntrst": "ChngInOpnIntrst",
+        "UndrlygPric": "UndrlygPric",
+        "SYMBOL": "TckrSymb",
+        "INSTRUMENT": "FinInstrmTp",
+        "TIMESTAMP": "TradDt",
+        "EXPIRY_DT": "XpryDt",
+        "STRIKE_PR": "StrkPric",
+        "OPTION_TYP": "OptnTp",
+        "CLOSE": "ClsPric",
+        "OPEN_INT": "OpnIntrst",
+        "CHG_IN_OI": "ChngInOpnIntrst",
+    }
+    renamed = {c: col_map[c] for c in df.columns if c in col_map}
+    return df.rename(columns=renamed)
 
 
 def read_bhav_file(f):
@@ -13,45 +69,71 @@ def read_bhav_file(f):
             if not csvs:
                 return None
             with zf.open(next(iter(csvs))) as c:
-                return pd.read_csv(c)
-    return pd.read_csv(f)
+                return pd.read_csv(c, low_memory=False)
+    return pd.read_csv(f, low_memory=False)
 
 
 def parse_bhav_master(files, syms):
+    """
+    Parses ALL uploaded NSE and BSE Bhavcopy files without dropping BSE when NSE is also present.
+    Keeps the latest 25 trading dates per symbol group.
+    """
     frames = []
-    for f in files[-25:]:
+    for f in files:
         try:
             df = read_bhav_file(f)
-            if df is None:
+            if df is None or df.empty:
                 continue
-            df.columns = df.columns.str.strip()
-            if "TckrSymb" not in df.columns or "FinInstrmTp" not in df.columns:
+            df = _normalize_bhav_columns(df)
+            req = {
+                "TckrSymb", "FinInstrmTp", "TradDt", "XpryDt",
+                "StrkPric", "OptnTp", "ClsPric", "OpnIntrst", "ChngInOpnIntrst",
+            }
+            if not req.issubset(set(df.columns)):
                 continue
+
+            df["TckrSymb"] = df["TckrSymb"].astype(str).str.strip().str.upper()
+            df["FinInstrmTp"] = df["FinInstrmTp"].astype(str).str.strip().str.upper()
+            df["OptnTp"] = df["OptnTp"].astype(str).str.strip().str.upper()
+
             sub = df[
-                (df["TckrSymb"].astype(str).str.strip().isin(syms))
-                & (df["FinInstrmTp"].astype(str).str.strip().isin(["IDO", "OPTIDX", "IO"]))
+                (df["TckrSymb"].isin([s.upper() for s in syms]))
+                & (df["FinInstrmTp"].isin(["IDO", "OPTIDX", "IO"]))
+                & (df["OptnTp"].isin(["CE", "PE"]))
             ].copy()
+
             if not sub.empty:
                 frames.append(sub)
         except Exception as e:
-            st.warning(f"Skipped {f.name}: {e}")
+            st.warning(f"Skipped {getattr(f, 'name', 'file')}: {e}")
+
     if not frames:
         return None
+
     master = pd.concat(frames, ignore_index=True)
-    master["TradDt"] = pd.to_datetime(master["TradDt"])
-    master["XpryDt"] = pd.to_datetime(master["XpryDt"])
-    master["OptnTp"] = master["OptnTp"].astype(str).str.strip()
+    master["TradDt"] = pd.to_datetime(master["TradDt"], format="mixed", dayfirst=True, errors="coerce")
+    master["XpryDt"] = pd.to_datetime(master["XpryDt"], format="mixed", dayfirst=True, errors="coerce")
+    master = master.dropna(subset=["TradDt", "XpryDt"])
+
+    for num_col in ["StrkPric", "ClsPric", "OpnIntrst", "ChngInOpnIntrst"]:
+        master[num_col] = pd.to_numeric(master[num_col], errors="coerce").fillna(0.0)
+
+    master = master.drop_duplicates(subset=["TradDt", "TckrSymb", "XpryDt", "StrkPric", "OptnTp"], keep="last")
+    recent_dates = sorted(master["TradDt"].unique())[-25:]
+    master = master[master["TradDt"].isin(recent_dates)].copy()
     return master
 
 
-def get_active_expiries(master, ref_dt, skip_expired):
-    exps = sorted(master[master["TradDt"] == ref_dt]["XpryDt"].unique())
-    if skip_expired:
-        active = [e for e in exps if e >= ref_dt]
-        return active if active else exps
-    return exps
-
-
+def compute_eod_surge_df(eod_df):
+    """
+    Unified EOD Surge calculation used across ALL dashboard tables so numbers always match.
+    """
+    df = eod_df.copy()
+    pos_chg = df[df["ChngInOpnIntrst"] > 0]["ChngInOpnIntrst"]
+    med_chg = pos_chg.median() if not pos_chg.empty else df["ChngInOpnIntrst"].abs().median()
+    denom = med_chg if (pd.notna(med_chg) and med_chg > 0) else 1.0
+    df["Surge_x"] = (df["ChngInOpnIntrst"] / denom).round(1)
+    return df
 def render_live_institutional(lc_df, lot_size):
     st.divider()
     st.subheader(f"🏦 Live Institutional Footprint (Lot Size: {lot_size})")
@@ -78,10 +160,18 @@ def render_live_institutional(lc_df, lot_size):
     w1, w2 = st.columns(2)
     with w1:
         st.caption("🧱 Institutional Writing Walls (+2,500 Lots Added)")
-        st.dataframe(inst_walls[["strike_price", "option_type", "ltp", "OI_Lots_Chg", "volume"]] if not inst_walls.empty else pd.DataFrame())
+        st.dataframe(
+            inst_walls[["strike_price", "option_type", "ltp", "OI_Lots_Chg", "volume"]]
+            if not inst_walls.empty
+            else pd.DataFrame()
+        )
     with w2:
         st.caption("🏃 Institutional Short Covering (-2,500 Lots Unwound)")
-        st.dataframe(inst_unwind[["strike_price", "option_type", "ltp", "OI_Lots_Chg", "volume"]] if not inst_unwind.empty else pd.DataFrame())
+        st.dataframe(
+            inst_unwind[["strike_price", "option_type", "ltp", "OI_Lots_Chg", "volume"]]
+            if not inst_unwind.empty
+            else pd.DataFrame()
+        )
 
 
 def render_participant_eod(part_file):
@@ -90,9 +180,9 @@ def render_participant_eod(part_file):
         p_df = pd.read_csv(part_file, skiprows=1)
         p_df.columns = p_df.columns.str.strip()
         p_df["Client Type"] = p_df["Client Type"].astype(str).str.strip()
-        fii = p_df[p_df["Client Type"] == "FII"].iloc
-        pro = p_df[p_df["Client Type"] == "Pro"].iloc
-        cli = p_df[p_df["Client Type"] == "Client"].iloc
+        fii = p_df[p_df["Client Type"] == "FII"].iloc[0]
+        pro = p_df[p_df["Client Type"] == "Pro"].iloc[0]
+        cli = p_df[p_df["Client Type"] == "Client"].iloc[0]
 
         f_long, f_short = float(fii["Future Index Long"]), float(fii["Future Index Short"])
         fii_pct = round((f_long / (f_long + f_short)) * 100, 1)
@@ -124,6 +214,7 @@ def render_bhavcopy_section(master, idx, live_price, skip_expired, part_file=Non
             format_func=lambda d: d.strftime("%d %b %Y") + (" (Latest)" if d == avail_dates[0] else " (Backtest)"),
         )
 
+    is_backtest = ref_dt != avail_dates[0]
     hist_upto_dt = master[master["TradDt"] <= ref_dt].copy()
     future_dates = sorted([d for d in avail_dates if d > ref_dt])
     next_dt = next(iter(future_dates)) if future_dates else None
@@ -143,7 +234,7 @@ def render_bhavcopy_section(master, idx, live_price, skip_expired, part_file=Non
         st.subheader(f"📈 {len(daily_oi)}-Day Rolling PCR History up to {ref_dt.strftime('%d %b')} ({idx})")
         st.line_chart(daily_oi["PCR"])
 
-    exps = get_active_expiries(hist_upto_dt, ref_dt, skip_expired)
+    exps = get_active_expiries(hist_upto_dt, ref_dt, skip_expired, is_backtest=is_backtest)
     chosen_exp = st.selectbox("Select Target Expiry", exps, format_func=lambda d: d.strftime("%d %b %Y"))
     exp_hist = hist_upto_dt[hist_upto_dt["XpryDt"] == chosen_exp].copy()
     ref_eod = exp_hist[exp_hist["TradDt"] == ref_dt]
@@ -154,14 +245,13 @@ def render_bhavcopy_section(master, idx, live_price, skip_expired, part_file=Non
         if not nxt_vals.empty:
             eval_price = float(next(iter(nxt_vals)))
 
-    med_chg = ref_eod["ChngInOpnIntrst"].abs().median()
-    eod_inst = ref_eod.copy()
-    eod_inst["OI_Surge_x"] = (eod_inst["ChngInOpnIntrst"].abs() / (med_chg if med_chg > 0 else 1)).round(1)
+    eod_inst = compute_eod_surge_df(ref_eod)
+    eod_inst["OI_Surge_x"] = eod_inst["Surge_x"]
     eod_inst["Role"] = eod_inst["ClsPric"].apply(lambda p: "🧱 Active Wall" if p >= 10.0 else "🛡️ Margin Hedge")
 
     spikes = eod_inst[eod_inst["OI_Surge_x"] >= 3.0].sort_values(by="OI_Surge_x", ascending=False)
     if not spikes.empty:
-        st.subheader(f"🏦 EOD Institutional Block OI Surges (>= 3.0x Median) — {ref_dt.strftime('%d %b')}")
+        st.subheader(f"🏦 EOD Institutional Block OI Surges (>= 3.0x Median) — {ref_dt.strftime('%d %b')} (Exp: {chosen_exp.strftime('%d %b')})")
         hide_penny_eod = st.checkbox(
             "Filter Out Penny Margin Hedges (ClsPric < ₹10.0)",
             value=True,
@@ -206,26 +296,8 @@ def render_bhavcopy_section(master, idx, live_price, skip_expired, part_file=Non
     with c2:
         st.subheader(f"Put (PE) {ref_dt.strftime('%d %b')} EOD OI & Pain (Exp: {chosen_exp.strftime('%d %b')})")
         st.dataframe(pe_sum.sort_values(by="EOD_OI", ascending=False).head(12))
-    
-def render_confluence_tab(master, ce_live, pe_live, idx, live_price, step, skip_expired, call_sq, put_sq):
-    st.subheader(f"🎯 Master Confluence Signal ({idx} @ {live_price})")
-    if master is None or ce_live.empty:
-        st.info("Connect **Fyers Live** in the sidebar AND load **Bhavcopy files** above to see the Combined Confluence verdict.")
-        return
 
-    latest_dt = master["TradDt"].max()
-    near_exp = next(iter(get_active_expiries(master, latest_dt, skip_expired)))
-    exp_df = master[master["XpryDt"] == near_exp]
-    latest_eod = exp_df[exp_df["TradDt"] == latest_dt]
 
-    ce_avg = exp_df[exp_df["OptnTp"] == "CE"].groupby("StrkPric")["ClsPric"].mean()
-    pe_avg = exp_df[exp_df["OptnTp"] == "PE"].groupby("StrkPric")["ClsPric"].mean()
-
-    uw_ce = [int(k) for k, prem in ce_avg.items() if live_price > (k + prem) and k in ce_live.index and ce_live.loc[k, "oich"] < 0]
-    uw_pe = [int(k) for k, prem in pe_avg.items() if live_price < (k - prem) and k in pe_live.index and pe_live.loc[k, "oich"] < 0]
-
-    atm = round(live_price / step) * step
-    k1, k2, k3 = st.columns(3)
 def render_multi_index_radar(index_config, client_id, token):
     from fyers_apiv3 import fyersModel
 
@@ -266,72 +338,20 @@ def render_multi_index_radar(index_config, client_id, token):
                     pe = df[df["option_type"] == "PE"].set_index("strike_price")
 
                     pcr = round(pe["oi"].sum() / ce["oi"].sum(), 2) if ce["oi"].sum() > 0 else 0
-                    pe_lots, ce_lots = int(pe["lots_chg"].sum()), int(ce["lots_chg"].sum())
-
-                    if pe_lots > ce_lots * 1.25:
-                        bias = f"🟢 Bullish ({pe_lots - ce_lots:+,} net lots)"
-                    elif ce_lots > pe_lots * 1.25:
-                        bias = f"🔴 Bearish ({ce_lots - pe_lots:+,} net lots)"
-                    else:
-                        bias = "🟡 Neutral / Straddle"
-
-                    trap_ce = ce[(ce["prev_oi"] > ce["prev_oi"].median()) & (ce.index < spot) & (ce["oich"] < 0)]
-                    trap_pe = pe[(pe["prev_oi"] > pe["prev_oi"].median()) & (pe.index > spot) & (pe["oich"] < 0)]
-
-                    atm = round(spot / cfg["step"]) * cfg["step"]
-                    if not trap_ce.empty:
-                        sig = f"🚀 CALL SQUEEZE ({trap_ce.index.tolist()[:2]})"
-                        strike = f"{int(atm - cfg['step'])} CE"
-                        squeeze_count += 1
-                    elif not trap_pe.empty and pcr < 0.85:
-                        sig = f"🔻 PUT SQUEEZE ({trap_pe.index.tolist()[:2]})"
-                        strike = f"{int(atm + cfg['step'])} PE"
-                        squeeze_count += 1
-                    else:
-                        sig, strike = "⚖️ Range-Bound", "—"
-
-                    rows.append({
-                        "Time Slot": chosen_slot,
-                        "Index": name,
-                        "Live Spot": spot,
-                        "PCR": pcr,
-                        "Institutional Footprint": bias,
-                        "Squeeze Signal": sig,
-                        "Best Strike": strike,
-                    })
-                except Exception:
-                    pass
-
-        if rows:
-            st.session_state["radar_snapshots"][chosen_slot] = (pd.DataFrame(rows), squeeze_count)
-            view_slot = chosen_slot
-
-    if view_slot in st.session_state["radar_snapshots"]:
-        snap_df, sq_cnt = st.session_state["radar_snapshots"][view_slot]
-        if sq_cnt >= 3:
-            st.success(f"🔥 SYNCHRONIZED MARKET BREAKOUT ({view_slot}): {sq_cnt} of {len(snap_df)} indices in active squeeze!")
-        st.dataframe(snap_df, use_container_width=True)
-
-        all_snaps = pd.concat([next(iter(v)) for v in st.session_state["radar_snapshots"].values()], ignore_index=True)
-        st.download_button(
-            "📥 Export All Saved Time-Slot Snapshots (CSV)",
-            data=all_snaps.to_csv(index=False).encode("utf-8"),
-            file_name=f"multi_index_snapshots_{datetime.date.today()}.csv",
-            mime="text/csv",
-        )
-        
-def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, skip_expired):
+def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, skip_expired, idx="INDEX"):
     if master is None or ce_live.empty:
         return
 
     latest_dt = master["TradDt"].max()
-    near_exp = next(iter(get_active_expiries(master, latest_dt, skip_expired)))
+    active_exps = get_active_expiries(master, latest_dt, skip_expired, is_backtest=False)
+    if not active_exps:
+        return
+    near_exp = active_exps[0]
     eod = master[(master["TradDt"] == latest_dt) & (master["XpryDt"] == near_exp)].copy()
     if eod.empty:
         return
 
-    med_chg = eod["ChngInOpnIntrst"].abs().median()
-    eod["Surge_x"] = (eod["ChngInOpnIntrst"].abs() / (med_chg if med_chg > 0 else 1)).round(1)
+    eod = compute_eod_surge_df(eod)
     blocks = eod[(eod["Surge_x"] >= 3.0) & (eod["ChngInOpnIntrst"] > 0)].sort_values(by="Surge_x", ascending=False)
     if blocks.empty:
         return
@@ -341,14 +361,14 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
 
     fc1, fc2 = st.columns(2)
     with fc1:
-        min_cls = st.number_input("Min EOD Closing Price (₹):", min_value=0.0, value=10.0, step=1.0, key="blocks_min_cls")
+        min_cls = st.number_input("Min EOD Closing Price (₹):", min_value=0.0, value=10.0, step=1.0, key=f"blocks_min_cls_{idx}")
     with fc2:
-        max_dist = st.number_input("Max Distance from Spot (pts):", min_value=100, value=600, step=50, key="blocks_max_dist")
+        max_dist = st.number_input("Max Distance from Spot (pts):", min_value=100, value=600, step=50, key=f"blocks_max_dist_{idx}")
 
     blocks = blocks[(blocks["ClsPric"] >= min_cls) & ((blocks["StrkPric"] - live_price).abs() <= max_dist)].copy()
 
-    trapped_rows = list()
-    ceiling_rows = list()
+    trapped_rows = []
+    ceiling_rows = []
     for _, r in blocks.iterrows():
         strike = float(r["StrkPric"])
         opt = str(r["OptnTp"]).strip()
@@ -387,7 +407,8 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
     with b2:
         st.caption("🚧 Active EOD Walls (Overhead Ceilings & Support Floors)")
         st.dataframe(pd.DataFrame(ceiling_rows) if ceiling_rows else pd.DataFrame(), hide_index=True, use_container_width=True)
-        
+
+
 def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, skip_expired, call_sq, put_sq):
     st.subheader(f"🎯 Master Confluence Signal ({idx} @ {live_price})")
     if master is None or ce_live.empty:
@@ -395,9 +416,12 @@ def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, sk
         return
 
     latest_dt = master["TradDt"].max()
-    near_exp = next(iter(get_active_expiries(master, latest_dt, skip_expired)))
+    active_exps = get_active_expiries(master, latest_dt, skip_expired, is_backtest=False)
+    if not active_exps:
+        return
+    near_exp = active_exps[0]
     exp_df = master[master["XpryDt"] == near_exp].copy()
-    latest_eod = exp_df[exp_df["TradDt"] == latest_dt].copy()
+    latest_eod = compute_eod_surge_df(exp_df[exp_df["TradDt"] == latest_dt].copy())
 
     ce_avg = exp_df[exp_df["OptnTp"] == "CE"].groupby("StrkPric")["ClsPric"].mean()
     pe_avg = exp_df[exp_df["OptnTp"] == "PE"].groupby("StrkPric")["ClsPric"].mean()
@@ -405,9 +429,6 @@ def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, sk
     uw_ce = [int(k) for k, prem in ce_avg.items() if live_price > (k + prem) and k in ce_live.index and ce_live.loc[k, "oich"] < 0]
     uw_pe = [int(k) for k, prem in pe_avg.items() if live_price < (k - prem) and k in pe_live.index and pe_live.loc[k, "oich"] < 0]
 
-    # Filter strictly for POSITIVE EOD OI additions (true writing walls, not unwinding) + ClsPric >= 10
-    med_chg = latest_eod["ChngInOpnIntrst"].abs().median()
-    latest_eod["Surge_x"] = (latest_eod["ChngInOpnIntrst"] / (med_chg if med_chg > 0 else 1)).round(1)
     active_walls = latest_eod[(latest_eod["Surge_x"] >= 3.0) & (latest_eod["ClsPric"] >= 10.0)].copy()
 
     pe_walls = active_walls[(active_walls["OptnTp"] == "PE") & (active_walls["StrkPric"] <= live_price)].sort_values(by="StrkPric", ascending=False)
@@ -448,7 +469,7 @@ def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, sk
             f"• **Iron Condor Setup:** Sell **{top_sup} PE** + Buy **{int(top_sup - 2 * step)} PE** | Sell **{top_res} CE** + Buy **{int(top_res + 2 * step)} CE**."
         )
 
-    merged_rows = list()
+    merged_rows = []
     focus_strikes = sorted([s for s in ce_live.index if abs(s - atm) <= 6 * step])
     for s in focus_strikes:
         c_eod_oi = int(latest_eod[(latest_eod["OptnTp"] == "CE") & (latest_eod["StrkPric"] == s)]["OpnIntrst"].sum())
@@ -471,9 +492,10 @@ def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, sk
 
     st.markdown(f"**📊 Combined EOD + Live Strike Matrix (Exp: {near_exp.strftime('%d %b')})**")
     st.dataframe(pd.DataFrame(merged_rows), hide_index=True, use_container_width=True)
+
+
 def render_smart_checklist(master, ce_live, pe_live, idx, live_price, step, skip_expired, part_file=None):
     with st.expander("📋 Smart Pre-Market & Live Execution Checklist (Auto-Populated)", expanded=True):
-        # Default placeholders before files are uploaded
         fii_status = "⏳ Upload Participant OI CSV in sidebar"
         sup_txt = "⏳ Upload Bhavcopy to detect PE floors"
         res_txt = "⏳ Upload Bhavcopy to detect CE ceilings"
@@ -481,7 +503,6 @@ def render_smart_checklist(master, ce_live, pe_live, idx, live_price, step, skip
         live_bias_txt = "⏳ Connect Fyers Live token in sidebar"
         strat_txt = "⏳ Waiting for both EOD + Live data"
 
-        # 1. Extract FII Positioning if Participant OI file is uploaded
         if part_file is not None:
             try:
                 part_file.seek(0)
@@ -494,73 +515,3 @@ def render_smart_checklist(master, ce_live, pe_live, idx, live_price, step, skip
                 fii_net = int(f_long - f_short)
                 tone = "🟢 Bullish" if fii_pct > 55 else ("🔴 Bearish" if fii_pct < 40 else "🟡 Neutral")
                 fii_status = f"**{fii_pct}% Long** ({fii_net:+,} net contracts) → {tone}"
-            except Exception:
-                fii_status = "⚠️ Could not parse Participant OI CSV"
-
-        # 2. Extract Top 2 Active Walls & Writer Breakevens from Bhavcopy
-        top_sup, top_res = None, None
-        if master is not None:
-            latest_dt = master["TradDt"].max()
-            near_exp = next(iter(get_active_expiries(master, latest_dt, skip_expired)))
-            eod = master[(master["TradDt"] == latest_dt) & (master["XpryDt"] == near_exp)].copy()
-
-            if not eod.empty:
-                med_chg = eod["ChngInOpnIntrst"].abs().median()
-                eod["Surge_x"] = (eod["ChngInOpnIntrst"] / (med_chg if med_chg > 0 else 1)).round(1)
-                walls = eod[(eod["Surge_x"] >= 3.0) & (eod["ClsPric"] >= 10.0)].copy()
-
-                pe_w = walls[(walls["OptnTp"] == "PE") & (walls["StrkPric"] <= live_price)].sort_values(by="Surge_x", ascending=False)
-                ce_w = walls[(walls["OptnTp"] == "CE") & (walls["StrkPric"] >= live_price)].sort_values(by="Surge_x", ascending=False)
-
-                if not pe_w.empty:
-                    sup_items = [f"**{int(r['StrkPric'])} PE** ({r['Surge_x']}x)" for _, r in pe_w.head(2).iterrows()]
-                    sup_txt = " | ".join(sup_items)
-                    top_sup = int(pe_w.sort_values(by="StrkPric", ascending=False)["StrkPric"].iloc[0])
-
-                if not ce_w.empty:
-                    res_items = [f"**{int(r['StrkPric'])} CE** ({r['Surge_x']}x)" for _, r in ce_w.head(2).iterrows()]
-                    res_txt = " | ".join(res_items)
-                    top_res = int(ce_w.sort_values(by="StrkPric", ascending=True)["StrkPric"].iloc[0])
-
-                # Nearest ATM Put & Call Writer Breakevens
-                atm = round(live_price / step) * step
-                pe_atm = eod[(eod["OptnTp"] == "PE") & (eod["StrkPric"] == atm)]
-                ce_atm = eod[(eod["OptnTp"] == "CE") & (eod["StrkPric"] == atm)]
-                pe_be = round(atm - float(pe_atm["ClsPric"].iloc[0]), 1) if not pe_atm.empty else "N/A"
-                ce_be = round(atm + float(ce_atm["ClsPric"].iloc[0]), 1) if not ce_atm.empty else "N/A"
-                be_txt = f"ATM ({int(atm)}) Put BE: **{pe_be}** | Call BE: **{ce_be}**"
-
-        # 3. Extract Live Intraday Flow & Auto-Suggest Strategy
-        if not ce_live.empty and not pe_live.empty:
-            pe_lots = int(pe_live["oich"].sum())
-            ce_lots = int(ce_live["oich"].sum())
-            if pe_lots > ce_lots * 1.25:
-                live_bias_txt = f"🟢 **Bullish Live Flow** (PE OI Chg: `{pe_lots:+,}` vs CE: `{ce_lots:+,}`)"
-                if top_sup:
-                    strat_txt = f"**Bull Put Spread:** Buy `{top_sup - 2*step} PE` + Sell `{top_sup} PE`"
-            elif ce_lots > pe_lots * 1.25:
-                live_bias_txt = f"🔴 **Bearish Live Flow** (CE OI Chg: `{ce_lots:+,}` vs PE: `{pe_lots:+,}`)"
-                if top_res:
-                    strat_txt = f"**Bear Call Spread:** Buy `{top_res + 2*step} CE` + Sell `{top_res} CE`"
-            else:
-                live_bias_txt = f"🟡 **Rangebound / Straddle Flow** (PE: `{pe_lots:+,}` vs CE: `{ce_lots:+,}`)"
-                if top_sup and top_res:
-                    strat_txt = f"**Iron Condor:** Buy `{top_sup - 2*step} PE` / Sell `{top_sup} PE` + Buy `{top_res + 2*step} CE` / Sell `{top_res} CE`"
-
-        # Render 2-Column Populated Checklist
-        c1, c2 = st.columns(2)
-        with c1:
-            st.markdown("**⏰ Phase 1: Pre-Market Prep (Auto-Populated)**")
-            st.checkbox(f"1. Bhavcopy Loaded: {'✅ Ready' if master is not None else '❌ Pending'}", value=(master is not None), key="sc_1")
-            st.markdown(f"• **FII Futures Bias:** {fii_status}")
-            st.markdown(f"• **Active Support Floors:** {sup_txt}")
-            st.markdown(f"• **Active Resistance Ceilings:** {res_txt}")
-            st.markdown(f"• **Hard Stop-Loss Lines:** {be_txt}")
-
-        with c2:
-            st.markdown("**⚡ Phase 2 & 3: Live Execution Plan (Auto-Populated)**")
-            st.checkbox(f"2. Fyers Live Connected: {'✅ Ready' if not ce_live.empty else '❌ Pending'}", value=(not ce_live.empty), key="sc_2")
-            st.markdown(f"• **Intraday Smart Flow:** {live_bias_txt}")
-            st.markdown(f"• **Suggested Setup:** {strat_txt}")
-            st.checkbox("3. Confirmed 9:30 AM opening range & executed BUY wings first", key="sc_3")
-            st.checkbox("4. Exit on 15-min close past Writer_BE or book at 65%–75% decay", key="sc_4")
