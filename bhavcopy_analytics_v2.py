@@ -338,7 +338,63 @@ def render_multi_index_radar(index_config, client_id, token):
                     pe = df[df["option_type"] == "PE"].set_index("strike_price")
 
                     pcr = round(pe["oi"].sum() / ce["oi"].sum(), 2) if ce["oi"].sum() > 0 else 0
+                    pe_lots, ce_lots = int(pe["lots_chg"].sum()), int(ce["lots_chg"].sum())
+
+                    if pe_lots > ce_lots * 1.25:
+                        bias = f"🟢 Bullish ({pe_lots - ce_lots:+,} net lots)"
+                    elif ce_lots > pe_lots * 1.25:
+                        bias = f"🔴 Bearish ({ce_lots - pe_lots:+,} net lots)"
+                    else:
+                        bias = "🟡 Neutral / Straddle"
+
+                    trap_ce = ce[(ce["prev_oi"] > ce["prev_oi"].median()) & (ce.index < spot) & (ce["oich"] < 0)]
+                    trap_pe = pe[(pe["prev_oi"] > pe["prev_oi"].median()) & (pe.index > spot) & (pe["oich"] < 0)]
+
+                    atm = round(spot / cfg["step"]) * cfg["step"]
+                    if not trap_ce.empty:
+                        sig = f"🚀 CALL SQUEEZE ({trap_ce.index.tolist()[:2]})"
+                        strike = f"{int(atm - cfg['step'])} CE"
+                        squeeze_count += 1
+                    elif not trap_pe.empty and pcr < 0.85:
+                        sig = f"🔻 PUT SQUEEZE ({trap_pe.index.tolist()[:2]})"
+                        strike = f"{int(atm + cfg['step'])} PE"
+                        squeeze_count += 1
+                    else:
+                        sig, strike = "⚖️ Range-Bound", "—"
+
+                    rows.append({
+                        "Time Slot": chosen_slot,
+                        "Index": name,
+                        "Live Spot": spot,
+                        "PCR": pcr,
+                        "Institutional Footprint": bias,
+                        "Squeeze Signal": sig,
+                        "Best Strike": strike,
+                    })
+                except Exception:
+                    pass
+
+        if rows:
+            st.session_state["radar_snapshots"][chosen_slot] = (pd.DataFrame(rows), squeeze_count)
+            view_slot = chosen_slot
+
+    if view_slot in st.session_state["radar_snapshots"]:
+        snap_df, sq_cnt = st.session_state["radar_snapshots"][view_slot]
+        if sq_cnt >= 3:
+            st.success(f"🔥 SYNCHRONIZED MARKET BREAKOUT ({view_slot}): {sq_cnt} of {len(snap_df)} indices in active squeeze!")
+        st.dataframe(snap_df, use_container_width=True)
+
+        all_snaps = pd.concat([next(iter(v)) for v in st.session_state["radar_snapshots"].values()], ignore_index=True)
+        st.download_button(
+            "📥 Export All Saved Time-Slot Snapshots (CSV)",
+            data=all_snaps.to_csv(index=False).encode("utf-8"),
+            file_name=f"multi_index_snapshots_{datetime.date.today()}.csv",
+            mime="text/csv",
+        )
+
+
 def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, skip_expired, idx="INDEX"):
+
     if master is None or ce_live.empty:
         return
 
