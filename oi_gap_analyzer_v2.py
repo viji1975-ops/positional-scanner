@@ -1,14 +1,17 @@
+import datetime
 import glob
 import io
 import os
 import urllib.parse
 import numpy as np
 import pandas as pd
+import pytz
 import streamlit as st
 from bhavcopy_analytics_v2 import (
+    compute_eod_surge_df,
+    get_active_expiries,
     parse_bhav_master,
     render_bhavcopy_section,
-    render_confluence_tab,
     render_confluence_tab_v2,
     render_eod_vs_live_blocks,
     render_live_institutional,
@@ -31,6 +34,8 @@ INDEX_CONFIG = {
 
 if "fyers_token" not in st.session_state:
     st.session_state["fyers_token"] = ""
+if "bhav_store" not in st.session_state:
+    st.session_state["bhav_store"] = {}
 
 st.sidebar.header("1. Index & Broker Settings")
 idx = st.sidebar.selectbox("Select Index", list(INDEX_CONFIG.keys()))
@@ -73,6 +78,7 @@ token = st.sidebar.text_input("Fyers Access Token (Daily JWT)", value=st.session
 manual_spot = st.sidebar.number_input("Simulated / Fallback Spot Price", value=cfg["spot"], step=float(step))
 skip_expired = st.sidebar.checkbox("Auto-Skip Expired Contracts (Bhavcopy)", value=True)
 
+
 def get_fyers_live_chain(cid, tok, sym):
     from fyers_apiv3 import fyersModel
     fyers = fyersModel.FyersModel(client_id=cid.strip(), token=tok.strip(), is_async=False)
@@ -81,6 +87,7 @@ def get_fyers_live_chain(cid, tok, sym):
     oc_res = fyers.optionchain(data={"symbol": sym, "strikecount": 12, "timestamp": ""})
     chain_rows = oc_res.get("data", {}).get("optionsChain", []) if oc_res.get("s") == "ok" else []
     return spot, chain_rows
+
 
 live_price, live_chain = manual_spot, []
 if use_fyers and client_id and token:
@@ -91,24 +98,54 @@ if use_fyers and client_id and token:
             st.sidebar.success(f"Live {idx}: {live_price}")
     except Exception as e:
         st.sidebar.error(f"Fyers Live Error: {e}")
+
 if use_fyers and client_id and token:
     with st.expander("📡 Multi-Index Squeeze & Institutional Radar (With Time-Slot Snapshots)", expanded=True):
         render_multi_index_radar(INDEX_CONFIG, client_id, token)
 
-with st.expander("📁 EOD Data Loader (20–25 Bhavcopy Files + Optional Participant OI CSV)", expanded=True):
+with st.expander("📁 EOD Data Loader (NSE + BSE Bhavcopy Files + Optional Participant OI CSV)", expanded=True):
     col_a, col_b = st.columns([2, 1])
     with col_a:
         mode = st.radio("Bhavcopy Source", ["Upload Files Manually", "Auto-Load from GitHub Folder (./bhavcopy_data)"], horizontal=True)
-        files = []
         if mode == "Upload Files Manually":
-            uploaded = st.file_uploader("Select 20–25 NSE (.zip) or BSE (.csv) Bhavcopies", type=["zip", "csv"], accept_multiple_files=True)
-            if uploaded:
-                files = uploaded
+            u_col1, u_col2 = st.columns(2)
+            with u_col1:
+                nse_uploaded = st.file_uploader(
+                    "1. Upload NSE Bhavcopies (.zip / .csv)",
+                    type=["zip", "csv"],
+                    accept_multiple_files=True,
+                    key="nse_uploader",
+                )
+            with u_col2:
+                bse_uploaded = st.file_uploader(
+                    "2. Upload BSE Bhavcopies (.csv / .zip)",
+                    type=["zip", "csv"],
+                    accept_multiple_files=True,
+                    key="bse_uploader",
+                )
+
+            for f in (nse_uploaded or []) + (bse_uploaded or []):
+                f.seek(0)
+                st.session_state["bhav_store"][f.name] = f.read()
+
+            if st.session_state["bhav_store"]:
+                c_stat, c_clr = st.columns([3, 1])
+                c_stat.success(f"📦 **{len(st.session_state['bhav_store'])}** total NSE/BSE file(s) loaded in session memory.")
+                if c_clr.button("🗑️ Clear Stored Files", use_container_width=True):
+                    st.session_state["bhav_store"] = {}
+                    st.rerun()
+
+            files = []
+            for fname, raw_bytes in st.session_state["bhav_store"].items():
+                buf = io.BytesIO(raw_bytes)
+                buf.name = fname
+                files.append(buf)
         else:
+            files = []
             paths = sorted(glob.glob("bhavcopy_data/*.zip") + glob.glob("bhavcopy_data/*.csv"))
             if paths:
-                st.success(f"Loaded {len(paths[-25:])} file(s) from ./bhavcopy_data/")
-                for p in paths[-25:]:
+                st.success(f"Loaded {len(paths)} file(s) from ./bhavcopy_data/")
+                for p in paths:
                     with open(p, "rb") as fp:
                         buf = io.BytesIO(fp.read())
                         buf.name = os.path.basename(p)
@@ -136,9 +173,8 @@ render_smart_checklist(
     live_price,
     step,
     skip_expired,
-    part_file=part_file if "part_file" in globals() else None,
+    part_file=part_csv,
 )
-
 with tab_live:
     if live_chain:
         lc_df = pd.DataFrame(live_chain)
@@ -168,17 +204,13 @@ with tab_live:
             st.error(f"🔻 LIVE PUT SQUEEZE ({idx}): Unwinding confirmed at {trapped_pe.index.tolist()[:4]}. Best Strike: **{int(atm + step)} PE**")
         if not call_sq and not put_sq:
             st.info(f"No confirmed live squeeze. Resistance: **{int(res_wall)} CE** | Support: **{int(sup_wall)} PE**")
-    
+
         # ==============================================================================
         # ⏰ 9:30 AM OPENING SNAPSHOT RECORDER & HISTORICAL EOD REPLAY BACKTESTER
         # ==============================================================================
-        from datetime import datetime
-        import pytz
-
-        ist_now = datetime.now(pytz.timezone("Asia/Kolkata"))
+        ist_now = datetime.datetime.now(pytz.timezone("Asia/Kolkata"))
         snap_key = f"snap_0930_{idx}_{ist_now.strftime('%Y%m%d')}"
 
-        # 1. Auto-capture real 9:30 AM snapshot during live market hours (9:29 - 9:32 AM IST)
         if ist_now.hour == 9 and 29 <= ist_now.minute <= 32 and snap_key not in st.session_state:
             st.session_state[snap_key] = {
                 "time": ist_now.strftime("%H:%M:%S IST"),
@@ -191,7 +223,6 @@ with tab_live:
         with st.expander("⏰ 9:30 AM Opening Snapshot Recorder & Historical Day Backtester", expanded=False):
             tab_sim_live, tab_backtest_eod = st.tabs(["🧪 Live 9:30 AM Recorder & Spot Simulator", "⏪ Backtest Previous EOD Days"])
 
-            # --- SUB-TAB 1: LIVE 9:30 AM RECORDER & SPOT SIMULATOR ---
             with tab_sim_live:
                 sim_c1, sim_c2 = st.columns(2)
                 with sim_c1:
@@ -220,84 +251,62 @@ with tab_live:
                     atm = round(live_price / step) * step
                     st.warning(f"🧪 **SIMULATION ACTIVE:** Engines below are now evaluating as if 9:30 AM Spot was **{live_price}** (ATM: **{int(atm)}**).")
 
-            # --- SUB-TAB 2: BACKTEST ANY PREVIOUS DAY FROM UPLOADED EOD BHAVCOPIES ---
             with tab_backtest_eod:
                 if eod_master is not None:
                     bt_df = eod_master.copy()
-                    def _bt_pick(cols):
-                        for c in cols:
-                            if c in bt_df.columns:
-                                return c
-                        return None
+                    avail_dates = sorted(bt_df["TradDt"].dropna().unique())
 
-                    b_dt = _bt_pick(["date", "TradDt", "TIMESTAMP"])
-                    b_sym = _bt_pick(["symbol", "TckrSymb", "SYMBOL"])
-                    b_exp = _bt_pick(["expiry", "Expiry", "XpryDt", "EXPIRY_DT"])
-                    b_opt = _bt_pick(["opt_type", "OptnTp", "OPTION_TYP"])
-                    b_strk = _bt_pick(["strike", "StrkPric", "STRIKE_PR"])
-                    b_chg = _bt_pick(["oi_chg", "ChngInOpnIntrst", "CHG_IN_OI"])
-                    b_cls = _bt_pick(["close", "ClsPric", "CLOSE"])
+                    if len(avail_dates) >= 2:
+                        date_labels = [pd.Timestamp(d).strftime("%d %b %Y") for d in avail_dates[:-1]]
+                        sel_label = st.selectbox("Select EOD Signal Date (Pre-Market Baseline):", options=date_labels, index=len(date_labels) - 1, key=f"bt_dt_{idx}")
+                        sig_dt = avail_dates[date_labels.index(sel_label)]
+                        next_dt = avail_dates[date_labels.index(sel_label) + 1]
 
-                    if all([b_dt, b_opt, b_strk, b_chg, b_cls]):
-                        if b_sym:
-                            bt_df = bt_df[bt_df[b_sym].isin(INDEX_CFG[idx]["syms"] if "INDEX_CFG" in globals() else [idx])]
-                        bt_df[b_dt] = pd.to_datetime(bt_df[b_dt], errors="coerce")
-                        avail_dates = sorted(bt_df[b_dt].dropna().unique())
+                        bt_930_spot = st.number_input(
+                            f"Enter {pd.Timestamp(next_dt).strftime('%d %b')} Morning (9:30 AM) Spot Price to Test:",
+                            value=float(live_price),
+                            step=float(step),
+                            key=f"bt_spot_{idx}",
+                        )
 
-                        if len(avail_dates) >= 2:
-                            date_labels = [pd.Timestamp(d).strftime("%d %b %Y") for d in avail_dates[:-1]]
-                            sel_label = st.selectbox("Select EOD Signal Date (Pre-Market Baseline):", options=date_labels, index=len(date_labels) - 1, key=f"bt_dt_{idx}")
-                            sig_dt = avail_dates[date_labels.index(sel_label)]
-                            next_dt = avail_dates[date_labels.index(sel_label) + 1]
+                        day_eod = bt_df[bt_df["TradDt"] == sig_dt].copy()
+                        next_eod = bt_df[bt_df["TradDt"] == next_dt].copy()
+                        bt_exps = get_active_expiries(bt_df, sig_dt, skip_expired=True, is_backtest=True)
+                        if bt_exps:
+                            near_e = bt_exps[0]
+                            day_eod = day_eod[day_eod["XpryDt"] == near_e]
+                            next_eod = next_eod[next_eod["XpryDt"] == near_e]
 
-                            bt_930_spot = st.number_input(
-                                f"Enter {pd.Timestamp(next_dt).strftime('%d %b')} Morning (9:30 AM) Spot Price to Test:",
-                                value=float(live_price),
-                                step=float(step),
-                                key=f"bt_spot_{idx}",
-                            )
+                        day_eod = compute_eod_surge_df(day_eod)
+                        pos_eod = day_eod[day_eod["ChngInOpnIntrst"] > 0].copy()
+                        top_bt = pos_eod[pos_eod["Surge_x"] >= 3.0].sort_values("Surge_x", ascending=False).head(10)
 
-                            # Filter EOD blocks from selected signal date & next day's actual EOD outcome
-                            day_eod = bt_df[bt_df[b_dt] == sig_dt].copy()
-                            next_eod = bt_df[bt_df[b_dt] == next_dt].copy()
-                            if b_exp:
-                                day_eod[b_exp] = pd.to_datetime(day_eod[b_exp], errors="coerce")
-                                near_e = day_eod[day_eod[b_exp] >= sig_dt][b_exp].min()
-                                day_eod = day_eod[day_eod[b_exp] == near_e]
-                                next_eod[b_exp] = pd.to_datetime(next_eod[b_exp], errors="coerce")
-                                next_eod = next_eod[next_eod[b_exp] == near_e]
+                        bt_rows = []
+                        for _, r in top_bt.iterrows():
+                            o_t = str(r["OptnTp"]).strip()
+                            s_p = float(r["StrkPric"])
+                            e_cls = float(r["ClsPric"])
+                            nxt_match = next_eod[(next_eod["OptnTp"] == o_t) & (next_eod["StrkPric"] == s_p)]
+                            nxt_chg_lots = int(round(nxt_match["ChngInOpnIntrst"].iloc[0] / lot_size)) if not nxt_match.empty else 0
+                            nxt_cls = float(nxt_match["ClsPric"].iloc[0]) if not nxt_match.empty else e_cls
 
-                            pos_eod = day_eod[day_eod[b_chg] > 0].copy()
-                            med_e = pos_eod[b_chg].median() if not pos_eod.empty else 1
-                            pos_eod["Surge"] = (pos_eod[b_chg] / max(med_e, 1)).round(1)
-                            top_bt = pos_eod[pos_eod["Surge"] >= 3.0].sort_values("Surge", ascending=False).head(10)
-
-                            bt_rows = []
-                            for _, r in top_bt.iterrows():
-                                o_t = str(r[b_opt]).strip()
-                                s_p = float(r[b_strk])
-                                e_cls = float(r[b_cls])
-                                nxt_match = next_eod[(next_eod[b_opt] == o_t) & (next_eod[b_strk] == s_p)]
-                                nxt_chg_lots = int(round(nxt_match[b_chg].iloc[0] / lot_size)) if not nxt_match.empty else 0
-                                nxt_cls = float(nxt_match[b_cls].iloc[0]) if not nxt_match.empty else e_cls
-
-                                is_trapped = (o_t == "PE" and bt_930_spot < s_p) or (o_t == "CE" and bt_930_spot > s_p)
-                                status_930 = "🔥 TRAPPED AT 9:30 AM" if is_trapped else ("🔻 BREAKING DOWN" if nxt_chg_lots <= -3000 else ("🛡️ DEFENDING" if nxt_chg_lots >= 3000 else "⚪ NEUTRAL"))
-                                bt_rows.append({
-                                    "Strike": f"{int(s_p)} {o_t}",
-                                    "EOD Surge": f"{r['Surge']}x",
-                                    "Blue Line (Prev Cls)": e_cls,
-                                    "Status at 9:30 AM Spot": status_930,
-                                    "Actual Day Lots Chg": f"{nxt_chg_lots:+,}",
-                                    "Actual Day End Cls": nxt_cls,
-                                })
-                            st.caption(f"Backtest Replay: **{pd.Timestamp(sig_dt).strftime('%d %b')} EOD Signals** tested against **{pd.Timestamp(next_dt).strftime('%d %b')}** (9:30 AM Spot: **{bt_930_spot}**)")
-                            st.dataframe(pd.DataFrame(bt_rows), hide_index=True, use_container_width=True)
-                        else:
-                            st.info("Upload at least 2 days of EOD Bhavcopy files to unlock multi-day historical backtesting.")
+                            is_trapped = (o_t == "PE" and bt_930_spot < s_p) or (o_t == "CE" and bt_930_spot > s_p)
+                            status_930 = "🔥 TRAPPED AT 9:30 AM" if is_trapped else ("🔻 BREAKING DOWN" if nxt_chg_lots <= -3000 else ("🛡️ DEFENDING" if nxt_chg_lots >= 3000 else "⚪ NEUTRAL"))
+                            bt_rows.append({
+                                "Strike": f"{int(s_p)} {o_t}",
+                                "EOD Surge": f"{r['Surge_x']}x",
+                                "Blue Line (Prev Cls)": e_cls,
+                                "Status at 9:30 AM Spot": status_930,
+                                "Actual Day Lots Chg": f"{nxt_chg_lots:+,}",
+                                "Actual Day End Cls": nxt_cls,
+                            })
+                        st.caption(f"Backtest Replay: **{pd.Timestamp(sig_dt).strftime('%d %b')} EOD Signals** tested against **{pd.Timestamp(next_dt).strftime('%d %b')}** (9:30 AM Spot: **{bt_930_spot}**)")
+                        st.dataframe(pd.DataFrame(bt_rows), hide_index=True, use_container_width=True)
+                    else:
+                        st.info("Upload at least 2 days of EOD Bhavcopy files to unlock multi-day historical backtesting.")
                 else:
                     st.info("Upload EOD Bhavcopy files above to backtest previous trading days.")
-        
+
         # ==============================================================================
         # ⚡ AUTOMATED 10-SECOND ATM BREAKOUT & INTRADAY DIRECTION ENGINE
         # ==============================================================================
@@ -311,127 +320,22 @@ with tab_live:
             atm_pe_ltp = float(pe_live.loc[atm, "ltp"])
             atm_straddle_ltp = round(atm_ce_ltp + atm_pe_ltp, 2)
 
-            # Track straddle expansion/decay vs previous refresh in session_state
             straddle_key = f"prev_straddle_{idx}_{int(atm)}"
             prev_straddle = st.session_state.get(straddle_key, atm_straddle_ltp)
             straddle_diff = round(atm_straddle_ltp - prev_straddle, 2)
             st.session_state[straddle_key] = atm_straddle_ltp
 
-            # 100-Point Gates (2 steps above and 2 steps below ATM)
             up_gate = atm + (2 * step)
             dn_gate = atm - (2 * step)
             up_gate_oich = int(ce_live.loc[up_gate, "oich"]) if up_gate in ce_live.index else 0
             dn_gate_oich = int(pe_live.loc[dn_gate, "oich"]) if dn_gate in pe_live.index else 0
 
-            # Step 1: Determine Instant Verdict from ATM Call vs Put oich
             if atm_ce_oich < 0 and atm_pe_oich > 0:
                 verdict = "🚀 BULLISH BREAKOUT"
                 action = f"Enter **{int(atm - step)} / {int(atm)} CE**; target **{int(up_gate)}–{int(up_gate + 2*step)}**."
                 box_fn = st.success
             elif atm_pe_oich < 0 and atm_ce_oich > 0:
                 verdict = "🔻 BEARISH BREAKDOWN"
-                action = f"Enter **{int(atm + step)} / {int(atm)} PE**; target **{int(dn_gate)}–{int(dn_gate - 3*step)}**."
-                box_fn = st.error
-            elif atm_ce_oich > 0 and atm_pe_oich > 0:
-                verdict = "⚖️ STRADDLE PIN (CHOPPY / RANGE-BOUND)"
-                action = f"**Do Not Buy Options**; market is pinned around **{int(atm)}**."
-                box_fn = st.warning
-            else:
-                verdict = "⏳ LOW CONVICTION / ROLL-OVER"
-                action = "Both sides unwinding — wait 15 minutes for fresh institutional positioning."
-                box_fn = st.info
-
-            # Step 2: Straddle LTP Expansion vs Decay Check
-            if straddle_diff > 0:
-                straddle_note = f"📈 Straddle Expanding (+₹{straddle_diff}) → True Momentum"
-            elif straddle_diff < 0:
-                straddle_note = f"📉 Straddle Shrinking (₹{straddle_diff}) → Writers Winning Theta"
-            else:
-                straddle_note = f"⏸️ Straddle Flat (₹{atm_straddle_ltp}) → Baseline Captured"
-            # Step 3: Next Gate & Institutional Call/Put Wall Unwinding Alert
-            up_gate_lots = round(up_gate_oich / lot_size)
-            dn_gate_lots = round(dn_gate_oich / lot_size)
-
-            # Track peak Call/Put gate lots in session_state to detect sudden unwinding
-            peak_ce_key = f"peak_ce_lots_{idx}_{int(up_gate)}"
-            peak_pe_key = f"peak_pe_lots_{idx}_{int(dn_gate)}"
-            prev_peak_ce = st.session_state.get(peak_ce_key, up_gate_lots)
-            prev_peak_pe = st.session_state.get(peak_pe_key, dn_gate_lots)
-
-            st.session_state[peak_ce_key] = max(prev_peak_ce, up_gate_lots)
-            st.session_state[peak_pe_key] = max(prev_peak_pe, dn_gate_lots)
-
-            ce_unwind_drop = up_gate_lots - st.session_state[peak_ce_key]
-            pe_unwind_drop = dn_gate_lots - st.session_state[peak_pe_key]
-
-            alert_msgs = []
-            if ce_unwind_drop <= -3000 or up_gate_lots <= -3000:
-                alert_msgs.append(f"🚨 **CALL WALL UNWINDING ALERT:** `{int(up_gate)} CE` dropped `{ce_unwind_drop:+,} lots` — Exit Put trades immediately!")
-            if pe_unwind_drop <= -3000 or dn_gate_lots <= -3000:
-                alert_msgs.append(f"🚨 **PUT WALL UNWINDING ALERT:** `{int(dn_gate)} PE` dropped `{pe_unwind_drop:+,} lots` — Support breaking, exit Call trades!")
-
-            gate_note = (
-                f"**{int(up_gate)} CE Gate:** {up_gate_lots:+,} lots ({'Unwinding/Open' if up_gate_lots <= 0 else 'Resistance Wall'}) | "
-                f"**{int(dn_gate)} PE Gate:** {dn_gate_lots:+,} lots ({'Weakening/Open' if dn_gate_lots <= 0 else 'Support Wall'})"
-            )
-
-            # Display Metrics & Action Card
-            k1, k2, k3, k4 = st.columns(4)
-            k1.metric(f"ATM {int(atm)} CE Lots", f"{round(atm_ce_oich / lot_size):+,}", delta="Trapped" if atm_ce_oich < 0 else "Writing", delta_color="inverse")
-            k2.metric(f"ATM {int(atm)} PE Lots", f"{round(atm_pe_oich / lot_size):+,}", delta="Trapped" if atm_pe_oich < 0 else "Writing", delta_color="normal")
-            k3.metric(f"ATM Straddle LTP", f"₹{atm_straddle_ltp}", delta=f"{straddle_diff:+.2f}")
-            k4.metric("Active Battleground", f"{int(dn_gate)} – {int(up_gate)}")
-
-            box_fn(f"**{verdict}** — {action}\n\n• **LTP Rule:** {straddle_note}\n• **Gate Check:** {gate_note}")
-
-            for msg in alert_msgs:
-                st.toast(msg, icon="🚨")
-                st.error(msg)
-            
-            # Step 4: Interactive Strike Range Selector + Automated Battleground Table
-            range_map = {
-                "⚡ Tight Scalping (±2 Strikes / ±100 pts)": 2,
-                "🎯 Standard Intraday (±4 Strikes / ±200 pts)": 4,
-                "🔭 Wider Positional (±6 Strikes / ±300 pts)": 6,
-            }
-            view_mode = st.radio(
-                "Select Battleground Strike Range:",
-                options=list(range_map.keys()),
-                index=1,
-                horizontal=True,
-                key=f"atm_range_{idx}",
-            )
-            span = range_map[view_mode]
-
-            battle_strikes = [s for s in ce_live.index if (atm - span * step) <= s <= (atm + span * step)]
-            diag_rows = []
-            for s in sorted(battle_strikes):
-                c_oich = int(ce_live.loc[s, "oich"])
-                p_oich = int(pe_live.loc[s, "oich"]) if s in pe_live.index else 0
-                c_ltp = float(ce_live.loc[s, "ltp"])
-                p_ltp = float(pe_live.loc[s, "ltp"]) if s in pe_live.index else 0.0
-
-                if p_oich > 0 and c_oich <= 0:
-                    sig = "🟢 Bullish Support / CE Unwinding"
-                elif c_oich > 0 and p_oich <= 0:
-                    sig = "🔴 Bearish Resistance / PE Unwinding"
-                elif c_oich > 0 and p_oich > 0:
-                    sig = "🟡 Straddle Writing (Pin Zone)"
-                else:
-                    sig = "⚪ Dual Unwinding"
-
-                diag_rows.append({
-                    "Strike": int(s),
-                    "Zone": "📍 ATM" if s == atm else ("🛡️ Support Side" if s < atm else "🧱 Resistance Side"),
-                    "CE LTP": c_ltp,
-                    "CE oich": c_oich,
-                    "PE LTP": p_ltp,
-                    "PE oich": p_oich,
-                    "Automated Market Signal": sig,
-                })
-            st.dataframe(pd.DataFrame(diag_rows), hide_index=True, use_container_width=True)
-            
-        # Original Call & Put Option Chain Tables (Auto-centered around ATM ± 6 strikes)
         c1, c2 = st.columns(2)
         cols = [c for c in ["ltp", "prev_eod_oi", "oi", "oich", "volume"] if c in lc_df.columns]
         ce_view = ce_live[(ce_live.index >= atm - 6 * step) & (ce_live.index <= atm + 6 * step)]
@@ -444,89 +348,56 @@ with tab_live:
             st.dataframe(pe_view[cols].sort_index())
 
         render_live_institutional(lc_df, lot_size)
-        render_eod_vs_live_blocks(eod_master, ce_live, pe_live, live_price, lot_size, skip_expired)
+        render_eod_vs_live_blocks(eod_master, ce_live, pe_live, live_price, lot_size, skip_expired, idx=idx)
+
         # ==============================================================================
-        # 🧠 AUTOMATED EOD BLOCKS VS. LIVE MARKET ACTION ENGINE (WITH PENNY & DISTANCE FILTER)
+        # 🧠 AUTOMATED EOD BLOCKS VS. LIVE MARKET ACTION ENGINE (UNIFIED EXPIRY & SURGE)
         # ==============================================================================
         if eod_master is not None and not lc_df.empty:
-            st.divider()
-            st.subheader(f"🧠 Automated EOD vs. Live Institutional Action Plan ({idx})")
-
-            # Interactive Filter Controls for Active Walls vs. Penny Hedges
-            f_col1, f_col2, f_col3 = st.columns(3)
-            with f_col1:
-                min_eod_cls = st.number_input(
-                    "Min EOD Option Price (₹) — Filters Penny Hedges:",
-                    min_value=0.0,
-                    value=10.0,
-                    step=1.0,
-                    key=f"min_cls_{idx}",
-                )
-            with f_col2:
-                max_spot_dist = st.number_input(
-                    "Max Strike Distance from Live Spot (pts):",
-                    min_value=100,
-                    value=600,
-                    step=50,
-                    key=f"max_dist_{idx}",
-                )
-            with f_col3:
-                show_hedges = st.checkbox(
-                    "Include Deep OTM Hedge Legs in Cheat Sheet",
-                    value=False,
-                    key=f"show_hedges_{idx}",
+            latest_dt = eod_master["TradDt"].max()
+            active_exps = get_active_expiries(eod_master, latest_dt, skip_expired, is_backtest=False)
+            if active_exps:
+                near_exp = active_exps[0]
+                st.divider()
+                st.subheader(
+                    f"🧠 Automated EOD vs. Live Institutional Action Plan ({idx} | "
+                    f"{latest_dt.strftime('%d %b')} EOD → Exp: {near_exp.strftime('%d %b')})"
                 )
 
-            df_blk = eod_master.copy()
-
-            # Auto-detect EOD column names safely
-            def _pick(cols):
-                for c in cols:
-                    if c in df_blk.columns:
-                        return c
-                return None
-
-            c_sym = _pick(["symbol", "TckrSymb", "SYMBOL"])
-            c_exp = _pick(["expiry", "Expiry", "XpryDt", "EXPIRY_DT"])
-            c_opt = _pick(["opt_type", "OptnTp", "OPTION_TYP"])
-            c_strk = _pick(["strike", "StrkPric", "STRIKE_PR"])
-            c_chg = _pick(["oi_chg", "ChngInOpnIntrst", "CHG_IN_OI"])
-            c_cls = _pick(["close", "ClsPric", "CLOSE", "SettlePric"])
-
-            if all([c_opt, c_strk, c_chg]):
-                if c_sym:
-                    syms_list = INDEX_CONFIG[idx]["syms"] if "INDEX_CONFIG" in globals() else [idx]
-                    df_blk = df_blk[df_blk[c_sym].isin(syms_list)]
-                if c_exp:
-                    df_blk[c_exp] = pd.to_datetime(df_blk[c_exp], errors="coerce")
-                    if skip_expired:
-                        df_blk = df_blk[df_blk[c_exp] >= pd.Timestamp.today().normalize()]
-                    exps = sorted(df_blk[c_exp].dropna().unique())
-                    if exps:
-                        latest_dt = df_blk[c_exp].min()
-                        df_blk = df_blk[df_blk[c_exp] == latest_dt]
-
-                # Filter to latest EOD date if multi-day file is loaded
-                c_dt = _pick(["date", "TradDt", "TIMESTAMP"])
-                if c_dt:
-                    df_blk[c_dt] = pd.to_datetime(df_blk[c_dt], errors="coerce")
-                    df_blk = df_blk[df_blk[c_dt] == df_blk[c_dt].max()]
-
-                # Calculate EOD Surge (>= 3.0x median positive OI addition)
-                pos_blk = df_blk[df_blk[c_chg] > 0].copy()
-                med_chg = pos_blk[c_chg].median() if not pos_blk.empty else 1
-                pos_blk["EOD_Surge"] = (pos_blk[c_chg] / max(med_chg, 1)).round(1)
-
-                # Tag Active Wall vs. Penny Margin Hedge
-                if c_cls:
-                    pos_blk["Is_Active_Wall"] = (
-                        (pos_blk[c_cls] >= min_eod_cls)
-                        & ((pos_blk[c_strk] - live_price).abs() <= max_spot_dist)
+                f_col1, f_col2, f_col3 = st.columns(3)
+                with f_col1:
+                    min_eod_cls = st.number_input(
+                        "Min EOD Option Price (₹) — Filters Penny Hedges:",
+                        min_value=0.0,
+                        value=10.0,
+                        step=1.0,
+                        key=f"min_cls_{idx}",
                     )
-                else:
-                    pos_blk["Is_Active_Wall"] = (pos_blk[c_strk] - live_price).abs() <= max_spot_dist
+                with f_col2:
+                    max_spot_dist = st.number_input(
+                        "Max Strike Distance from Live Spot (pts):",
+                        min_value=100,
+                        value=600,
+                        step=50,
+                        key=f"max_dist_{idx}",
+                    )
+                with f_col3:
+                    show_hedges = st.checkbox(
+                        "Include Deep OTM Hedge Legs in Cheat Sheet",
+                        value=False,
+                        key=f"show_hedges_{idx}",
+                    )
 
-                # Filter out penny hedges unless user explicitly checks "Include Deep OTM Hedge Legs"
+                df_blk = eod_master[(eod_master["TradDt"] == latest_dt) & (eod_master["XpryDt"] == near_exp)].copy()
+                df_blk = compute_eod_surge_df(df_blk)
+
+                pos_blk = df_blk[df_blk["ChngInOpnIntrst"] > 0].copy()
+                pos_blk["EOD_Surge"] = pos_blk["Surge_x"]
+                pos_blk["Is_Active_Wall"] = (
+                    (pos_blk["ClsPric"] >= min_eod_cls)
+                    & ((pos_blk["StrkPric"] - live_price).abs() <= max_spot_dist)
+                )
+
                 if not show_hedges:
                     pos_blk = pos_blk[pos_blk["Is_Active_Wall"]].copy()
 
@@ -540,13 +411,12 @@ with tab_live:
                 action_rows = []
 
                 for _, r in top_blocks.iterrows():
-                    opt = str(r[c_opt]).strip()
-                    strk = float(r[c_strk])
+                    opt = str(r["OptnTp"]).strip()
+                    strk = float(r["StrkPric"])
                     surge = float(r["EOD_Surge"])
-                    eod_cls_val = round(float(r[c_cls]), 2) if c_cls else 0.0
+                    eod_cls_val = round(float(r["ClsPric"]), 2)
                     is_wall = bool(r["Is_Active_Wall"])
 
-                    # Match with Live Option Chain lots change
                     live_lots = 0
                     if opt == "CE" and strk in ce_live.index:
                         live_lots = int(round(ce_live.loc[strk, "oich"] / lot_size))
@@ -583,7 +453,7 @@ with tab_live:
                                 tag = "🟡 WATCHING FLOOR (PE)"
                                 meaning = "Active EOD wall awaiting live intraday defense."
                                 act = f"Monitor {int(strk)} PE for +3,000 lots defense if spot approaches."
-                        else:  # CE
+                        else:
                             if live_lots <= -3000:
                                 breaking_ce.append(f"**{int(strk)} CE** ({surge}x EOD | ₹{eod_cls_val} → `{live_lots:+,} lots`)")
                                 tag = "🔻 BREAKING DOWN (CE)"
@@ -610,7 +480,6 @@ with tab_live:
                         "Exact Live Action": act,
                     })
 
-                # Render 4-Step Executive Summary Cards
                 s1, s2 = st.columns(2)
                 with s1:
                     st.info(
@@ -636,7 +505,6 @@ with tab_live:
                     st.toast(f"🚨 CALL CEILING BREAKING DOWN: {ce_msg}", icon="🚨")
                     st.error(f"🚨 **EARLY REVERSAL ALERT — Call Ceiling Breaking Down:** {ce_msg} → Exit all Put trades immediately!")
 
-                # Render Live Execution Cheat Sheet Table
                 if action_rows:
                     st.markdown("**📋 Live Execution Cheat Sheet (Populated From Your Current EOD + Live Data)**")
                     st.dataframe(pd.DataFrame(action_rows), hide_index=True, use_container_width=True)
@@ -647,75 +515,51 @@ with tab_eod:
     if eod_master is not None:
         render_bhavcopy_section(eod_master, idx, live_price, skip_expired, part_csv)
 
-        # --- FIXED MULTI-DAY EOD OI & WRITER BREAKEVEN (PAIN) TABLE ---
         st.divider()
         st.subheader(f"✅ Corrected {idx} EOD OI & Writer Breakeven (Fixed Put Avg_Prem)")
         df_fix = eod_master.copy()
-
-        # Auto-detect column names regardless of Bhavcopy format
-        def pick_col(candidates):
-            for c in candidates:
-                if c in df_fix.columns:
-                    return c
-            return None
-
-        c_exp = pick_col(["expiry", "Expiry", "XpryDt", "EXPIRY_DT"])
-        c_opt = pick_col(["opt_type", "OptnTp", "OPTION_TYP", "option_type"])
-        c_strk = pick_col(["strike", "StrkPric", "STRIKE_PR", "strike_price"])
-        c_oi = pick_col(["oi", "OpnIntrst", "OPEN_INT"])
-        c_chg = pick_col(["oi_chg", "ChngInOpnIntrst", "CHG_IN_OI"])
-        c_cls = pick_col(["close", "ClsPric", "CLOSE", "SettlePric"])
-
-        if all([c_opt, c_strk, c_oi, c_chg, c_cls]):
-            if c_exp:
-                df_fix[c_exp] = pd.to_datetime(df_fix[c_exp], errors="coerce")
-                if skip_expired:
-                    df_fix = df_fix[df_fix[c_exp] >= pd.Timestamp.today().normalize()]
-                valid_exps = sorted(df_fix[c_exp].dropna().unique())
-                if valid_exps:
-                    near_exp = valid_exps[0]
-                    df_fix = df_fix[df_fix[c_exp] == near_exp].copy()
-                    exp_label = pd.Timestamp(near_exp).strftime("%d %b")
-                else:
-                    exp_label = "Active"
-            else:
-                exp_label = "Active"
-
-            df_fix["prem_val"] = df_fix[c_cls] * df_fix[c_chg].clip(lower=0)
-            pain = df_fix.groupby([c_opt, c_strk], as_index=False).agg(
-                EOD_OI=(c_oi, "last"),
-                MultiDay_Chg=(c_chg, "sum"),
-                EOD_Cls=(c_cls, "last"),
-                Total_Prem=("prem_val", "sum"),
-            )
-            pain["Avg_Prem"] = np.where(
-                pain["MultiDay_Chg"] > 0,
-                pain["Total_Prem"] / pain["MultiDay_Chg"],
-                pain["EOD_Cls"],
-            ).round(2)
-            pain["Writer_BE"] = np.where(
-                pain[c_opt] == "CE",
-                pain[c_strk] + pain["Avg_Prem"],
-                pain[c_strk] - pain["Avg_Prem"],
-            ).round(1)
-            pain["Live_Status"] = np.where(
-                pain[c_opt] == "CE",
-                np.where(live_price > pain["Writer_BE"], "❌ In Pain", "✅ Safe"),
-                np.where(live_price < pain["Writer_BE"], "❌ In Pain", "✅ Safe"),
-            )
-            pain = pain.rename(columns={c_strk: "StrkPric"})
-            show_cols = ["StrkPric", "EOD_OI", "MultiDay_Chg", "EOD_Cls", "Avg_Prem", "Writer_BE", "Live_Status"]
-            c_ce, c_pe = st.columns(2)
-            with c_ce:
-                st.markdown(f"**Call (CE) Corrected Pain (Exp: {exp_label})**")
-                st.dataframe(pain[pain[c_opt] == "CE"].sort_values("EOD_OI", ascending=False).head(10)[show_cols], hide_index=True)
-            with c_pe:
-                st.markdown(f"**Put (PE) Corrected Pain (Exp: {exp_label})**")
-                st.dataframe(pain[pain[c_opt] == "PE"].sort_values("EOD_OI", ascending=False).head(10)[show_cols], hide_index=True)
+        latest_dt = df_fix["TradDt"].max()
+        valid_exps = get_active_expiries(df_fix, latest_dt, skip_expired, is_backtest=False)
+        if valid_exps:
+            near_exp = valid_exps[0]
+            df_fix = df_fix[df_fix["XpryDt"] == near_exp].copy()
+            exp_label = pd.Timestamp(near_exp).strftime("%d %b")
         else:
-            st.warning(f"Detected columns in eod_master: {list(df_fix.columns)}")
+            exp_label = "Active"
+
+        df_fix["prem_val"] = df_fix["ClsPric"] * df_fix["ChngInOpnIntrst"].clip(lower=0)
+        pain = df_fix.groupby(["OptnTp", "StrkPric"], as_index=False).agg(
+            EOD_OI=("OpnIntrst", "last"),
+            MultiDay_Chg=("ChngInOpnIntrst", "sum"),
+            EOD_Cls=("ClsPric", "last"),
+            Total_Prem=("prem_val", "sum"),
+        )
+        pain["Avg_Prem"] = np.where(
+            pain["MultiDay_Chg"] > 0,
+            pain["Total_Prem"] / pain["MultiDay_Chg"],
+            pain["EOD_Cls"],
+        ).round(2)
+        pain["Writer_BE"] = np.where(
+            pain["OptnTp"] == "CE",
+            pain["StrkPric"] + pain["Avg_Prem"],
+            pain["StrkPric"] - pain["Avg_Prem"],
+        ).round(1)
+        pain["Live_Status"] = np.where(
+            pain["OptnTp"] == "CE",
+            np.where(live_price > pain["Writer_BE"], "❌ In Pain", "✅ Safe"),
+            np.where(live_price < pain["Writer_BE"], "❌ In Pain", "✅ Safe"),
+        )
+        show_cols = ["StrkPric", "EOD_OI", "MultiDay_Chg", "EOD_Cls", "Avg_Prem", "Writer_BE", "Live_Status"]
+        c_ce, c_pe = st.columns(2)
+        with c_ce:
+            st.markdown(f"**Call (CE) Corrected Pain (Exp: {exp_label})**")
+            st.dataframe(pain[pain["OptnTp"] == "CE"].sort_values("EOD_OI", ascending=False).head(10)[show_cols], hide_index=True)
+        with c_pe:
+            st.markdown(f"**Put (PE) Corrected Pain (Exp: {exp_label})**")
+            st.dataframe(pain[pain["OptnTp"] == "PE"].sort_values("EOD_OI", ascending=False).head(10)[show_cols], hide_index=True)
     else:
         st.info("Upload 20–25 NSE (.zip) or BSE (.csv) Bhavcopies above to view EOD positional & institutional analysis.")
+
 with tab_both:
     render_confluence_tab_v2(
         eod_master,
@@ -728,3 +572,4 @@ with tab_both:
         call_sq,
         put_sq,
     )
+
