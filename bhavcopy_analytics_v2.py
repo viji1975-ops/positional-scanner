@@ -592,52 +592,69 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         lpe_eod, lpe_live = _get_prices("PE", long_pe)
 
         if all(p > 0 for p in [sce_eod, lce_eod, spe_eod, lpe_eod]):
+            st.markdown(f"#### 💰 Live Strategy Payoff & Intraday MTM Calculator (Lot Size: {lot_size})")
+            entry_mode = st.radio(
+                "Select Entry Price Basis:",
+                ["⏮️ Yesterday EOD Close (Track Today's MTM)", "⚡ Current Live LTP (New Mid-Day Entry)"],
+                horizontal=True,
+                key=f"payoff_entry_mode_{idx}",
+            )
+            is_live_entry = entry_mode.startswith("⚡")
+
+            # 1) Iron Condor
             ic_credit_eod = round((sce_eod - lce_eod) + (spe_eod - lpe_eod), 2)
             ic_debit_now = round((sce_live - lce_live) + (spe_live - lpe_live), 2)
+            ic_entry = ic_debit_now if is_live_entry else ic_credit_eod
             ic_mtm = round((ic_credit_eod - ic_debit_now) * lot_size, 2)
-            ic_max_prof = round(ic_credit_eod * lot_size, 2)
-            ic_max_loss = round((wing_width - ic_credit_eod) * lot_size, 2)
+            ic_max_prof = round(ic_entry * lot_size, 2)
+            ic_max_loss = round((wing_width - ic_entry) * lot_size, 2)
+            ic_rr = f"{round(ic_max_prof / ic_max_loss, 2)} : 1" if ic_max_loss > 0 else "—"
 
+            # 2) Bull Call Spread
             bcs_debit_eod = round(sce_eod - lce_eod, 2)
             bcs_val_now = round(sce_live - lce_live, 2)
+            bcs_entry = bcs_val_now if is_live_entry else bcs_debit_eod
             bcs_mtm = round((bcs_val_now - bcs_debit_eod) * lot_size, 2)
-            bcs_max_prof = round((wing_width - bcs_debit_eod) * lot_size, 2)
-            bcs_max_loss = round(bcs_debit_eod * lot_size, 2)
+            bcs_max_prof = round((wing_width - bcs_entry) * lot_size, 2)
+            bcs_max_loss = round(bcs_entry * lot_size, 2)
+            bcs_rr = f"{round(bcs_max_prof / bcs_max_loss, 2)} : 1" if bcs_max_loss > 0 else "—"
 
+            # 3) Bear Put Spread
             bps_debit_eod = round(spe_eod - lpe_eod, 2)
             bps_val_now = round(spe_live - lpe_live, 2)
+            bps_entry = bps_val_now if is_live_entry else bps_debit_eod
             bps_mtm = round((bps_val_now - bps_debit_eod) * lot_size, 2)
-            bps_max_prof = round((wing_width - bps_debit_eod) * lot_size, 2)
-            bps_max_loss = round(bps_debit_eod * lot_size, 2)
+            bps_max_prof = round((wing_width - bps_entry) * lot_size, 2)
+            bps_max_loss = round(bps_entry * lot_size, 2)
+            bps_rr = f"{round(bps_max_prof / bps_max_loss, 2)} : 1" if bps_max_loss > 0 else "—"
 
-            st.markdown(f"#### 💰 Live Strategy Payoff & Intraday MTM Calculator (Lot Size: {lot_size})")
             payoff_rows = [
                 {
                     "Strategy (Auto-Picked Walls)": f"Iron Condor ({int(short_pe)} PE / {int(short_ce)} CE)",
-                    "EOD Net Credit/Debit": f"+{ic_credit_eod} pts",
-                    "Live Spread Value": f"{ic_debit_now} pts",
-                    "Today Intraday MTM": f"₹{ic_mtm:+,.2f}",
+                    "Entry Credit/Debit": f"+{ic_entry} pts",
+                    "Current Live Value": f"{ic_debit_now} pts",
+                    "Reward : Risk" if is_live_entry else "Today Intraday MTM": ic_rr if is_live_entry else f"₹{ic_mtm:+,.2f}",
                     "Max Expiry Profit": f"₹{ic_max_prof:,.2f}",
                     "Max Expiry Loss": f"-₹{ic_max_loss:,.2f}",
-                    "Breakevens": f"{round(short_pe - ic_credit_eod, 1)} – {round(short_ce + ic_credit_eod, 1)}",
+                    "Breakevens": f"{round(short_pe - ic_entry, 1)} – {round(short_ce + ic_entry, 1)}",
                 },
                 {
                     "Strategy (Auto-Picked Walls)": f"Bull Call Spread ({int(short_ce)}/{int(long_ce)} CE)",
-                    "EOD Net Credit/Debit": f"-{bcs_debit_eod} pts",
-                    "Live Spread Value": f"{bcs_val_now} pts",
-                    "Today Intraday MTM": f"₹{bcs_mtm:+,.2f}",
+                    "Entry Credit/Debit": f"-{bcs_entry} pts",
+                    "Current Live Value": f"{bcs_val_now} pts",
+                    "Reward : Risk" if is_live_entry else "Today Intraday MTM": bcs_rr if is_live_entry else f"₹{bcs_mtm:+,.2f}",
                     "Max Expiry Profit": f"₹{bcs_max_prof:,.2f}",
                     "Max Expiry Loss": f"-₹{bcs_max_loss:,.2f}",
-                    "Breakevens": f"{round(short_ce + bcs_debit_eod, 1)}",
+                    "Breakevens": f"{round(short_ce + bcs_entry, 1)}",
                 },
                 {
                     "Strategy (Auto-Picked Walls)": f"Bear Put Spread ({int(short_pe)}/{int(long_pe)} PE)",
-                    "EOD Net Credit/Debit": f"-{bps_debit_eod} pts",
-                    "Live Spread Value": f"{bps_val_now} pts",
-                    "Today Intraday MTM": f"₹{bps_mtm:+,.2f}",
+                    "Entry Credit/Debit": f"-{bps_entry} pts",
+                    "Current Live Value": f"{bps_val_now} pts",
+                    "Reward : Risk" if is_live_entry else "Today Intraday MTM": bps_rr if is_live_entry else f"₹{bps_mtm:+,.2f}",
                     "Max Expiry Profit": f"₹{bps_max_prof:,.2f}",
                     "Max Expiry Loss": f"-₹{bps_max_loss:,.2f}",
-                    "Breakevens": f"{round(short_pe - bps_debit_eod, 1)}",
+                    "Breakevens": f"{round(short_pe - bps_entry, 1)}",
                 },
             ]
             st.dataframe(pd.DataFrame(payoff_rows), hide_index=True, use_container_width=True)
