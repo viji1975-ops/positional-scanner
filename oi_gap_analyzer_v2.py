@@ -220,6 +220,22 @@ with tab_live:
                 "pe": pe_live.copy(),
             }
 
+        # Auto-Record Intraday Snapshots (09:15 AM to 03:40 PM IST) for Anytime Replay
+        if "intraday_timeline" not in st.session_state:
+            st.session_state["intraday_timeline"] = {}
+        idx_day_key = f"{idx}_{ist_now.strftime('%Y-%m-%d')}"
+        if idx_day_key not in st.session_state["intraday_timeline"]:
+            st.session_state["intraday_timeline"][idx_day_key] = {}
+
+        now_mins = ist_now.hour * 60 + ist_now.minute
+        if (9 * 60 + 15) <= now_mins <= (15 * 60 + 40):
+            slot_lbl = ist_now.strftime("%H:%M IST")
+            st.session_state["intraday_timeline"][idx_day_key][slot_lbl] = {
+                "spot": live_price,
+                "ce": ce_live.copy(),
+                "pe": pe_live.copy(),
+            }
+
         with st.expander("⏰ 9:30 AM Opening Snapshot Recorder & Historical Day Backtester", expanded=False):
             tab_sim_live, tab_backtest_eod = st.tabs(["🧪 Live 9:30 AM Recorder & Spot Simulator", "⏪ Backtest Previous EOD Days"])
 
