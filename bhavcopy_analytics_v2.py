@@ -571,3 +571,70 @@ def render_smart_checklist(master, ce_live, pe_live, idx, live_price, step, skip
                 fii_net = int(f_long - f_short)
                 tone = "🟢 Bullish" if fii_pct > 55 else ("🔴 Bearish" if fii_pct < 40 else "🟡 Neutral")
                 fii_status = f"**{fii_pct}% Long** ({fii_net:+,} net contracts) → {tone}"
+            except Exception:
+                fii_status = "⚠️ Could not parse Participant OI CSV"
+
+        top_sup, top_res = None, None
+        if master is not None:
+            latest_dt = master["TradDt"].max()
+            active_exps = get_active_expiries(master, latest_dt, skip_expired, is_backtest=False)
+            if active_exps:
+                near_exp = active_exps[0]
+                eod = master[(master["TradDt"] == latest_dt) & (master["XpryDt"] == near_exp)].copy()
+
+                if not eod.empty:
+                    eod = compute_eod_surge_df(eod)
+                    walls = eod[(eod["Surge_x"] >= 3.0) & (eod["ClsPric"] >= 10.0)].copy()
+
+                    pe_w = walls[(walls["OptnTp"] == "PE") & (walls["StrkPric"] <= live_price)].sort_values(by="Surge_x", ascending=False)
+                    ce_w = walls[(walls["OptnTp"] == "CE") & (walls["StrkPric"] >= live_price)].sort_values(by="Surge_x", ascending=False)
+
+                    if not pe_w.empty:
+                        sup_items = [f"**{int(r['StrkPric'])} PE** ({r['Surge_x']}x)" for _, r in pe_w.head(2).iterrows()]
+                        sup_txt = " | ".join(sup_items)
+                        top_sup = int(pe_w.sort_values(by="StrkPric", ascending=False)["StrkPric"].iloc[0])
+
+                    if not ce_w.empty:
+                        res_items = [f"**{int(r['StrkPric'])} CE** ({r['Surge_x']}x)" for _, r in ce_w.head(2).iterrows()]
+                        res_txt = " | ".join(res_items)
+                        top_res = int(ce_w.sort_values(by="StrkPric", ascending=True)["StrkPric"].iloc[0])
+
+                    atm = round(live_price / step) * step
+                    pe_atm = eod[(eod["OptnTp"] == "PE") & (eod["StrkPric"] == atm)]
+                    ce_atm = eod[(eod["OptnTp"] == "CE") & (eod["StrkPric"] == atm)]
+                    pe_be = round(atm - float(pe_atm["ClsPric"].iloc[0]), 1) if not pe_atm.empty else "N/A"
+                    ce_be = round(atm + float(ce_atm["ClsPric"].iloc[0]), 1) if not ce_atm.empty else "N/A"
+                    be_txt = f"ATM ({int(atm)}) Put BE: **{pe_be}** | Call BE: **{ce_be}** (Exp: {near_exp.strftime('%d %b')})"
+
+        if not ce_live.empty and not pe_live.empty:
+            pe_lots = int(pe_live["oich"].sum())
+            ce_lots = int(ce_live["oich"].sum())
+            if pe_lots > ce_lots * 1.25:
+                live_bias_txt = f"🟢 **Bullish Live Flow** (PE OI Chg: `{pe_lots:+,}` vs CE: `{ce_lots:+,}`)"
+                if top_sup:
+                    strat_txt = f"**Bull Put Spread:** Buy `{top_sup - 2*step} PE` + Sell `{top_sup} PE`"
+            elif ce_lots > pe_lots * 1.25:
+                live_bias_txt = f"🔴 **Bearish Live Flow** (CE OI Chg: `{ce_lots:+,}` vs PE: `{pe_lots:+,}`)"
+                if top_res:
+                    strat_txt = f"**Bear Call Spread:** Buy `{top_res + 2*step} CE` + Sell `{top_res} CE`"
+            else:
+                live_bias_txt = f"🟡 **Rangebound / Straddle Flow** (PE: `{pe_lots:+,}` vs CE: `{ce_lots:+,}`)"
+                if top_sup and top_res:
+                    strat_txt = f"**Iron Condor:** Buy `{top_sup - 2*step} PE` / Sell `{top_sup} PE` + Buy `{top_res + 2*step} CE` / Sell `{top_res} CE`"
+
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**⏰ Phase 1: Pre-Market Prep (Auto-Populated)**")
+            st.checkbox(f"1. Bhavcopy Loaded: {'✅ Ready' if master is not None else '❌ Pending'}", value=(master is not None), key=f"sc_1_{idx}")
+            st.markdown(f"• **FII Futures Bias:** {fii_status}")
+            st.markdown(f"• **Active Support Floors:** {sup_txt}")
+            st.markdown(f"• **Active Resistance Ceilings:** {res_txt}")
+            st.markdown(f"• **Hard Stop-Loss Lines:** {be_txt}")
+
+        with c2:
+            st.markdown("**⚡ Phase 2 & 3: Live Execution Plan (Auto-Populated)**")
+            st.checkbox(f"2. Fyers Live Connected: {'✅ Ready' if not ce_live.empty else '❌ Pending'}", value=(not ce_live.empty), key=f"sc_2_{idx}")
+            st.markdown(f"• **Intraday Smart Flow:** {live_bias_txt}")
+            st.markdown(f"• **Suggested Setup:** {strat_txt}")
+            st.checkbox("3. Confirmed 9:30 AM opening range & executed BUY wings first", key=f"sc_3_{idx}")
+            st.checkbox("4. Exit on 15-min close past Writer_BE or book at 65%–75% decay", key=f"sc_4_{idx}")
