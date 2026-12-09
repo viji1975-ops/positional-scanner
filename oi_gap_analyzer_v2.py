@@ -613,6 +613,22 @@ with tab_live:
                             f"🚨 **EARLY REVERSAL ALERT — Call Ceiling Breaking Down:** {ce_msg} "
                             f"(Near-ATM CE flow: `{near_ce_lots:+,} lots`) → Exit all Put trades immediately!"
                         )
+                if breaking_pe:
+                    pe_msg = ", ".join(str(x) for x in breaking_pe)
+                    near_pe_strikes = [s for s in [atm - step, atm] if s in pe_live.index]
+                    near_pe_lots = sum(int(round(pe_live.loc[s, "oich"] / lot_size)) for s in near_pe_strikes)
+
+                    if near_pe_lots >= 3000:
+                        st.info(
+                            f"🔄 **BULLISH FLOOR ROLL-UP:** {pe_msg} unwound, but institutions added "
+                            f"**{near_pe_lots:+,} lots** at ATM/near-ATM Puts (`{int(atm - step)}`–`{int(atm)} PE`) → **Support raised higher, Call/Bullish trades remain valid.**"
+                        )
+                    else:
+                        st.toast(f"🚨 CONFIRMED PUT BREAKDOWN: {pe_msg}", icon="🚨")
+                        st.error(
+                            f"🚨 **SUPPORT BREAKDOWN ALERT — Put Floor Breaking Down:** {pe_msg} "
+                            f"(Near-ATM PE flow: `{near_pe_lots:+,} lots`) → Do NOT buy bounces; exit Call trades!"
+                        )
 
                 if action_rows:
                     st.markdown("**📋 Live Execution Cheat Sheet (Populated From Your Current EOD + Live Data)**")
