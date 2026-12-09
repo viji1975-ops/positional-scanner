@@ -501,6 +501,10 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         return
 
     st.subheader(f"🧱 EOD Institutional Blocks vs. Market ({header_txt})")
+    eod = compute_eod_surge_df(eod)
+    blocks = eod[(eod["Surge_x"] >= 3.0) & (eod["ChngInOpnIntrst"] > 0)].sort_values(by="Surge_x", ascending=False)
+    if blocks.empty:
+        return
 
     st.divider()
     st.subheader(
