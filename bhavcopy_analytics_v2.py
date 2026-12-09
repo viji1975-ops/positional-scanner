@@ -492,8 +492,8 @@ def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, sk
     ce_avg = exp_df[exp_df["OptnTp"] == "CE"].groupby("StrkPric")["ClsPric"].mean()
     pe_avg = exp_df[exp_df["OptnTp"] == "PE"].groupby("StrkPric")["ClsPric"].mean()
 
-    uw_ce = [int(k) for k, prem in ce_avg.items() if live_price > (k + prem) and k in ce_live.index and ce_live.loc[k, "oich"] < 0]
-    uw_pe = [int(k) for k, prem in pe_avg.items() if live_price < (k - prem) and k in pe_live.index and pe_live.loc[k, "oich"] < 0]
+    uw_ce = [int(k) for k, prem in ce_avg.items() if abs(k - live_price) <= 6 * step and live_price > (k + prem) and k in ce_live.index and ce_live.loc[k, "oich"] < 0]
+    uw_pe = [int(k) for k, prem in pe_avg.items() if abs(k - live_price) <= 6 * step and live_price < (k - prem) and k in pe_live.index and pe_live.loc[k, "oich"] < 0]
 
     active_walls = latest_eod[(latest_eod["Surge_x"] >= 3.0) & (latest_eod["ClsPric"] >= 10.0)].copy()
 
