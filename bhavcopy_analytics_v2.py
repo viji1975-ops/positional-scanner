@@ -404,22 +404,103 @@ def render_multi_index_radar(index_config, client_id, token):
 
 
 def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, skip_expired, idx="INDEX"):
-    if master is None or ce_live.empty:
+    if master is None:
         return
 
-    latest_dt = master["TradDt"].max()
-    active_exps = get_active_expiries(master, latest_dt, skip_expired, is_backtest=False)
-    if not active_exps:
-        return
-    near_exp = active_exps[0]
-    eod = master[(master["TradDt"] == latest_dt) & (master["XpryDt"] == near_exp)].copy()
+    avail_dates = sorted(master["TradDt"].unique(), reverse=True)
+    st.divider()
+
+    run_mode = st.radio(
+        "Select Engine Mode:",
+        [
+            "⚡ Live Market Mode",
+            "⏪ Historical EOD Backtest (Any Past Date • Auto-Expiry)",
+            "🕒 Intraday Replay (09:15 AM – 03:40 PM Saved Snapshots)",
+        ],
+        horizontal=True,
+        key=f"blocks_run_mode_{idx}",
+    )
+
+    if run_mode.startswith("⚡"):
+        if ce_live.empty:
+            st.info("Connect **Fyers Live** in sidebar or switch to **Historical EOD Backtest** above.")
+            return
+        latest_dt = avail_dates[0]
+        active_exps = get_active_expiries(master, latest_dt, skip_expired, is_backtest=False)
+        if not active_exps:
+            return
+        near_exp = active_exps[0]
+        eod = master[(master["TradDt"] == latest_dt) & (master["XpryDt"] == near_exp)].copy()
+        header_txt = f"{latest_dt.strftime('%d %b')} EOD → Live Market (Exp: {near_exp.strftime('%d %b')})"
+
+    elif run_mode.startswith("⏪"):
+        if len(avail_dates) < 2:
+            st.warning("Upload at least **2 days of Bhavcopy files** to run Historical EOD Backtest.")
+            return
+        bt_dt = st.selectbox(
+            "Select Backtest EOD Signal Date (Expiry Adjusts Automatically):",
+            avail_dates[1:],
+            format_func=lambda d: d.strftime("%d %b %Y"),
+            key=f"blocks_bt_dt_{idx}",
+        )
+        next_dates = sorted([d for d in avail_dates if d > bt_dt])
+        eval_dt = next_dates[0]
+
+        # Automatically adjusts expiry to the active expiry on bt_dt
+        active_exps = get_active_expiries(master, bt_dt, skip_expired, is_backtest=True)
+        if not active_exps:
+            return
+        near_exp = active_exps[0]
+
+        eod = master[(master["TradDt"] == bt_dt) & (master["XpryDt"] == near_exp)].copy()
+        nxt = master[(master["TradDt"] == eval_dt) & (master["XpryDt"] == near_exp)].copy()
+        if eod.empty or nxt.empty:
+            st.warning(f"No matching next-day Bhavcopy data found for expiry {near_exp.strftime('%d %b')}.")
+            return
+
+        nxt_ce = nxt[nxt["OptnTp"] == "CE"].set_index("StrkPric")
+        nxt_pe = nxt[nxt["OptnTp"] == "PE"].set_index("StrkPric")
+        ce_live = pd.DataFrame({"ltp": nxt_ce["ClsPric"], "oich": nxt_ce["ChngInOpnIntrst"], "oi": nxt_ce["OpnIntrst"]})
+        pe_live = pd.DataFrame({"ltp": nxt_pe["ClsPric"], "oich": nxt_pe["ChngInOpnIntrst"], "oi": nxt_pe["OpnIntrst"]})
+
+        default_spot = (
+            float(nxt["UndrlygPric"].dropna().iloc[0])
+            if ("UndrlygPric" in nxt.columns and not nxt["UndrlygPric"].dropna().empty)
+            else float(nxt["StrkPric"].median())
+        )
+        live_price = st.number_input(
+            f"Test Spot Price on {eval_dt.strftime('%d %b')} (Default = Day Close):",
+            value=default_spot,
+            step=50.0 if idx in ["NIFTY", "FINNIFTY"] else 100.0,
+            key=f"bt_custom_spot_{idx}",
+        )
+        header_txt = f"BACKTEST: {bt_dt.strftime('%d %b')} EOD → {eval_dt.strftime('%d %b')} Outcome (Auto-Exp: {near_exp.strftime('%d %b')} | Spot: {live_price})"
+
+    else:
+        # Intraday Replay (09:15 AM to 03:40 PM IST)
+        timeline = st.session_state.get("intraday_timeline", {})
+        idx_keys = sorted([k for k in timeline.keys() if k.startswith(f"{idx}_")], reverse=True)
+        if not idx_keys:
+            st.info("No intraday snapshots recorded yet. Keep Fyers Live connected between **09:15 AM and 03:40 PM IST** to auto-record snapshots.")
+            return
+        sel_day = st.selectbox("Select Recorded Trading Day:", idx_keys, key=f"replay_day_{idx}")
+        slots = list(timeline[sel_day].keys())
+        sel_time = st.select_slider("Select Intraday Time (09:15 AM – 03:40 PM IST):", options=slots, value=slots[-1], key=f"replay_time_{idx}")
+
+        snap = timeline[sel_day][sel_time]
+        ce_live, pe_live, live_price = snap["ce"], snap["pe"], snap["spot"]
+        latest_dt = avail_dates[0]
+        active_exps = get_active_expiries(master, latest_dt, skip_expired, is_backtest=False)
+        if not active_exps:
+            return
+        near_exp = active_exps[0]
+        eod = master[(master["TradDt"] == latest_dt) & (master["XpryDt"] == near_exp)].copy()
+        header_txt = f"INTRADAY REPLAY ({sel_day} @ {sel_time} | Spot: {live_price} | Exp: {near_exp.strftime('%d %b')})"
+
     if eod.empty:
         return
 
-    eod = compute_eod_surge_df(eod)
-    blocks = eod[(eod["Surge_x"] >= 3.0) & (eod["ChngInOpnIntrst"] > 0)].sort_values(by="Surge_x", ascending=False)
-    if blocks.empty:
-        return
+    st.subheader(f"🧱 EOD Institutional Blocks vs. Market ({header_txt})")
 
     st.divider()
     st.subheader(
