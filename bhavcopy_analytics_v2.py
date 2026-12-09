@@ -477,11 +477,53 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         header_txt = f"BACKTEST: {bt_dt.strftime('%d %b')} EOD → {eval_dt.strftime('%d %b')} Outcome (Auto-Exp: {near_exp.strftime('%d %b')} | Spot: {live_price})"
 
     else:
-        # Intraday Replay (09:15 AM to 03:40 PM IST)
-        timeline = st.session_state.get("intraday_timeline", {})
+        # Intraday Replay (09:15 AM to 03:40 PM IST) with CSV Backup & Restore
+        timeline = st.session_state.setdefault("intraday_timeline", {})
+
+        up_snap = st.file_uploader(
+            "📂 Restore Saved Intraday Replay CSV (Optional):",
+            type=["csv"],
+            key=f"up_intraday_csv_{idx}",
+        )
+        if up_snap is not None:
+            try:
+                sdf = pd.read_csv(up_snap)
+                for (d_key, t_lbl), grp in sdf.groupby(["day_key", "time_slot"]):
+                    timeline.setdefault(d_key, {})[t_lbl] = {
+                        "spot": float(grp["spot"].iloc[0]),
+                        "ce": grp[grp["opt"] == "CE"].set_index("strike")[["ltp", "oich", "oi"]],
+                        "pe": grp[grp["opt"] == "PE"].set_index("strike")[["ltp", "oich", "oi"]],
+                    }
+            except Exception as e:
+                st.warning(f"Could not restore snapshot CSV: {e}")
+
+        all_rows = []
+        for d_key, slots_dict in timeline.items():
+            for t_lbl, snap_obj in slots_dict.items():
+                for opt_tp, tbl_df in [("CE", snap_obj["ce"]), ("PE", snap_obj["pe"])]:
+                    for strk_val, row_vals in tbl_df.iterrows():
+                        all_rows.append({
+                            "day_key": d_key,
+                            "time_slot": t_lbl,
+                            "spot": snap_obj["spot"],
+                            "opt": opt_tp,
+                            "strike": strk_val,
+                            "ltp": row_vals.get("ltp", 0.0),
+                            "oich": row_vals.get("oich", 0),
+                            "oi": row_vals.get("oi", 0),
+                        })
+        if all_rows:
+            st.download_button(
+                "💾 Download Recorded 09:15–03:40 Snapshots (CSV Backup)",
+                data=pd.DataFrame(all_rows).to_csv(index=False).encode("utf-8"),
+                file_name=f"intraday_replay_{idx}_{datetime.date.today()}.csv",
+                mime="text/csv",
+                key=f"dl_intraday_csv_{idx}",
+            )
+
         idx_keys = sorted([k for k in timeline.keys() if k.startswith(f"{idx}_")], reverse=True)
         if not idx_keys:
-            st.info("No intraday snapshots recorded yet. Keep Fyers Live connected between **09:15 AM and 03:40 PM IST** to auto-record snapshots.")
+            st.info("No intraday snapshots recorded yet. Keep Fyers Live connected between **09:15 AM and 03:40 PM IST** or upload a saved CSV above.")
             return
         sel_day = st.selectbox("Select Recorded Trading Day:", idx_keys, key=f"replay_day_{idx}")
         slots = list(timeline[sel_day].keys())
