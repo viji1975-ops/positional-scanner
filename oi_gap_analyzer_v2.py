@@ -599,8 +599,20 @@ with tab_live:
 
                 if breaking_ce:
                     ce_msg = ", ".join(str(x) for x in breaking_ce)
-                    st.toast(f"🚨 CALL CEILING BREAKING DOWN: {ce_msg}", icon="🚨")
-                    st.error(f"🚨 **EARLY REVERSAL ALERT — Call Ceiling Breaking Down:** {ce_msg} → Exit all Put trades immediately!")
+                    near_ce_strikes = [s for s in [atm, atm + step] if s in ce_live.index]
+                    near_ce_lots = sum(int(round(ce_live.loc[s, "oich"] / lot_size)) for s in near_ce_strikes)
+
+                    if near_ce_lots >= 3000:
+                        st.info(
+                            f"🔄 **BEARISH CEILING ROLL-DOWN:** {ce_msg} unwound, but institutions added "
+                            f"**{near_ce_lots:+,} lots** at ATM/near-ATM Calls (`{int(atm)}`–`{int(atm + step)} CE`) → **Ceiling lowered, Put trades remain valid.**"
+                        )
+                    else:
+                        st.toast(f"🚨 CONFIRMED CALL BREAKOUT: {ce_msg}", icon="🚨")
+                        st.error(
+                            f"🚨 **EARLY REVERSAL ALERT — Call Ceiling Breaking Down:** {ce_msg} "
+                            f"(Near-ATM CE flow: `{near_ce_lots:+,} lots`) → Exit all Put trades immediately!"
+                        )
 
                 if action_rows:
                     st.markdown("**📋 Live Execution Cheat Sheet (Populated From Your Current EOD + Live Data)**")
