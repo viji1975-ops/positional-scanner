@@ -506,11 +506,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
     if blocks.empty:
         return
 
-    st.divider()
-    st.subheader(
-        f"🧱 EOD Institutional Blocks vs. Live Market ({latest_dt.strftime('%d %b')} EOD → Exp: {near_exp.strftime('%d %b')})"
-    )
-
     fc1, fc2 = st.columns(2)
     with fc1:
         min_cls = st.number_input(
@@ -522,8 +517,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         )
 
     blocks = blocks[(blocks["ClsPric"] >= min_cls) & ((blocks["StrkPric"] - live_price).abs() <= max_dist)].copy()
-    eod = compute_eod_surge_df(eod)
-    blocks = eod[(eod["Surge_x"] >= 3.0) & (eod["ChngInOpnIntrst"] > 0)].sort_values(by="Surge_x", ascending=False)
 
     trapped_rows = []
     ceiling_rows = []
