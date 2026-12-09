@@ -404,7 +404,6 @@ def render_multi_index_radar(index_config, client_id, token):
 
 
 def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, skip_expired, idx="INDEX"):
-
     if master is None or ce_live.empty:
         return
 
@@ -423,29 +422,60 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         return
 
     st.divider()
-    st.subheader(f"🧱 EOD Institutional Blocks vs. Live Market ({latest_dt.strftime('%d %b')} EOD → Exp: {near_exp.strftime('%d %b')})")
+    st.subheader(
+        f"🧱 EOD Institutional Blocks vs. Live Market ({latest_dt.strftime('%d %b')} EOD → Exp: {near_exp.strftime('%d %b')})"
+    )
 
     fc1, fc2 = st.columns(2)
     with fc1:
-        min_cls = st.number_input("Min EOD Closing Price (₹):", min_value=0.0, value=10.0, step=1.0, key=f"blocks_min_cls_{idx}")
+        min_cls = st.number_input(
+            "Min EOD Closing Price (₹):", min_value=0.0, value=10.0, step=1.0, key=f"blocks_min_cls_{idx}"
+        )
     with fc2:
-        max_dist = st.number_input("Max Distance from Spot (pts):", min_value=100, value=600, step=50, key=f"blocks_max_dist_{idx}")
+        max_dist = st.number_input(
+            "Max Distance from Spot (pts):", min_value=100, value=600, step=50, key=f"blocks_max_dist_{idx}"
+        )
 
     blocks = blocks[(blocks["ClsPric"] >= min_cls) & ((blocks["StrkPric"] - live_price).abs() <= max_dist)].copy()
 
     trapped_rows = []
     ceiling_rows = []
+    cheat_sheet_rows = []
+
     for _, r in blocks.iterrows():
         strike = float(r["StrkPric"])
         opt = str(r["OptnTp"]).strip()
         surge = r["Surge_x"]
         eod_cls = round(float(r["ClsPric"]), 2)
         live_tbl = ce_live if opt == "CE" else pe_live
-        live_lots = int(round(live_tbl.loc[strike, "oich"] / lot_size)) if strike in live_tbl.index else 0
 
+        if strike in live_tbl.index:
+            live_lots = int(round(live_tbl.loc[strike, "oich"] / lot_size))
+            live_ltp = round(float(live_tbl.loc[strike, "ltp"]), 2) if "ltp" in live_tbl.columns else eod_cls
+        else:
+            live_lots = 0
+            live_ltp = eod_cls
+
+        ltp_diff = round(live_ltp - eod_cls, 2)
+        ltp_cmp = "LTP > EOD Cls" if live_ltp > eod_cls else ("LTP < EOD Cls" if live_ltp < eod_cls else "LTP == EOD Cls")
+        lots_sign = "Positive (+)" if live_lots > 0 else ("Negative (-)" if live_lots < 0 else "Flat (0)")
+
+        # Squeeze Score: Positive when Breached + LTP rising + Live Lots unwinding (-)
+        is_crossed = (opt == "CE" and strike < live_price) or (opt == "PE" and strike > live_price)
+        squeeze_score = round(ltp_diff * (-live_lots / 1000.0), 1) if is_crossed else 0.0
+
+        # 1) Populate Original Left & Right Panel Tables (Now with Live LTP & Diff)
         if opt == "CE" and strike < live_price:
             status = "🏃 TRAPPED & UNWINDING (Fuel)" if live_lots < 0 else "⚠️ Breached (Holding)"
-            trapped_rows.append({"Strike": f"{int(strike)} CE", "EOD Cls": f"₹{eod_cls}", "EOD Surge": f"{surge}x", "Live Lots Chg": f"{live_lots:+,}", "Status": status})
+            trapped_rows.append({
+                "Strike": f"{int(strike)} CE",
+                "EOD Cls": f"₹{eod_cls}",
+                "Live LTP": f"₹{live_ltp} ({ltp_diff:+.2f})",
+                "EOD Surge": f"{surge}x",
+                "Live Lots Chg": f"{live_lots:+,}",
+                "Squeeze Score": squeeze_score,
+                "Status": status,
+            })
         elif opt == "CE" and strike >= live_price:
             if live_lots >= 2500:
                 status = "🛡️ DEFENDING CEILING (Book Profit)"
@@ -453,10 +483,25 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                 status = "🚀 BREAKING OUT (Unwinding)"
             else:
                 status = "⚪ STATIC (No Live Lots)"
-            ceiling_rows.append({"Strike": f"{int(strike)} CE", "EOD Cls": f"₹{eod_cls}", "EOD Surge": f"{surge}x", "Live Lots Chg": f"{live_lots:+,}", "Status": status})
+            ceiling_rows.append({
+                "Strike": f"{int(strike)} CE",
+                "EOD Cls": f"₹{eod_cls}",
+                "Live LTP": f"₹{live_ltp} ({ltp_diff:+.2f})",
+                "EOD Surge": f"{surge}x",
+                "Live Lots Chg": f"{live_lots:+,}",
+                "Status": status,
+            })
         elif opt == "PE" and strike > live_price:
             status = "🏃 TRAPPED & UNWINDING (Drop Fuel)" if live_lots < 0 else "⚠️ Breached (Holding)"
-            trapped_rows.append({"Strike": f"{int(strike)} PE", "EOD Cls": f"₹{eod_cls}", "EOD Surge": f"{surge}x", "Live Lots Chg": f"{live_lots:+,}", "Status": status})
+            trapped_rows.append({
+                "Strike": f"{int(strike)} PE",
+                "EOD Cls": f"₹{eod_cls}",
+                "Live LTP": f"₹{live_ltp} ({ltp_diff:+.2f})",
+                "EOD Surge": f"{surge}x",
+                "Live Lots Chg": f"{live_lots:+,}",
+                "Squeeze Score": squeeze_score,
+                "Status": status,
+            })
         elif opt == "PE" and strike <= live_price:
             if live_lots >= 2500:
                 status = "🛡️ DEFENDING FLOOR (Buy Support)"
@@ -464,7 +509,58 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                 status = "🔻 BREAKING DOWN (Unwinding)"
             else:
                 status = "⚪ STATIC (No Live Lots)"
-            ceiling_rows.append({"Strike": f"{int(strike)} PE", "EOD Cls": f"₹{eod_cls}", "EOD Surge": f"{surge}x", "Live Lots Chg": f"{live_lots:+,}", "Status": status})
+            ceiling_rows.append({
+                "Strike": f"{int(strike)} PE",
+                "EOD Cls": f"₹{eod_cls}",
+                "Live LTP": f"₹{live_ltp} ({ltp_diff:+.2f})",
+                "EOD Surge": f"{surge}x",
+                "Live Lots Chg": f"{live_lots:+,}",
+                "Status": status,
+            })
+
+        # 2) Map Every Strike Directly to the Live Market Cheat Sheet Rules
+        if not is_crossed and opt == "CE":
+            panel = "Right Panel (Defending Ceiling)"
+            if live_lots > 0 and live_ltp <= eod_cls:
+                meaning = "Wall Holding: Call writers are adding shorts and winning."
+                action = f"Sell Call Spread ({int(strike)} CE) or sell rallies near strike."
+            elif live_lots < 0 and live_ltp > eod_cls:
+                meaning = "Ceiling Retreating: Call writers unwinding before spot arrives."
+                action = f"Exit Put trades; prepare Bull Call Spread above {int(strike)}."
+            else:
+                meaning = "Ceiling Contested: Mixed OI/premium reaction."
+                action = f"Watch {int(strike)} CE for +2,500 lots defense."
+        elif not is_crossed and opt == "PE":
+            panel = "Right Panel (Defending Floor)"
+            if live_lots > 0 and live_ltp <= eod_cls:
+                meaning = "Floor Holding: Put writers are adding shorts and winning."
+                action = f"Sell Put Spread ({int(strike)} PE) or buy dips near strike."
+            elif live_lots < 0 and live_ltp > eod_cls:
+                meaning = "Floor Weakening: Put writers unwinding before spot arrives."
+                action = f"Exit Call trades; prepare Bear Put Spread below {int(strike)}."
+            else:
+                meaning = "Floor Contested: Mixed OI/premium reaction."
+                action = f"Watch {int(strike)} PE for +2,500 lots defense."
+        else:
+            panel = "Left Panel (Breached)"
+            if live_lots >= 0 and live_ltp > eod_cls:
+                meaning = "Trap Deepening: Sellers are averaging down on losers."
+                action = "Wait. Volatility is building; do not fade the move."
+            elif live_lots < 0 and live_ltp > eod_cls:
+                meaning = "Squeeze Active: Trapped writers are panic-covering."
+                action = f"Buy {'CE' if opt == 'CE' else 'PE'} immediately in breakout direction."
+            else:
+                meaning = "Breached but Premium Decaying: Spot stalling near strike."
+                action = "Hold spread; watch for fresh unwinding."
+
+        cheat_sheet_rows.append({
+            "Strike": f"{int(strike)} {opt}",
+            "Dashboard Panel": panel,
+            "Live Lots Chg": f"{live_lots:+,} ({lots_sign})",
+            "Live LTP vs. EOD Cls": f"₹{live_ltp} vs ₹{eod_cls} ({ltp_cmp})",
+            "Live Calculation Meaning": meaning,
+            "Actionable Live Trade": action,
+        })
 
     b1, b2 = st.columns(2)
     with b1:
@@ -474,6 +570,40 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         st.caption("🚧 Active EOD Walls (Overhead Ceilings & Support Floors)")
         st.dataframe(pd.DataFrame(ceiling_rows) if ceiling_rows else pd.DataFrame(), hide_index=True, use_container_width=True)
 
+    # 3) Live Market Cheat Sheet Table
+    if cheat_sheet_rows:
+        st.markdown("#### ⚡ Live Market Cheat Sheet (Auto-Mapped From Live LTP + OI)")
+        st.dataframe(pd.DataFrame(cheat_sheet_rows), hide_index=True, use_container_width=True)
+
+    # 4) Live Strategy Risk/Reward & Intraday MTM Calculator (Using Active Walls)
+    ce_walls = blocks[(blocks["OptnTp"] == "CE") & (blocks["StrkPric"] >= live_price)].sort_values("StrkPric")
+    pe_walls = blocks[(blocks["OptnTp"] == "PE") & (blocks["StrkPric"] <= live_price)].sort_values("StrkPric", ascending=False)
+
+    if not ce_walls.empty and not pe_walls.empty:
+        short_ce = float(ce_walls["StrkPric"].iloc[0])
+        short_pe = float(pe_walls["StrkPric"].iloc[0])
+        wing_width = 200.0 if idx in ["NIFTY", "FINNIFTY"] else (400.0 if idx in ["BANKNIFTY", "SENSEX", "BANKEX"] else 100.0)
+        long_ce = short_ce + wing_width
+        long_pe = short_pe - wing_width
+
+        def _get_prices(opt_type, strk):
+            eod_match = eod[(eod["OptnTp"] == opt_type) & (eod["StrkPric"] == strk)]
+            e_p = float(eod_match["ClsPric"].iloc[0]) if not eod_match.empty else 0.0
+            tbl = ce_live if opt_type == "CE" else pe_live
+            l_p = float(tbl.loc[strk, "ltp"]) if (strk in tbl.index and "ltp" in tbl.columns) else e_p
+            return round(e_p, 2), round(l_p, 2)
+
+        sce_eod, sce_live = _get_prices("CE", short_ce)
+        lce_eod, lce_live = _get_prices("CE", long_ce)
+        spe_eod, spe_live = _get_prices("PE", short_pe)
+        lpe_eod, lpe_live = _get_prices("PE", long_pe)
+
+        if all(p > 0 for p in [sce_eod, lce_eod, spe_eod, lpe_eod]):
+            # Iron Condor (EOD Entry vs Live MTM)
+            ic_credit_eod = round((sce_eod - lce_eod) + (spe_eod - lpe_eod), 2)
+            ic_debit_now = round((sce_live - lce_live) + (spe_live - lpe_live), 2)
+            ic_mtm = round((ic_credit_eod - ic_debit_now) * lot_size, 2)
+            ic_max_prof = round(ic_credit_eod * lot_size, 2)
 
 def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, skip_expired, call_sq, put_sq):
     st.subheader(f"🎯 Master Confluence Signal ({idx} @ {live_price})")
