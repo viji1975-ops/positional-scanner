@@ -712,8 +712,12 @@ def build_tv_multi_index_export(active_fo, near_idx_df, selected_strikes_dict):
 
         near_exp = sub["XpryDt"].min()
         sub = sub[sub["XpryDt"] == near_exp].copy()
-        sub["Strk_Int"] = sub["StrkPric"].apply(lambda x: int(x) if float(x).is_integer() else round(float(x), 2))
-        sub = sub[sub["Strk_Int"].isin(strikes)].sort_values(["Strk_Int", "OptnTp"])
+
+        # Normalize both dataframe strikes and selected strikes to 2-decimal floats for 100% match
+        sub["Strk_Float"] = pd.to_numeric(sub["StrkPric"], errors="coerce").round(2)
+        target_floats = [round(float(x), 2) for x in strikes]
+
+        sub = sub[sub["Strk_Float"].isin(target_floats)].sort_values(["Strk_Float", "OptnTp"])
         if sub.empty:
             continue
 
@@ -729,17 +733,19 @@ def build_tv_multi_index_export(active_fo, near_idx_df, selected_strikes_dict):
         )
 
         wl_lines.append(f"###{idx_sym}")
-        for k in sorted(strikes):
+        for k in sorted(target_floats):
             ce_tv, pe_tv = format_tv_option_symbol(idx_sym, near_exp, k)
-            wl_lines.extend([ce_tv, pe_tv])
+            wl_lines.append(ce_tv)
+            if pe_tv != ce_tv:
+                wl_lines.append(pe_tv)
 
         for _, r in sub.iterrows():
-            k_val = r["Strk_Int"]
-            opt_tp = r["OptnTp"]
+            k_raw = float(r["Strk_Float"])
+            k_val = int(k_raw) if k_raw.is_integer() else k_raw
+            opt_tp = str(r["OptnTp"]).strip()
             close_px = round(float(r["ClsPric"]), 2)
             oi_chg = int(r["ChngInOpnIntrst"])
             act_tag = r["Act_Tag"]
-            # Key format: NIFTY_26000_CE:180.25:2305680:WRITING
             pine_entries.append(f"{idx_sym}_{k_val}_{opt_tp}:{close_px}:{oi_chg}:{act_tag}")
 
     return "\n".join(wl_lines), ",".join(pine_entries)
