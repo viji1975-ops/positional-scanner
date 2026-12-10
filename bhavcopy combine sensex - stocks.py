@@ -699,6 +699,7 @@ def build_tv_multi_index_export(active_fo, near_idx_df, selected_strikes_dict):
     wl_lines = []
     fyers_rows = []
     pine_entries = []
+    fyers_m_codes = {1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6", 7: "7", 8: "8", 9: "9", 10: "O", 11: "N", 12: "D"}
 
     for idx_sym, strikes in selected_strikes_dict.items():
         if not strikes:
@@ -711,8 +712,21 @@ def build_tv_multi_index_export(active_fo, near_idx_df, selected_strikes_dict):
         if sub.empty:
             continue
 
-        near_exp = sub["XpryDt"].min()
+        all_exps = sorted(sub["XpryDt"].dropna().unique())
+        near_exp = all_exps[0]
         sub = sub[sub["XpryDt"] == near_exp].copy()
+
+        # Check if near_exp is the final (monthly) expiry of its month
+        dt_exp = pd.to_datetime(near_exp)
+        same_month_exps = [e for e in all_exps if pd.to_datetime(e).year == dt_exp.year and pd.to_datetime(e).month == dt_exp.month]
+        is_monthly = (near_exp == max(same_month_exps)) and (dt_exp.day >= 22)
+
+        exch_fy = "BSE" if idx_sym in ("SENSEX", "BANKEX") else "NSE"
+        yy = dt_exp.strftime("%y")
+        if is_monthly:
+            exp_code = f"{yy}{dt_exp.strftime('%b').upper()}"
+        else:
+            exp_code = f"{yy}{fyers_m_codes[dt_exp.month]}{dt_exp.strftime('%d')}"
 
         sub["Strk_Float"] = pd.to_numeric(sub["StrkPric"], errors="coerce").round(2)
         target_floats = [round(float(x), 2) for x in strikes]
@@ -732,7 +746,6 @@ def build_tv_multi_index_export(active_fo, near_idx_df, selected_strikes_dict):
             np.where(sub["Chg%"] > 0, "COVERING", "UNWINDING"))
         )
 
-        # TradingView Watchlist lines
         wl_lines.append(f"###{idx_sym}")
         for k in sorted(target_floats):
             ce_tv, pe_tv = format_tv_option_symbol(idx_sym, near_exp, k)
@@ -740,10 +753,9 @@ def build_tv_multi_index_export(active_fo, near_idx_df, selected_strikes_dict):
             if pe_tv != ce_tv:
                 wl_lines.append(pe_tv)
 
-            # FYERS Web Watchlist CSV rows (includes live BSE:SENSEX CE/PE options)
-            ce_fy, pe_fy = format_fyers_option_symbol(idx_sym, near_exp, k)
-            fyers_rows.append({"Symbol": ce_fy})
-            fyers_rows.append({"Symbol": pe_fy})
+            k_clean = str(int(k)) if float(k).is_integer() else str(round(float(k), 2))
+            fyers_rows.append({"Symbol": f"{exch_fy}:{idx_sym}{exp_code}{k_clean}CE"})
+            fyers_rows.append({"Symbol": f"{exch_fy}:{idx_sym}{exp_code}{k_clean}PE"})
 
         for _, r in sub.iterrows():
             k_raw = float(r["Strk_Float"])
