@@ -1938,12 +1938,18 @@ if bse_files or nse_files:
                             cols_c = ["TckrSymb", "Strk_Int", "OptnTp", "ClsPric", "Chg%", "TtlTradgVol", "Cr", "OpnIntrst", "ChngInOpnIntrst", "Activity"]
                             ren_c = {"TckrSymb": "Index", "Strk_Int": "Strike", "OptnTp": "Type", "ClsPric": "Close", "TtlTradgVol": "Volume", "OpnIntrst": "OI", "ChngInOpnIntrst": "OI_Chg"}
                             st.dataframe(sub_chain[cols_c].rename(columns=ren_c), use_container_width=True, hide_index=True)
+                            ren_c = {"TckrSymb": "Index", "Strk_Int": "Strike", "OptnTp": "Type", "ClsPric": "Close", "TtlTradgVol": "Volume", ...}
+                            st.dataframe(sub_chain[cols_c].rename(columns=ren_c), use_container_width=True, hide_index=True)
+
+                            if sel_idx in ("NIFTY", "BANKNIFTY", "SENSEX") and sel_strikes:
+                            st.session_state[f"saved_strikes_{dt}_{sel_idx}"] = sel_strikes
+
                     # ==========================================================
-                    # TRADINGVIEW 2-CHART LAYOUT + WATCHLIST & PINE SCRIPT EXPORT
+                    # TRADINGVIEW 2-CHART LAYOUT + AUTO-SYNCED WATCHLIST & PINE EXPORT
                     # ==========================================================
                     st.divider()
                     st.subheader("📺 TradingView 2-Chart Multi-Index Export (NIFTY • BANKNIFTY • SENSEX)")
-                    st.caption("Pick 2+ strikes per index (nearest active expiry). Exports a TradingView Watchlist (.txt) and 1 Master Pine Script string.")
+                    st.caption("Automatically syncs with strikes selected above (defaults to 2 closest ATM strikes per index).")
 
                     tv_target_indices = [i for i in ["NIFTY", "BANKNIFTY", "SENSEX"] if i in near_idx["TckrSymb"].values]
                     tv_cols = st.columns(max(len(tv_target_indices), 1))
@@ -1958,33 +1964,32 @@ if bse_files or nse_files:
                         if not idx_sub.empty:
                             n_exp = idx_sub["XpryDt"].min()
                             idx_sub = idx_sub[idx_sub["XpryDt"] == n_exp].copy()
-                            idx_sub["Strk_Int"] = idx_sub["StrkPric"].apply(lambda x: int(x) if float(x).is_integer() else round(float(x), 2))
+                            avail_k = sorted([int(x) if float(x).is_integer() else round(float(x), 2) for x in idx_sub["StrkPric"].unique()])
                             sp_v = float(near_idx.loc[near_idx["TckrSymb"] == idx_name, "ClsPric"].iloc[0])
-                            avail_k = sorted(idx_sub["Strk_Int"].unique())
-                            def_2 = sorted(sorted(avail_k, key=lambda s: abs(s - sp_v))[:2])
+
+                            # Use strikes picked in the top inspector if available; otherwise auto-pick 2 closest ATM strikes
+                            saved_k = st.session_state.get(f"saved_strikes_{dt}_{idx_name}", [])
+                            valid_saved = [k for k in saved_k if k in avail_k]
+                            auto_def = valid_saved if valid_saved else sorted(sorted(avail_k, key=lambda s: abs(float(s) - sp_v))[:2])
+
                             tv_selections[idx_name] = col_ui.multiselect(
                                 f"{idx_name} Strikes ({n_exp})",
                                 options=avail_k,
-                                default=def_2,
-                                key=f"tv_multi_{idx_name}_{dt}"
+                                default=auto_def,
+                                key=f"tv_auto_{idx_name}_{dt}_{hash(tuple(auto_def))}"
                             )
 
                     tv_wl_txt, tv_pine_str = build_tv_multi_index_export(active_fo, near_idx, tv_selections)
                     if tv_pine_str:
-                        ex_c1, ex_c2 = st.columns([2.5, 1])
-                        ex_c1.text_input(
-                            "📋 Copy & Paste into TradingView Pine Script Indicator (All Indices Combined):",
-                            value=tv_pine_str,
-                            key=f"tv_pine_box_{dt}"
-                        )
-                        ex_c2.download_button(
+                        st.markdown("**📋 Copy & Paste into TradingView Pine Script Indicator (Click the Copy Icon on the Right):**")
+                        st.code(tv_pine_str, language="text")
+                        st.download_button(
                             "📥 Download TradingView Watchlist (.txt)",
                             data=tv_wl_txt.encode("utf-8"),
                             file_name=f"TV_Options_Watchlist_{dt}.txt",
                             mime="text/plain",
                             key=f"tv_wl_dl_{dt}"
                         )
-
                     
                     # ==========================================================
                     # AUTOMATED INDEX EOD TRAP PLAYBOOK & FYERS EXECUTION ENGINE
