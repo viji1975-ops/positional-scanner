@@ -685,6 +685,64 @@ def format_fyers_option_symbol(sym, expiry_str, strike, opt_tp, all_expiries_for
     dd = dt_exp.strftime("%d")
     return f"{exch}:{sym}{yy}{m_code}{dd}{k_str}{opt_tp}"
 
+def format_tv_option_symbol(sym, expiry_str, strike):
+    """Formats NSE/BSE Index Option tickers for TradingView (e.g., NSE:NIFTY261215C26000)."""
+    exch = "BSE" if sym in ("SENSEX", "BANKEX") else "NSE"
+    dt_exp = pd.to_datetime(expiry_str)
+    yymmdd = dt_exp.strftime("%y%m%d")
+    k_str = str(int(strike)) if float(strike).is_integer() else str(round(float(strike), 2))
+    return f"{exch}:{sym}{yymmdd}C{k_str}", f"{exch}:{sym}{yymmdd}P{k_str}"
+
+def build_tv_multi_index_export(active_fo, near_idx_df, selected_strikes_dict):
+    """Builds TradingView Watchlist (.txt) and Pine Script Master String across NIFTY, BANKNIFTY & SENSEX."""
+    wl_lines = []
+    pine_entries = []
+
+    for idx_sym, strikes in selected_strikes_dict.items():
+        if not strikes:
+            continue
+        sub = active_fo[
+            (active_fo["FinInstrmTp"] == "IDO") &
+            (active_fo["TckrSymb"].astype(str).str.strip() == idx_sym) &
+            (active_fo["OptnTp"].isin(["CE", "PE"]))
+        ].copy()
+        if sub.empty:
+            continue
+
+        near_exp = sub["XpryDt"].min()
+        sub = sub[sub["XpryDt"] == near_exp].copy()
+        sub["Strk_Int"] = sub["StrkPric"].apply(lambda x: int(x) if float(x).is_integer() else round(float(x), 2))
+        sub = sub[sub["Strk_Int"].isin(strikes)].sort_values(["Strk_Int", "OptnTp"])
+        if sub.empty:
+            continue
+
+        sub["Chg%"] = np.where(
+            sub["PrvsClsgPric"] > 0,
+            ((sub["ClsPric"] - sub["PrvsClsgPric"]) / sub["PrvsClsgPric"]) * 100,
+            0.0
+        )
+        sub["Act_Tag"] = np.where(
+            (sub["Chg%"] > 0) & (sub["ChngInOpnIntrst"] > 0), "BUYING",
+            np.where((sub["Chg%"] < 0) & (sub["ChngInOpnIntrst"] > 0), "WRITING",
+            np.where(sub["Chg%"] > 0, "COVERING", "UNWINDING"))
+        )
+
+        wl_lines.append(f"###{idx_sym}")
+        for k in sorted(strikes):
+            ce_tv, pe_tv = format_tv_option_symbol(idx_sym, near_exp, k)
+            wl_lines.extend([ce_tv, pe_tv])
+
+        for _, r in sub.iterrows():
+            k_val = r["Strk_Int"]
+            opt_tp = r["OptnTp"]
+            close_px = round(float(r["ClsPric"]), 2)
+            oi_chg = int(r["ChngInOpnIntrst"])
+            act_tag = r["Act_Tag"]
+            # Key format: NIFTY_26000_CE:180.25:2305680:WRITING
+            pine_entries.append(f"{idx_sym}_{k_val}_{opt_tp}:{close_px}:{oi_chg}:{act_tag}")
+
+    return "\n".join(wl_lines), ",".join(pine_entries)
+
 def extract_index_eod_traps(active_fo, idx_sym, exp_dt, spot_px=None, allowed_strikes=None, scope_mode="selected"):
     """Finds top trapped CE & PE Option Writing strikes using either Selected Strikes or ATM Zone (±1.5%)."""
     sub = active_fo[
@@ -1873,6 +1931,52 @@ if bse_files or nse_files:
                             cols_c = ["TckrSymb", "Strk_Int", "OptnTp", "ClsPric", "Chg%", "TtlTradgVol", "Cr", "OpnIntrst", "ChngInOpnIntrst", "Activity"]
                             ren_c = {"TckrSymb": "Index", "Strk_Int": "Strike", "OptnTp": "Type", "ClsPric": "Close", "TtlTradgVol": "Volume", "OpnIntrst": "OI", "ChngInOpnIntrst": "OI_Chg"}
                             st.dataframe(sub_chain[cols_c].rename(columns=ren_c), use_container_width=True, hide_index=True)
+                    # ==========================================================
+                    # TRADINGVIEW 2-CHART LAYOUT + WATCHLIST & PINE SCRIPT EXPORT
+                    # ==========================================================
+                    st.divider()
+                    st.subheader("📺 TradingView 2-Chart Multi-Index Export (NIFTY • BANKNIFTY • SENSEX)")
+                    st.caption("Pick 2+ strikes per index (nearest active expiry). Exports a TradingView Watchlist (.txt) and 1 Master Pine Script string.")
+
+                    tv_target_indices = [i for i in ["NIFTY", "BANKNIFTY", "SENSEX"] if i in near_idx["TckrSymb"].values]
+                    tv_cols = st.columns(max(len(tv_target_indices), 1))
+                    tv_selections = {}
+
+                    for col_ui, idx_name in zip(tv_cols, tv_target_indices):
+                        idx_sub = active_fo[
+                            (active_fo["FinInstrmTp"] == "IDO") &
+                            (active_fo["TckrSymb"].astype(str).str.strip() == idx_name) &
+                            (active_fo["OptnTp"].isin(["CE", "PE"]))
+                        ].copy()
+                        if not idx_sub.empty:
+                            n_exp = idx_sub["XpryDt"].min()
+                            idx_sub = idx_sub[idx_sub["XpryDt"] == n_exp].copy()
+                            idx_sub["Strk_Int"] = idx_sub["StrkPric"].apply(lambda x: int(x) if float(x).is_integer() else round(float(x), 2))
+                            sp_v = float(near_idx.loc[near_idx["TckrSymb"] == idx_name, "ClsPric"].iloc[0])
+                            avail_k = sorted(idx_sub["Strk_Int"].unique())
+                            def_2 = sorted(sorted(avail_k, key=lambda s: abs(s - sp_v))[:2])
+                            tv_selections[idx_name] = col_ui.multiselect(
+                                f"{idx_name} Strikes ({n_exp})",
+                                options=avail_k,
+                                default=def_2,
+                                key=f"tv_multi_{idx_name}_{dt}"
+                            )
+
+                    tv_wl_txt, tv_pine_str = build_tv_multi_index_export(active_fo, near_idx, tv_selections)
+                    if tv_pine_str:
+                        ex_c1, ex_c2 = st.columns([2.5, 1])
+                        ex_c1.text_input(
+                            "📋 Copy & Paste into TradingView Pine Script Indicator (All Indices Combined):",
+                            value=tv_pine_str,
+                            key=f"tv_pine_box_{dt}"
+                        )
+                        ex_c2.download_button(
+                            "📥 Download TradingView Watchlist (.txt)",
+                            data=tv_wl_txt.encode("utf-8"),
+                            file_name=f"TV_Options_Watchlist_{dt}.txt",
+                            mime="text/plain",
+                            key=f"tv_wl_dl_{dt}"
+                        )
                     
                     # ==========================================================
                     # AUTOMATED INDEX EOD TRAP PLAYBOOK & FYERS EXECUTION ENGINE
