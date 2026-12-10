@@ -686,12 +686,13 @@ def format_fyers_option_symbol(sym, expiry_str, strike, opt_tp, all_expiries_for
     return f"{exch}:{sym}{yy}{m_code}{dd}{k_str}{opt_tp}"
 
 def format_tv_option_symbol(sym, expiry_str, strike):
-    """Formats NSE/BSE Index Option tickers for TradingView (e.g., NSE:NIFTY261215C26000)."""
-    exch = "BSE" if sym in ("SENSEX", "BANKEX") else "NSE"
+    """Formats NSE Index Options for TradingView; falls back to BSE:SENSEX spot since TV lacks BSE option feeds."""
+    if sym in ("SENSEX", "BANKEX"):
+        return f"BSE:{sym}", f"BSE:{sym}"
     dt_exp = pd.to_datetime(expiry_str)
     yymmdd = dt_exp.strftime("%y%m%d")
     k_str = str(int(strike)) if float(strike).is_integer() else str(round(float(strike), 2))
-    return f"{exch}:{sym}{yymmdd}C{k_str}", f"{exch}:{sym}{yymmdd}P{k_str}"
+    return f"NSE:{sym}{yymmdd}C{k_str}", f"NSE:{sym}{yymmdd}P{k_str}"
 
 def build_tv_multi_index_export(active_fo, near_idx_df, selected_strikes_dict):
     """Builds TradingView Watchlist (.txt) and Pine Script Master String across NIFTY, BANKNIFTY & SENSEX."""
