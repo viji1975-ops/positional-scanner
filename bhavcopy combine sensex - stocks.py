@@ -1970,7 +1970,7 @@ if bse_files or nse_files:
                             # Use strikes picked in the top inspector if available; otherwise auto-pick 2 closest ATM strikes
                             saved_k = st.session_state.get(f"saved_strikes_{dt}_{idx_name}", [])
                             valid_saved = [k for k in saved_k if k in avail_k]
-                            auto_def = valid_saved if valid_saved else sorted(sorted(avail_k, key=lambda s: abs(float(s) - sp_v))[:2])
+                            auto_def = valid_saved if valid_saved else sorted(sorted(avail_k, key=lambda s: abs(float(s) - sp_v))[:3])
 
                             tv_selections[idx_name] = col_ui.multiselect(
                                 f"{idx_name} Strikes ({n_exp})",
