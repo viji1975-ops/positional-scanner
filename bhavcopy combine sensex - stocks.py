@@ -1939,8 +1939,10 @@ if bse_files or nse_files:
                             ren_c = {"TckrSymb": "Index", "Strk_Int": "Strike", "OptnTp": "Type", "ClsPric": "Close", "TtlTradgVol": "Volume", "OpnIntrst": "OI", "ChngInOpnIntrst": "OI_Chg"}
                             st.dataframe(sub_chain[cols_c].rename(columns=ren_c), use_container_width=True, hide_index=True)
 
-                            if sel_idx in ("NIFTY", "BANKNIFTY", "SENSEX") and sel_strikes:
-                                st.session_state[f"saved_strikes_{dt}_{sel_idx}"] = sel_strikes
+                        if sel_idx in ("NIFTY", "BANKNIFTY", "SENSEX") and not sub_chain.empty:
+                            st.session_state[f"saved_strikes_{dt}_{sel_idx}"] = sorted(sub_chain["Strk_Int"].unique().tolist())
+
+
 
                     # ==========================================================
                     # TRADINGVIEW 2-CHART LAYOUT + AUTO-SYNCED WATCHLIST & PINE EXPORT
