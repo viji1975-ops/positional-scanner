@@ -695,8 +695,9 @@ def format_tv_option_symbol(sym, expiry_str, strike):
     return f"NSE:{sym}{yymmdd}C{k_str}", f"NSE:{sym}{yymmdd}P{k_str}"
 
 def build_tv_multi_index_export(active_fo, near_idx_df, selected_strikes_dict):
-    """Builds TradingView Watchlist (.txt) and Pine Script Master String across NIFTY, BANKNIFTY & SENSEX."""
+    """Builds TradingView Watchlist (.txt), FYERS Watchlist (.csv), and Pine Script Master String."""
     wl_lines = []
+    fyers_rows = []
     pine_entries = []
 
     for idx_sym, strikes in selected_strikes_dict.items():
@@ -713,7 +714,6 @@ def build_tv_multi_index_export(active_fo, near_idx_df, selected_strikes_dict):
         near_exp = sub["XpryDt"].min()
         sub = sub[sub["XpryDt"] == near_exp].copy()
 
-        # Normalize both dataframe strikes and selected strikes to 2-decimal floats for 100% match
         sub["Strk_Float"] = pd.to_numeric(sub["StrkPric"], errors="coerce").round(2)
         target_floats = [round(float(x), 2) for x in strikes]
 
@@ -732,12 +732,18 @@ def build_tv_multi_index_export(active_fo, near_idx_df, selected_strikes_dict):
             np.where(sub["Chg%"] > 0, "COVERING", "UNWINDING"))
         )
 
+        # TradingView Watchlist lines
         wl_lines.append(f"###{idx_sym}")
         for k in sorted(target_floats):
             ce_tv, pe_tv = format_tv_option_symbol(idx_sym, near_exp, k)
             wl_lines.append(ce_tv)
             if pe_tv != ce_tv:
                 wl_lines.append(pe_tv)
+
+            # FYERS Web Watchlist CSV rows (includes live BSE:SENSEX CE/PE options)
+            ce_fy, pe_fy = format_fyers_option_symbol(idx_sym, near_exp, k)
+            fyers_rows.append({"Symbol": ce_fy})
+            fyers_rows.append({"Symbol": pe_fy})
 
         for _, r in sub.iterrows():
             k_raw = float(r["Strk_Float"])
@@ -748,7 +754,8 @@ def build_tv_multi_index_export(active_fo, near_idx_df, selected_strikes_dict):
             act_tag = r["Act_Tag"]
             pine_entries.append(f"{idx_sym}_{k_val}_{opt_tp}:{close_px}:{oi_chg}:{act_tag}")
 
-    return "\n".join(wl_lines), ",".join(pine_entries)
+    fyers_csv = pd.DataFrame(fyers_rows).to_csv(index=False) if fyers_rows else ""
+    return "\n".join(wl_lines), fyers_csv, ",".join(pine_entries)
 
 def extract_index_eod_traps(active_fo, idx_sym, exp_dt, spot_px=None, allowed_strikes=None, scope_mode="selected"):
     """Finds top trapped CE & PE Option Writing strikes using either Selected Strikes or ATM Zone (±1.5%)."""
@@ -1979,18 +1986,26 @@ if bse_files or nse_files:
                                 key=f"tv_auto_{idx_name}_{dt}_{hash(tuple(auto_def))}"
                             )
 
-                    tv_wl_txt, tv_pine_str = build_tv_multi_index_export(active_fo, near_idx, tv_selections)
+                    tv_wl_txt, fy_wl_csv, tv_pine_str = build_tv_multi_index_export(active_fo, near_idx, tv_selections)
                     if tv_pine_str:
-                        st.markdown("**📋 Copy & Paste into TradingView Pine Script Indicator (Click the Copy Icon on the Right):**")
+                        st.markdown("**📋 Copy & Paste into TradingView / FYERS Pine Script Indicator (Click the Copy Icon on the Right):**")
                         st.code(tv_pine_str, language="text")
-                        st.download_button(
+                        dl_c1, dl_c2 = st.columns(2)
+                        dl_c1.download_button(
                             "📥 Download TradingView Watchlist (.txt)",
                             data=tv_wl_txt.encode("utf-8"),
                             file_name=f"TV_Options_Watchlist_{dt}.txt",
                             mime="text/plain",
                             key=f"tv_wl_dl_{dt}"
                         )
-                    
+                        dl_c2.download_button(
+                            "📥 Download FYERS Web Watchlist (.csv - Includes Live SENSEX Options)",
+                            data=fy_wl_csv.encode("utf-8"),
+                            file_name=f"FYERS_Options_Watchlist_{dt}.csv",
+                            mime="text/csv",
+                            key=f"fy_wl_dl_{dt}"
+                        )
+
                     # ==========================================================
                     # AUTOMATED INDEX EOD TRAP PLAYBOOK & FYERS EXECUTION ENGINE
                     # ==========================================================
