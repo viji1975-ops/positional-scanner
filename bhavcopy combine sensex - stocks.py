@@ -1940,7 +1940,7 @@ if bse_files or nse_files:
                             st.dataframe(sub_chain[cols_c].rename(columns=ren_c), use_container_width=True, hide_index=True)
 
                             if sel_idx in ("NIFTY", "BANKNIFTY", "SENSEX") and sel_strikes:
-                            st.session_state[f"saved_strikes_{dt}_{sel_idx}"] = sel_strikes
+                                st.session_state[f"saved_strikes_{dt}_{sel_idx}"] = sel_strikes
 
                     # ==========================================================
                     # TRADINGVIEW 2-CHART LAYOUT + AUTO-SYNCED WATCHLIST & PINE EXPORT
