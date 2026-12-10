@@ -766,7 +766,7 @@ def build_tv_multi_index_export(active_fo, near_idx_df, selected_strikes_dict):
             act_tag = r["Act_Tag"]
             pine_entries.append(f"{idx_sym}_{k_val}_{opt_tp}:{close_px}:{oi_chg}:{act_tag}")
 
-    fyers_csv = pd.DataFrame(fyers_rows).to_csv(index=False) if fyers_rows else ""
+    fyers_csv = ",".join([r["Symbol"] for r in fyers_rows]) if fyers_rows else ""
     return "\n".join(wl_lines), fyers_csv, ",".join(pine_entries)
 
 def extract_index_eod_traps(active_fo, idx_sym, exp_dt, spot_px=None, allowed_strikes=None, scope_mode="selected"):
