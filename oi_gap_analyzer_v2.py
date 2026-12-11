@@ -780,8 +780,12 @@ with tab_live:
         itm_pe, atm_pe = int(atm + step), int(atm)
         atm_ce_ltp = round(float(ce_live.loc[atm, "ltp"]), 1) if atm in ce_live.index else 0.0
         atm_pe_ltp = round(float(pe_live.loc[atm, "ltp"]), 1) if atm in pe_live.index else 0.0
-        ce_target = int(res_wall) if res_wall > atm else int(atm + 2 * step)
-        pe_target = int(sup_wall) if sup_wall < atm else int(atm - 2 * step)
+        near_ce_tgt = int(atm + 2 * step)
+        near_pe_tgt = int(atm - 2 * step)
+        outer_ce_wall = int(res_wall) if res_wall > near_ce_tgt else int(atm + 4 * step)
+        outer_pe_wall = int(sup_wall) if sup_wall < near_pe_tgt else int(atm - 4 * step)
+        ce_target = f"{near_ce_tgt} (Outer Wall: {outer_ce_wall})"
+        pe_target = f"{near_pe_tgt} (Outer Wall: {outer_pe_wall})"
 
         with unified_grade_slot.container():
             if sig_state == "PIN":
@@ -793,13 +797,13 @@ with tab_live:
                 st.success(
                     f"🏆 **UNIFIED GRADE: A+ BULLISH SETUP ({idx}) [3/3 Engines Aligned]** `[Triggered at {trig_time}]` — "
                     f"10-Sec ATM Breakout + Institutional Bullish Flow + EOD Call Trap confirmed! "
-                    f"**Focus: Buy {itm_ce} CE / {atm_ce} CE (@ ₹{atm_ce_ltp}) | Target: {ce_target} Wall.**"
+                    f"**Focus: Buy {itm_ce} CE / {atm_ce} CE (@ ₹{atm_ce_ltp}) | Target: {ce_target}.**"
                 )
             elif sig_state == "A+_BEAR":
                 st.error(
                     f"🏆 **UNIFIED GRADE: A+ BEARISH SETUP ({idx}) [3/3 Engines Aligned]** `[Triggered at {trig_time}]` — "
                     f"10-Sec ATM Breakdown + Institutional Bearish Flow + EOD Put Trap confirmed! "
-                    f"**Focus: Buy {itm_pe} PE / {atm_pe} PE (@ ₹{atm_pe_ltp}) | Target: {pe_target} Wall.**"
+                    f"**Focus: Buy {itm_pe} PE / {atm_pe} PE (@ ₹{atm_pe_ltp}) | Target: {pe_target}.**"
                 )
             elif sig_state == "B_BULL":
                 st.info(
