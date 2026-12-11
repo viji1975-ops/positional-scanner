@@ -824,6 +824,44 @@ with tab_live:
                     f"⛔ **UNIFIED GRADE: NO-TRADE ({idx}) [Mixed Signals]** `[Since {trig_time}]` — "
                     f"Engines are not aligned yet (`Bull {bull_score}/3` vs `Bear {bear_score}/3`). Wait for clear direction."
                 )
+            # --- 📜 LIVE INTRADAY SIGNAL LOG (AUTO-RECORDS A+ & B ALERTS) ---
+            today_key = pd.Timestamp.now(tz="Asia/Kolkata").strftime("%Y%m%d")
+            log_mem_key = f"signal_log_{idx}_{today_key}"
+            if log_mem_key not in st.session_state:
+                st.session_state[log_mem_key] = []
+
+            if sig_state in ["A+_BULL", "A+_BEAR", "B_BULL", "B_BEAR"]:
+                grade_labels = {
+                    "A+_BULL": "🏆 A+ BULLISH [3/3]",
+                    "A+_BEAR": "🏆 A+ BEARISH [3/3]",
+                    "B_BULL": "✅ B BULLISH [2/3]",
+                    "B_BEAR": "✅ B BEARISH [2/3]",
+                }
+                rec_action = (
+                    f"Buy {itm_ce} / {atm_ce} CE (@ ₹{atm_ce_ltp})"
+                    if "BULL" in sig_state
+                    else f"Buy {itm_pe} / {atm_pe} PE (@ ₹{atm_pe_ltp})"
+                )
+                tgt_wall = f"{ce_target} CE" if "BULL" in sig_state else f"{pe_target} PE"
+                cur_entry_sig = f"{sig_state}_{atm_ce if 'BULL' in sig_state else atm_pe}"
+
+                # Log only when a new A+/B setup starts or steps up to a new ATM strike
+                last_sig = st.session_state[log_mem_key][-1]["_sig_id"] if st.session_state[log_mem_key] else ""
+                if cur_entry_sig != last_sig:
+                    st.session_state[log_mem_key].append({
+                        "_sig_id": cur_entry_sig,
+                        "Time (IST)": pd.Timestamp.now(tz="Asia/Kolkata").strftime("%I:%M:%S %p"),
+                        "Index": idx,
+                        "Unified Grade": grade_labels[sig_state],
+                        "Spot": round(float(live_price), 2),
+                        "Action & Trigger LTP": rec_action,
+                        "Target Wall": tgt_wall,
+                    })
+
+            if st.session_state[log_mem_key]:
+                with st.expander(f"📜 Live Intraday Signal Log ({idx} — {len(st.session_state[log_mem_key])} Alerts Today)", expanded=False):
+                    log_df = pd.DataFrame(st.session_state[log_mem_key]).drop(columns=["_sig_id"])
+                    st.dataframe(log_df.iloc[::-1], hide_index=True, use_container_width=True)
     
     if not live_chain:
         st.info("Enter your Fyers App ID and Access Token in the sidebar to view live intraday & institutional analysis.")
