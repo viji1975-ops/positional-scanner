@@ -28,18 +28,28 @@ if "stk_bhav_store" not in st.session_state:
     st.session_state["stk_bhav_store"] = {}
 
 
-def parse_all_fo_stocks(files):
+@st.cache_data(show_spinner="Parsing NSE F&O Stocks (Memory-Optimized)...")
+def parse_all_fo_stocks(file_blobs):
     """
-    Parses ALL NSE F&O Stock Options (STO / OPTSTK) across uploaded Bhavcopy files.
-    Auto-extracts each stock's exact Lot Size, Strike Step, and latest EOD Surge ranking.
+    Memory-optimized parser for NSE F&O Stock Options (STO / OPTSTK).
+    Reads only essential columns and keeps the latest 5 trading dates to stay well within 1GB Cloud RAM.
     """
     frames = []
-    for f in files:
+    keep_cols = {
+        "TckrSymb", "FinInstrmTp", "TradDt", "XpryDt",
+        "StrkPric", "OptnTp", "ClsPric", "OpnIntrst", "ChngInOpnIntrst",
+        "UndrlygPric", "NewBrdLotQty", "LOT_SIZE", "BrdLotQty",
+    }
+    for fname, raw_bytes in file_blobs:
         try:
-            df = read_bhav_file(f)
+            buf = io.BytesIO(raw_bytes)
+            buf.name = fname
+            df = read_bhav_file(buf)
             if df is None or df.empty:
                 continue
             df = _normalize_bhav_columns(df)
+            df = df[[c for c in df.columns if c in keep_cols]].copy()
+
             req = {
                 "TckrSymb", "FinInstrmTp", "TradDt", "XpryDt",
                 "StrkPric", "OptnTp", "ClsPric", "OpnIntrst", "ChngInOpnIntrst",
@@ -47,23 +57,23 @@ def parse_all_fo_stocks(files):
             if not req.issubset(set(df.columns)):
                 continue
 
-            df["TckrSymb"] = df["TckrSymb"].astype(str).str.strip().str.upper()
             df["FinInstrmTp"] = df["FinInstrmTp"].astype(str).str.strip().str.upper()
             df["OptnTp"] = df["OptnTp"].astype(str).str.strip().str.upper()
+            df = df[(df["FinInstrmTp"].isin(["STO", "OPTSTK"])) & (df["OptnTp"].isin(["CE", "PE"]))].copy()
+            if df.empty:
+                continue
 
-            # Preserve Lot Size column if available in UDiFF or Legacy Bhavcopy
+            df["TckrSymb"] = df["TckrSymb"].astype(str).str.strip().str.upper()
             lot_col = next((c for c in ["NewBrdLotQty", "LOT_SIZE", "BrdLotQty"] if c in df.columns), None)
-            df["LotSize"] = pd.to_numeric(df[lot_col], errors="coerce").fillna(1).astype(int) if lot_col else 1
+            df["LotSize"] = pd.to_numeric(df[lot_col], errors="coerce").fillna(1).astype("int32") if lot_col else 1
 
-            sub = df[
-                (df["FinInstrmTp"].isin(["STO", "OPTSTK"]))
-                & (df["OptnTp"].isin(["CE", "PE"]))
-            ].copy()
+            for drop_c in ["NewBrdLotQty", "LOT_SIZE", "BrdLotQty"]:
+                if drop_c in df.columns:
+                    df.drop(columns=[drop_c], inplace=True)
 
-            if not sub.empty:
-                frames.append(sub)
-        except Exception as e:
-            st.warning(f"Skipped {getattr(f, 'name', 'file')}: {e}")
+            frames.append(df)
+        except Exception:
+            pass
 
     if not frames:
         return None
@@ -74,12 +84,11 @@ def parse_all_fo_stocks(files):
     master = master.dropna(subset=["TradDt", "XpryDt"])
 
     for num_col in ["StrkPric", "ClsPric", "OpnIntrst", "ChngInOpnIntrst"]:
-        master[num_col] = pd.to_numeric(master[num_col], errors="coerce").fillna(0.0)
+        master[num_col] = pd.to_numeric(master[num_col], errors="coerce").fillna(0.0).astype("float32")
 
     master = master.drop_duplicates(subset=["TradDt", "TckrSymb", "XpryDt", "StrkPric", "OptnTp"], keep="last")
-    recent_dates = sorted(master["TradDt"].unique())[-25:]
+    recent_dates = sorted(master["TradDt"].unique())[-5:]
     return master[master["TradDt"].isin(recent_dates)].copy()
-
 
 def build_stock_metadata_and_ranking(all_stk_df, skip_expired=True):
     """
