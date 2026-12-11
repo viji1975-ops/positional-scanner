@@ -198,12 +198,15 @@ with tab_live:
         m3.metric("Live Call Wall", f"{int(res_wall)} CE")
         m4.metric("Live Put Wall", f"{int(sup_wall)} PE")
 
-        if not trapped_ce.empty and live_pcr > 0.90:
+        pe_lots_tot = int((lc_df[lc_df["option_type"] == "PE"]["oich"] / lot_size).sum())
+        ce_lots_tot = int((lc_df[lc_df["option_type"] == "CE"]["oich"] / lot_size).sum())
+
+        if not trapped_ce.empty and live_pcr > 0.85 and pe_lots_tot >= ce_lots_tot:
             call_sq = True
-            st.success(f"🚀 LIVE CALL SQUEEZE ({idx}): Unwinding confirmed at {trapped_ce.index.tolist()[:4]}. Best Strike: **{int(atm - step)} CE**")
-        if not trapped_pe.empty and live_pcr < 0.85:
+            st.success(f"🚀 LIVE CALL SQUEEZE ({idx}): Unwinding confirmed at {trapped_ce.index.tolist()[:3]}. Best Strike: **{int(atm)} CE**")
+        if not trapped_pe.empty and live_pcr < 0.80 and ce_lots_tot > pe_lots_tot:
             put_sq = True
-            st.error(f"🔻 LIVE PUT SQUEEZE ({idx}): Unwinding confirmed at {trapped_pe.index.tolist()[:4]}. Best Strike: **{int(atm + step)} PE**")
+            st.error(f"🔻 LIVE PUT SQUEEZE ({idx}): Unwinding confirmed at {trapped_pe.index.tolist()[:3]}. Best Strike: **{int(atm)} PE**")
         if not call_sq and not put_sq:
             st.info(f"No confirmed live squeeze. Resistance: **{int(res_wall)} CE** | Support: **{int(sup_wall)} PE**")
 
