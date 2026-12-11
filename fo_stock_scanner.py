@@ -217,6 +217,35 @@ client_id = st.sidebar.text_input("Fyers App ID (Client ID)", placeholder="e.g. 
 
 with st.sidebar.expander("🔑 Generate Today's Fyers Access Token"):
     secret_id = st.text_input("Fyers Secret ID", type="password", key="stk_sec")
+    redir_uri = st.text_input("Redirect URI", value="https://127.0.0.1", key="stk_redir")
+    if client_id and secret_id:
+        from fyers_apiv3 import fyersModel
+        sess = fyersModel.SessionModel(
+            client_id=client_id.strip(),
+            secret_key=secret_id.strip(),
+            redirect_uri=redir_uri.strip(),
+            response_type="code",
+            grant_type="authorization_code",
+        )
+        st.markdown(f"1. [Click here to Login to Fyers]({sess.generate_authcode()})")
+        redir_url = st.text_input("2. Paste full redirected URL here:", key="stk_rurl")
+        if st.button("Generate Access Token", key="stk_gen_tok") and redir_url:
+            try:
+                parsed = urllib.parse.urlparse(redir_url.strip())
+                q = urllib.parse.parse_qs(parsed.query)
+                code = next(iter(q["auth_code"])) if "auth_code" in q else redir_url.strip()
+                sess.set_token(code.strip())
+                resp = sess.generate_token()
+                if "access_token" in resp:
+                    st.session_state["fyers_token"] = resp["access_token"]
+                    st.success("Token applied!")
+                else:
+                    st.error(f"Error: {resp}")
+            except Exception as e:
+                st.error(f"Failed: {e}")
+
+token = st.sidebar.text_input("Fyers Access Token (Daily JWT)", value=st.session_state["fyers_token"], type="password", key="stk_tok")
+    
 def _fmt_strk(val):
     """Formats strike cleanly as integer if whole number (e.g., 1300), or float if fractional (e.g., 127.5)."""
     v = float(val)
