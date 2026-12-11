@@ -409,6 +409,58 @@ with tab_live:
                 action = f"Enter **{_fmt_strk(atm + step)} / {_fmt_strk(atm)} PE**; target **{_fmt_strk(dn_gate)}–{_fmt_strk(dn_gate - 2 * step)}**."
                 box_fn = st.error
             elif atm_ce_oich > 0 and atm_pe_oich > 0:
+                verdict = "⚖️ STRADDLE PIN (CHOPPY / RANGE-BOUND)"
+                action = f"**Do Not Buy Options**; {idx} is pinned around **{_fmt_strk(atm)}**."
+                box_fn = st.warning
+            else:
+                verdict = "⏳ LOW CONVICTION / ROLL-OVER"
+                action = "Both sides unwinding — wait for fresh institutional positioning."
+                box_fn = st.info
+
+            straddle_note = (
+                f"📈 Straddle Expanding (+₹{straddle_diff}) → True Momentum"
+                if straddle_diff > 0
+                else (f"📉 Straddle Shrinking (₹{straddle_diff}) → Writers Winning Theta" if straddle_diff < 0 else f"⏸️ Straddle Flat (₹{atm_straddle_ltp}) → Baseline Captured")
+            )
+
+            up_gate_lots = round(up_gate_oich / max(lot_size, 1))
+            dn_gate_lots = round(dn_gate_oich / max(lot_size, 1))
+
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric(f"ATM {_fmt_strk(atm)} CE Lots", f"{round(atm_ce_oich / max(lot_size, 1)):+,}", delta="Trapped" if atm_ce_oich < 0 else "Writing", delta_color="inverse")
+            k2.metric(f"ATM {_fmt_strk(atm)} PE Lots", f"{round(atm_pe_oich / max(lot_size, 1)):+,}", delta="Trapped" if atm_pe_oich < 0 else "Writing", delta_color="normal")
+            k3.metric("ATM Straddle LTP", f"₹{atm_straddle_ltp}", delta=f"{straddle_diff:+.2f}")
+            k4.metric("Active Battleground", f"{_fmt_strk(dn_gate)} – {_fmt_strk(up_gate)}")
+
+            box_fn(
+                f"**{verdict}** — {action}\n\n"
+                f"• **LTP Rule:** {straddle_note}\n"
+                f"• **Gate Check:** **{_fmt_strk(up_gate)} CE Gate:** {up_gate_lots:+,} lots | **{_fmt_strk(dn_gate)} PE Gate:** {dn_gate_lots:+,} lots"
+            )
+
+            battle_strikes = [s for s in ce_live.index if (atm - 4 * step) <= s <= (atm + 4 * step)]
+            diag_rows = []
+            for s in sorted(battle_strikes):
+                c_oich = int(ce_live.loc[s, "oich"])
+                p_oich = int(pe_live.loc[s, "oich"]) if s in pe_live.index else 0
+                c_ltp = float(ce_live.loc[s, "ltp"])
+                p_ltp = float(pe_live.loc[s, "ltp"]) if s in pe_live.index else 0.0
+                sig = (
+                    "🟢 Bullish Support / CE Unwinding" if (p_oich > 0 and c_oich <= 0)
+                    else ("🔴 Bearish Resistance / PE Unwinding" if (c_oich > 0 and p_oich <= 0)
+                    else ("🟡 Straddle Writing (Pin Zone)" if (c_oich > 0 and p_oich > 0) else "⚪ Dual Unwinding"))
+                )
+                diag_rows.append({
+                    "Strike": _fmt_strk(s),
+                    "Zone": "📍 ATM" if s == atm else ("🛡️ Support Side" if s < atm else "🧱 Resistance Side"),
+                    "CE LTP": c_ltp,
+                    "CE Lots Chg": int(round(c_oich / max(lot_size, 1))),
+                    "PE LTP": p_ltp,
+                    "PE Lots Chg": int(round(p_oich / max(lot_size, 1))),
+                    "Automated Market Signal": sig,
+                })
+            st.dataframe(pd.DataFrame(diag_rows), hide_index=True, use_container_width=True)
+
         # ==============================================================================
         # 🏦 LIVE INSTITUTIONAL FOOTPRINT (STOCK-CALIBRATED WALL THRESHOLD)
         # ==============================================================================
@@ -588,3 +640,227 @@ with tab_live:
                     if ("CE", s) in trapped_strikes_map
                 ]
                 breached_pe_walls = [
+                    (s, pk, trapped_strikes_map[("PE", s)])
+                    for s, pk in st.session_state[wall_mem_key]["PE"].items()
+                    if ("PE", s) in trapped_strikes_map
+                ]
+
+                for b_strk, pk_lots, cur_lots in breached_ce_walls:
+                    st.toast(f"🚨 CALL WALL BREACH SQUEEZE ({idx}): {_fmt_strk(b_strk)} CE failed!", icon="🚨")
+                    st.error(
+                        f"🚨 **CALL WALL BREACH SQUEEZE ({idx}):** `{_fmt_strk(b_strk)} CE` was an active Step 4 ceiling "
+                        f"(**+{pk_lots:,} lots**) and has breached into Step 1 (**{cur_lots:+,} lots**)! "
+                        f"Enter **{_fmt_strk(b_strk)} / {_fmt_strk(b_strk + step)} CE** on 10-Sec ATM confirmation."
+                    )
+
+                for b_strk, pk_lots, cur_lots in breached_pe_walls:
+                    st.toast(f"🚨 PUT FLOOR BREACH SQUEEZE ({idx}): {_fmt_strk(b_strk)} PE failed!", icon="🚨")
+                    st.error(
+                        f"🚨 **PUT FLOOR BREACH SQUEEZE ({idx}):** `{_fmt_strk(b_strk)} PE` was an active Step 3 floor "
+                        f"(**+{pk_lots:,} lots**) and has breached into Step 1 (**{cur_lots:+,} lots**)! "
+                        f"Enter **{_fmt_strk(b_strk)} / {_fmt_strk(b_strk - step)} PE** on 10-Sec ATM confirmation."
+                    )
+
+                s1, s2 = st.columns(2)
+                with s1:
+                    st.info(
+                        "**Step 1 — Active Trend Fuel (Trapped EOD Blocks):**\n\n"
+                        + (", ".join(trapped_list[:5]) if trapped_list else "None crossed yet — waiting for initial breakout.")
+                    )
+                    st.success(
+                        f"**Step 3 — True Support Floors (`+{stk_wall_lots} Lots` Defense):**\n\n"
+                        + (", ".join(defending_pe[:4]) if defending_pe else f"No active Put defense (+{stk_wall_lots} lots) detected yet.")
+                    )
+                with s2:
+                    st.error(
+                        "**Step 2 — Trap Filter (`BREAKING DOWN` — Do NOT Buy Bounces):**\n\n"
+                        + (", ".join(breaking_pe[:4]) if breaking_pe else "No Put walls breaking down prematurely.")
+                    )
+                    st.warning(
+                        f"**Step 4 — Overhead Ceilings (`+{stk_wall_lots} Lots` Defense):**\n\n"
+                        + (", ".join(defending_ce[:4]) if defending_ce else f"No active Call ceilings (+{stk_wall_lots} lots) detected.")
+                    )
+
+                if action_rows:
+                    st.markdown(f"**📋 Live Execution Cheat Sheet ({idx})**")
+                    st.dataframe(pd.DataFrame(action_rows), hide_index=True, use_container_width=True)
+        # ==============================================================================
+        # 🏆 UNIFIED CROSS-MODULE SIGNAL BOX + SIGNAL LOG (TOP OF TAB 1)
+        # ==============================================================================
+        atm_bull = (atm in ce_live.index and atm in pe_live.index and ce_live.loc[atm, "oich"] < 0 and pe_live.loc[atm, "oich"] > 0)
+        atm_bear = (atm in ce_live.index and atm in pe_live.index and pe_live.loc[atm, "oich"] < 0 and ce_live.loc[atm, "oich"] > 0)
+        atm_pin  = (atm in ce_live.index and atm in pe_live.index and ce_live.loc[atm, "oich"] > 0 and pe_live.loc[atm, "oich"] > 0)
+
+        inst_bull = pe_lots > ce_lots * 1.25
+        inst_bear = ce_lots > pe_lots * 1.25
+
+        eod_bull = bool(breached_ce_walls) or any("**" in x and "CE**" in x for x in trapped_list) or call_sq
+        eod_bear = bool(breached_pe_walls) or any("**" in x and "PE**" in x for x in trapped_list) or put_sq
+
+        bull_score = sum([atm_bull, inst_bull, eod_bull])
+        bear_score = sum([atm_bear, inst_bear, eod_bear])
+
+        if atm_pin and bull_score < 2 and bear_score < 2:
+            sig_state = "PIN"
+        elif bull_score == 3:
+            sig_state = "A+_BULL"
+        elif bear_score == 3:
+            sig_state = "A+_BEAR"
+        elif bull_score == 2:
+            sig_state = "B_BULL"
+        elif bear_score == 2:
+            sig_state = "B_BEAR"
+        else:
+            sig_state = "NO_TRADE"
+
+        sig_mem_key = f"stk_unified_sig_{idx}"
+
+        def _find_stock_intraday_trigger_time(t_map):
+            try:
+                if use_fyers and client_id and token:
+                    from fyers_apiv3 import fyersModel
+                    f_hist = fyersModel.FyersModel(client_id=client_id.strip(), token=token.strip(), is_async=False)
+                    today_str = pd.Timestamp.now(tz="Asia/Kolkata").strftime("%Y-%m-%d")
+                    hist_resp = f_hist.history(data={
+                        "symbol": cfg["fyers"],
+                        "resolution": "5",
+                        "date_format": "1",
+                        "range_from": today_str,
+                        "range_to": today_str,
+                        "cont_flag": "1",
+                    })
+                    candles = hist_resp.get("candles", [])
+                    if candles:
+                        hdf = pd.DataFrame(candles, columns=["ts", "o", "h", "l", "c", "v"])
+                        hdf["dt"] = pd.to_datetime(hdf["ts"], unit="s", utc=True).dt.tz_convert("Asia/Kolkata")
+                        trapped_ce_s = [s for (o, s) in t_map if o == "CE"] or [float(s) for s in trapped_ce.index.tolist()]
+                        trapped_pe_s = [s for (o, s) in t_map if o == "PE"] or [float(s) for s in trapped_pe.index.tolist()]
+
+                        if "BULL" in sig_state and trapped_ce_s:
+                            break_lvl = min(trapped_ce_s)
+                            hit = hdf[hdf["c"] > break_lvl]
+                            if not hit.empty:
+                                return hit.iloc[0]["dt"].strftime("%d-%b-%Y %I:%M %p IST")
+                        elif "BEAR" in sig_state and trapped_pe_s:
+                            break_lvl = max(trapped_pe_s)
+                            hit = hdf[hdf["c"] < break_lvl]
+                            if not hit.empty:
+                                return hit.iloc[0]["dt"].strftime("%d-%b-%Y %I:%M %p IST")
+            except Exception:
+                pass
+            return pd.Timestamp.now(tz="Asia/Kolkata").strftime("%d-%b-%Y %I:%M:%S %p IST")
+
+        if sig_mem_key not in st.session_state or st.session_state[sig_mem_key]["state"] != sig_state:
+            st.session_state[sig_mem_key] = {
+                "state": sig_state,
+                "triggered_at": _find_stock_intraday_trigger_time(trapped_strikes_map),
+            }
+
+        trig_time = st.session_state[sig_mem_key]["triggered_at"]
+        itm_ce, atm_ce = _fmt_strk(atm - step), _fmt_strk(atm)
+        itm_pe, atm_pe = _fmt_strk(atm + step), _fmt_strk(atm)
+        atm_ce_ltp = round(float(ce_live.loc[atm, "ltp"]), 1) if atm in ce_live.index else 0.0
+        atm_pe_ltp = round(float(pe_live.loc[atm, "ltp"]), 1) if atm in pe_live.index else 0.0
+
+        near_ce_tgt = _fmt_strk(atm + 2 * step)
+        near_pe_tgt = _fmt_strk(atm - 2 * step)
+        outer_ce_wall = _fmt_strk(res_wall) if res_wall > (atm + 2 * step) else _fmt_strk(atm + 4 * step)
+        outer_pe_wall = _fmt_strk(sup_wall) if sup_wall < (atm - 2 * step) else _fmt_strk(atm - 4 * step)
+        ce_target = f"{near_ce_tgt} (Outer Wall: {outer_ce_wall})"
+        pe_target = f"{near_pe_tgt} (Outer Wall: {outer_pe_wall})"
+
+        with unified_grade_slot.container():
+            if sig_state == "PIN":
+                st.warning(
+                    f"⛔ **UNIFIED GRADE: NO-TRADE / STRADDLE PIN ({idx})** `[Active since {trig_time}]` — "
+                    f"ATM `{atm_ce}` is pinned by both Call & Put writers. Avoid naked option buying."
+                )
+            elif sig_state == "A+_BULL":
+                st.success(
+                    f"🏆 **UNIFIED GRADE: A+ BULLISH SETUP ({idx}) [3/3 Engines Aligned]** `[Triggered at {trig_time}]` — "
+                    f"10-Sec ATM Breakout + Institutional Bullish Flow + EOD Call Trap confirmed! "
+                    f"**Focus: Buy {itm_ce} CE / {atm_ce} CE (@ ₹{atm_ce_ltp}) | Target: {ce_target}.**"
+                )
+            elif sig_state == "A+_BEAR":
+                st.error(
+                    f"🏆 **UNIFIED GRADE: A+ BEARISH SETUP ({idx}) [3/3 Engines Aligned]** `[Triggered at {trig_time}]` — "
+                    f"10-Sec ATM Breakdown + Institutional Bearish Flow + EOD Put Trap confirmed! "
+                    f"**Focus: Buy {itm_pe} PE / {atm_pe} PE (@ ₹{atm_pe_ltp}) | Target: {pe_target}.**"
+                )
+            elif sig_state == "B_BULL":
+                st.info(
+                    f"✅ **UNIFIED GRADE: B BULLISH SETUP ({idx}) [2/3 Engines Aligned]** `[Triggered at {trig_time}]` — "
+                    f"Bullish momentum active (`ATM:{'✓' if atm_bull else '✗'} | Inst:{'✓' if inst_bull else '✗'} | EOD:{'✓' if eod_bull else '✗'}`). "
+                    f"**Focus: Buy {itm_ce} CE / {atm_ce} CE (Half-Size) | Target: {ce_target}.**"
+                )
+            elif sig_state == "B_BEAR":
+                st.info(
+                    f"✅ **UNIFIED GRADE: B BEARISH SETUP ({idx}) [2/3 Engines Aligned]** `[Triggered at {trig_time}]` — "
+                    f"Bearish momentum active (`ATM:{'✓' if atm_bear else '✗'} | Inst:{'✓' if inst_bear else '✗'} | EOD:{'✓' if eod_bear else '✗'}`). "
+                    f"**Focus: Buy {itm_pe} PE / {atm_pe} PE (Half-Size) | Target: {pe_target}.**"
+                )
+            else:
+                st.warning(
+                    f"⛔ **UNIFIED GRADE: NO-TRADE ({idx}) [Mixed Signals]** `[Since {trig_time}]` — "
+                    f"Engines are not aligned yet (`Bull {bull_score}/3` vs `Bear {bear_score}/3`). Wait for clear direction."
+                )
+
+            today_key = pd.Timestamp.now(tz="Asia/Kolkata").strftime("%Y%m%d")
+            log_mem_key = f"stk_signal_log_{idx}_{today_key}"
+            if log_mem_key not in st.session_state:
+                st.session_state[log_mem_key] = []
+
+            if sig_state in ["A+_BULL", "A+_BEAR", "B_BULL", "B_BEAR"]:
+                grade_labels = {
+                    "A+_BULL": "🏆 A+ BULLISH [3/3]",
+                    "A+_BEAR": "🏆 A+ BEARISH [3/3]",
+                    "B_BULL": "✅ B BULLISH [2/3]",
+                    "B_BEAR": "✅ B BEARISH [2/3]",
+                }
+                rec_action = (
+                    f"Buy {itm_ce} / {atm_ce} CE (@ ₹{atm_ce_ltp})"
+                    if "BULL" in sig_state
+                    else f"Buy {itm_pe} / {atm_pe} PE (@ ₹{atm_pe_ltp})"
+                )
+                tgt_wall = f"{ce_target}" if "BULL" in sig_state else f"{pe_target}"
+                cur_entry_sig = f"{sig_state}_{atm_ce if 'BULL' in sig_state else atm_pe}"
+
+                last_sig = st.session_state[log_mem_key][-1]["_sig_id"] if st.session_state[log_mem_key] else ""
+                if cur_entry_sig != last_sig:
+                    st.session_state[log_mem_key].append({
+                        "_sig_id": cur_entry_sig,
+                        "Triggered Time (IST)": trig_time,
+                        "Stock": idx,
+                        "Lot Size": lot_size,
+                        "Unified Grade": grade_labels[sig_state],
+                        "Spot": round(float(live_price), 2),
+                        "Action & Trigger LTP": rec_action,
+                        "Targets": tgt_wall,
+                    })
+
+            if st.session_state[log_mem_key]:
+                with st.expander(f"📜 Live Intraday Signal Log ({idx} — {len(st.session_state[log_mem_key])} Alerts Today)", expanded=False):
+                    log_df = pd.DataFrame(st.session_state[log_mem_key]).drop(columns=["_sig_id"])
+                    st.dataframe(log_df.iloc[::-1], hide_index=True, use_container_width=True)
+
+    if not live_chain:
+        st.info("Enter your Fyers App ID and Access Token in the sidebar to view live intraday & institutional analysis for F&O stocks.")
+
+with tab_eod:
+    if eod_master is not None and not eod_master.empty:
+        render_bhavcopy_section(eod_master, idx, live_price, skip_expired, part_csv)
+    else:
+        st.info(f"Upload NSE F&O Bhavcopy files above to view EOD positional & writer pain analysis for **{idx}**.")
+
+with tab_both:
+    render_confluence_tab_v2(
+        eod_master,
+        ce_live,
+        pe_live,
+        idx,
+        live_price,
+        step,
+        skip_expired,
+        call_sq,
+        put_sq,
+    )
