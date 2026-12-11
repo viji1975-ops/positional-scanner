@@ -317,6 +317,7 @@ def render_top_fo_stocks_radar(top_df, meta_dict, cid, tok):
 
 
 # Fetch Live Data for Selected F&O Stock
+manual_spot = st.sidebar.number_input("Simulated / Fallback Spot Price", value=float(cfg["spot"]), step=float(step), key="stk_man_spot")
 live_price, live_chain = manual_spot, []
 if use_fyers and client_id and token:
     try:
