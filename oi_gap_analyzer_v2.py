@@ -728,10 +728,9 @@ with tab_live:
         else:
             sig_state = "NO_TRADE"
 
-        sig_mem_key = f"unified_sig_time_{idx}"
+        sig_mem_key = f"unified_sig_v2_{idx}"
 
-        # Helper: Find exact intraday 5-min candle time when spot first crossed the nearest trapped EOD wall
-        def _find_exact_intraday_trigger_time():
+        def _find_exact_intraday_trigger_time(t_map):
             try:
                 if fyers is not None:
                     today_str = pd.Timestamp.now(tz="Asia/Kolkata").strftime("%Y-%m-%d")
@@ -757,9 +756,8 @@ with tab_live:
                     if candles:
                         hdf = pd.DataFrame(candles, columns=["ts", "o", "h", "l", "c", "v"])
                         hdf["dt"] = pd.to_datetime(hdf["ts"], unit="s", utc=True).dt.tz_convert("Asia/Kolkata")
-                        # Use the lowest trapped CE strike (e.g., 64000) for Bullish, or highest trapped PE strike for Bearish
-                        trapped_ce_s = [s for (o, s) in locals().get("trapped_strikes_map", {}) if o == "CE"]
-                        trapped_pe_s = [s for (o, s) in locals().get("trapped_strikes_map", {}) if o == "PE"]
+                        trapped_ce_s = [s for (o, s) in t_map if o == "CE"]
+                        trapped_pe_s = [s for (o, s) in t_map if o == "PE"]
 
                         if "BULL" in sig_state and trapped_ce_s:
                             break_lvl = min(trapped_ce_s)
@@ -778,7 +776,7 @@ with tab_live:
         if sig_mem_key not in st.session_state or st.session_state[sig_mem_key]["state"] != sig_state:
             st.session_state[sig_mem_key] = {
                 "state": sig_state,
-                "triggered_at": _find_exact_intraday_trigger_time(),
+                "triggered_at": _find_exact_intraday_trigger_time(trapped_strikes_map),
             }
 
         trig_time = st.session_state[sig_mem_key]["triggered_at"]
