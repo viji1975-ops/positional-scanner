@@ -714,41 +714,72 @@ with tab_live:
         bull_score = sum([atm_bull, inst_bull, eod_bull])
         bear_score = sum([atm_bear, inst_bear, eod_bear])
 
+        # Track the overall setup state (without ATM strike) so the trigger time stays locked across the whole rally/drop
+        if atm_pin and bull_score < 2 and bear_score < 2:
+            sig_state = "PIN"
+        elif bull_score == 3:
+            sig_state = "A+_BULL"
+        elif bear_score == 3:
+            sig_state = "A+_BEAR"
+        elif bull_score == 2:
+            sig_state = "B_BULL"
+        elif bear_score == 2:
+            sig_state = "B_BEAR"
+        else:
+            sig_state = "NO_TRADE"
+
+        sig_mem_key = f"unified_sig_time_{idx}"
+        ist_now_str = pd.Timestamp.now(tz="Asia/Kolkata").strftime("%d-%b-%Y %I:%M:%S %p IST")
+
+        if sig_mem_key not in st.session_state or st.session_state[sig_mem_key]["state"] != sig_state:
+            st.session_state[sig_mem_key] = {"state": sig_state, "triggered_at": ist_now_str}
+
+        trig_time = st.session_state[sig_mem_key]["triggered_at"]
+
+        # Pull live LTP & EOD-close Stop-Loss for the focus strikes
+        itm_ce, atm_ce = int(atm - step), int(atm)
+        itm_pe, atm_pe = int(atm + step), int(atm)
+        atm_ce_ltp = round(float(ce_live.loc[atm, "ltp"]), 1) if atm in ce_live.index else 0.0
+        atm_pe_ltp = round(float(pe_live.loc[atm, "ltp"]), 1) if atm in pe_live.index else 0.0
+        ce_target = int(res_wall) if res_wall > atm else int(atm + 2 * step)
+        pe_target = int(sup_wall) if sup_wall < atm else int(atm - 2 * step)
+
         with unified_grade_slot.container():
-            if atm_pin and bull_score < 2 and bear_score < 2:
+            if sig_state == "PIN":
                 st.warning(
-                    f"⛔ **UNIFIED GRADE: NO-TRADE / STRADDLE PIN ({idx})** — "
-                    f"ATM `{int(atm)}` is pinned by both Call & Put writers. Avoid naked option buying."
+                    f"⛔ **UNIFIED GRADE: NO-TRADE / STRADDLE PIN ({idx})** `[Active since {trig_time}]` — "
+                    f"ATM `{atm_ce}` is pinned by both Call & Put writers. Avoid naked option buying."
                 )
-            elif bull_score == 3:
+            elif sig_state == "A+_BULL":
                 st.success(
-                    f"🏆 **UNIFIED GRADE: A+ BULLISH SETUP ({idx}) [3/3 Engines Aligned]** — "
+                    f"🏆 **UNIFIED GRADE: A+ BULLISH SETUP ({idx}) [3/3 Engines Aligned]** `[Triggered at {trig_time}]` — "
                     f"10-Sec ATM Breakout + Institutional Bullish Flow + EOD Call Trap confirmed! "
-                    f"Focus: Buy **{int(atm - step)} / {int(atm)} CE**."
+                    f"**Focus: Buy {itm_ce} CE / {atm_ce} CE (@ ₹{atm_ce_ltp}) | Target: {ce_target} Wall.**"
                 )
-            elif bear_score == 3:
+            elif sig_state == "A+_BEAR":
                 st.error(
-                    f"🏆 **UNIFIED GRADE: A+ BEARISH SETUP ({idx}) [3/3 Engines Aligned]** — "
+                    f"🏆 **UNIFIED GRADE: A+ BEARISH SETUP ({idx}) [3/3 Engines Aligned]** `[Triggered at {trig_time}]` — "
                     f"10-Sec ATM Breakdown + Institutional Bearish Flow + EOD Put Trap confirmed! "
-                    f"Focus: Buy **{int(atm + step)} / {int(atm)} PE**."
+                    f"**Focus: Buy {itm_pe} PE / {atm_pe} PE (@ ₹{atm_pe_ltp}) | Target: {pe_target} Wall.**"
                 )
-            elif bull_score == 2:
+            elif sig_state == "B_BULL":
                 st.info(
-                    f"✅ **UNIFIED GRADE: B BULLISH SETUP ({idx}) [2/3 Engines Aligned]** — "
+                    f"✅ **UNIFIED GRADE: B BULLISH SETUP ({idx}) [2/3 Engines Aligned]** `[Triggered at {trig_time}]` — "
                     f"Bullish momentum active (`ATM:{'✓' if atm_bull else '✗'} | Inst:{'✓' if inst_bull else '✗'} | EOD:{'✓' if eod_bull else '✗'}`). "
-                    f"Trade half-size or wait for 3rd confirmation."
+                    f"**Focus: Buy {itm_ce} CE / {atm_ce} CE (Half-Size) | Target: {ce_target}.**"
                 )
-            elif bear_score == 2:
+            elif sig_state == "B_BEAR":
                 st.info(
-                    f"✅ **UNIFIED GRADE: B BEARISH SETUP ({idx}) [2/3 Engines Aligned]** — "
+                    f"✅ **UNIFIED GRADE: B BEARISH SETUP ({idx}) [2/3 Engines Aligned]** `[Triggered at {trig_time}]` — "
                     f"Bearish momentum active (`ATM:{'✓' if atm_bear else '✗'} | Inst:{'✓' if inst_bear else '✗'} | EOD:{'✓' if eod_bear else '✗'}`). "
-                    f"Trade half-size or wait for 3rd confirmation."
+                    f"**Focus: Buy {itm_pe} PE / {atm_pe} PE (Half-Size) | Target: {pe_target}.**"
                 )
             else:
                 st.warning(
-                    f"⛔ **UNIFIED GRADE: NO-TRADE ({idx}) [Mixed Signals]** — "
+                    f"⛔ **UNIFIED GRADE: NO-TRADE ({idx}) [Mixed Signals]** `[Since {trig_time}]` — "
                     f"Engines are not aligned yet (`Bull {bull_score}/3` vs `Bear {bear_score}/3`). Wait for clear direction."
                 )
+    
     if not live_chain:
         st.info("Enter your Fyers App ID and Access Token in the sidebar to view live intraday & institutional analysis.")
 
