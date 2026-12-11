@@ -729,10 +729,57 @@ with tab_live:
             sig_state = "NO_TRADE"
 
         sig_mem_key = f"unified_sig_time_{idx}"
-        ist_now_str = pd.Timestamp.now(tz="Asia/Kolkata").strftime("%d-%b-%Y %I:%M:%S %p IST")
+
+        # Helper: Find exact intraday 5-min candle time when spot first crossed the nearest trapped EOD wall
+        def _find_exact_intraday_trigger_time():
+            try:
+                if fyers is not None:
+                    today_str = pd.Timestamp.now(tz="Asia/Kolkata").strftime("%Y-%m-%d")
+                    fyers_sym = {
+                        "NIFTY": "NSE:NIFTY50-INDEX",
+                        "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
+                        "FINNIFTY": "NSE:FINNIFTY-INDEX",
+                        "MIDCPNIFTY": "NSE:MIDCPNIFTY-INDEX",
+                        "NIFTYNXT50": "NSE:NIFTYNXT50-INDEX",
+                        "SENSEX": "BSE:SENSEX-INDEX",
+                        "BANKEX": "BSE:BANKEX-INDEX",
+                    }.get(idx, "NSE:NIFTYBANK-INDEX")
+
+                    hist_resp = fyers.history(data={
+                        "symbol": fyers_sym,
+                        "resolution": "5",
+                        "date_format": "1",
+                        "range_from": today_str,
+                        "range_to": today_str,
+                        "cont_flag": "1",
+                    })
+                    candles = hist_resp.get("candles", [])
+                    if candles:
+                        hdf = pd.DataFrame(candles, columns=["ts", "o", "h", "l", "c", "v"])
+                        hdf["dt"] = pd.to_datetime(hdf["ts"], unit="s", utc=True).dt.tz_convert("Asia/Kolkata")
+                        # Use the lowest trapped CE strike (e.g., 64000) for Bullish, or highest trapped PE strike for Bearish
+                        trapped_ce_s = [s for (o, s) in locals().get("trapped_strikes_map", {}) if o == "CE"]
+                        trapped_pe_s = [s for (o, s) in locals().get("trapped_strikes_map", {}) if o == "PE"]
+
+                        if "BULL" in sig_state and trapped_ce_s:
+                            break_lvl = min(trapped_ce_s)
+                            hit = hdf[hdf["c"] > break_lvl]
+                            if not hit.empty:
+                                return hit.iloc[0]["dt"].strftime("%d-%b-%Y %I:%M %p IST")
+                        elif "BEAR" in sig_state and trapped_pe_s:
+                            break_lvl = max(trapped_pe_s)
+                            hit = hdf[hdf["c"] < break_lvl]
+                            if not hit.empty:
+                                return hit.iloc[0]["dt"].strftime("%d-%b-%Y %I:%M %p IST")
+            except Exception:
+                pass
+            return pd.Timestamp.now(tz="Asia/Kolkata").strftime("%d-%b-%Y %I:%M:%S %p IST")
 
         if sig_mem_key not in st.session_state or st.session_state[sig_mem_key]["state"] != sig_state:
-            st.session_state[sig_mem_key] = {"state": sig_state, "triggered_at": ist_now_str}
+            st.session_state[sig_mem_key] = {
+                "state": sig_state,
+                "triggered_at": _find_exact_intraday_trigger_time(),
+            }
 
         trig_time = st.session_state[sig_mem_key]["triggered_at"]
 
