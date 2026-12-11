@@ -751,8 +751,8 @@ with tab_live:
                     f"⛔ **UNIFIED GRADE: NO-TRADE ({idx}) [Mixed Signals]** — "
                     f"Engines are not aligned yet (`Bull {bull_score}/3` vs `Bear {bear_score}/3`). Wait for clear direction."
                 )
-    else:
-        st.info("Enter your Fyers App ID and Access Token in the sidebar to view live intraday & institutional analysis.")
+else:
+    st.info("Enter your Fyers App ID and Access Token in the sidebar to view live intraday & institutional analysis.")
 
 with tab_eod:
     if eod_master is not None:
