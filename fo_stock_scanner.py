@@ -1,0 +1,590 @@
+import datetime
+import glob
+import io
+import os
+import urllib.parse
+import numpy as np
+import pandas as pd
+import pytz
+import streamlit as st
+from bhavcopy_analytics_v2 import (
+    _normalize_bhav_columns,
+    _parse_bhav_dates,
+    compute_eod_surge_df,
+    get_active_expiries,
+    read_bhav_file,
+    render_bhavcopy_section,
+    render_confluence_tab_v2,
+)
+
+IST = pytz.timezone("Asia/Kolkata")
+
+st.set_page_config(page_title="NSE F&O Stocks OI & Institutional Scanner", layout="wide")
+st.title("📈 NSE F&O Stocks 3-Mode OI & Institutional Scanner (Live • EOD • Combined)")
+
+if "fyers_token" not in st.session_state:
+    st.session_state["fyers_token"] = ""
+if "stk_bhav_store" not in st.session_state:
+    st.session_state["stk_bhav_store"] = {}
+
+
+def parse_all_fo_stocks(files):
+    """
+    Parses ALL NSE F&O Stock Options (STO / OPTSTK) across uploaded Bhavcopy files.
+    Auto-extracts each stock's exact Lot Size, Strike Step, and latest EOD Surge ranking.
+    """
+    frames = []
+    for f in files:
+        try:
+            df = read_bhav_file(f)
+            if df is None or df.empty:
+                continue
+            df = _normalize_bhav_columns(df)
+            req = {
+                "TckrSymb", "FinInstrmTp", "TradDt", "XpryDt",
+                "StrkPric", "OptnTp", "ClsPric", "OpnIntrst", "ChngInOpnIntrst",
+            }
+            if not req.issubset(set(df.columns)):
+                continue
+
+            df["TckrSymb"] = df["TckrSymb"].astype(str).str.strip().str.upper()
+            df["FinInstrmTp"] = df["FinInstrmTp"].astype(str).str.strip().str.upper()
+            df["OptnTp"] = df["OptnTp"].astype(str).str.strip().str.upper()
+
+            # Preserve Lot Size column if available in UDiFF or Legacy Bhavcopy
+            lot_col = next((c for c in ["NewBrdLotQty", "LOT_SIZE", "BrdLotQty"] if c in df.columns), None)
+            df["LotSize"] = pd.to_numeric(df[lot_col], errors="coerce").fillna(1).astype(int) if lot_col else 1
+
+            sub = df[
+                (df["FinInstrmTp"].isin(["STO", "OPTSTK"]))
+                & (df["OptnTp"].isin(["CE", "PE"]))
+            ].copy()
+
+            if not sub.empty:
+                frames.append(sub)
+        except Exception as e:
+            st.warning(f"Skipped {getattr(f, 'name', 'file')}: {e}")
+
+    if not frames:
+        return None
+
+    master = pd.concat(frames, ignore_index=True)
+    master["TradDt"] = _parse_bhav_dates(master["TradDt"])
+    master["XpryDt"] = _parse_bhav_dates(master["XpryDt"])
+    master = master.dropna(subset=["TradDt", "XpryDt"])
+
+    for num_col in ["StrkPric", "ClsPric", "OpnIntrst", "ChngInOpnIntrst"]:
+        master[num_col] = pd.to_numeric(master[num_col], errors="coerce").fillna(0.0)
+
+    master = master.drop_duplicates(subset=["TradDt", "TckrSymb", "XpryDt", "StrkPric", "OptnTp"], keep="last")
+    recent_dates = sorted(master["TradDt"].unique())[-25:]
+    return master[master["TradDt"].isin(recent_dates)].copy()
+
+
+def build_stock_metadata_and_ranking(all_stk_df, skip_expired=True):
+    """
+    Derives each F&O stock's Lot Size, Strike Step, Spot Reference, and Top EOD Surge Score.
+    """
+    latest_dt = all_stk_df["TradDt"].max()
+    day_df = all_stk_df[all_stk_df["TradDt"] == latest_dt].copy()
+    exps = get_active_expiries(all_stk_df, latest_dt, skip_expired, is_backtest=False)
+    near_exp = exps[0] if exps else day_df["XpryDt"].min()
+    near_df = day_df[day_df["XpryDt"] == near_exp].copy()
+
+    meta = {}
+    rank_rows = []
+
+    for sym, grp in near_df.groupby("TckrSymb"):
+        lot_sz = int(grp["LotSize"].max()) if "LotSize" in grp.columns else 1
+        strikes = sorted(grp["StrkPric"].unique())
+        if len(strikes) >= 2:
+            diffs = np.diff(strikes)
+            pos_diffs = diffs[diffs > 0]
+            step_sz = float(np.median(pos_diffs)) if len(pos_diffs) > 0 else 10.0
+        else:
+            step_sz = 10.0
+
+        und_vals = grp["UndrlygPric"].dropna() if "UndrlygPric" in grp.columns else pd.Series(dtype=float)
+        spot_ref = float(und_vals.iloc[0]) if (not und_vals.empty and float(und_vals.iloc[0]) > 0) else float(np.median(strikes))
+
+        # Compute EOD Surge per stock
+        s_df = compute_eod_surge_df(grp)
+        active_walls = s_df[(s_df["ChngInOpnIntrst"] > 0) & (s_df["ClsPric"] >= 2.0) & ((s_df["StrkPric"] - spot_ref).abs() <= 6 * step_sz)]
+        max_surge = float(active_walls["Surge_x"].max()) if not active_walls.empty else 0.0
+        top_row = active_walls.sort_values("Surge_x", ascending=False).iloc[0] if not active_walls.empty else None
+
+        meta[sym] = {
+            "lot": lot_sz,
+            "step": step_sz,
+            "spot": round(spot_ref, 2),
+            "fyers": f"NSE:{sym}-EQ",
+            "max_surge": max_surge,
+        }
+
+        if top_row is not None and max_surge >= 3.0:
+            rank_rows.append({
+                "Stock": sym,
+                "EOD Spot": round(spot_ref, 2),
+                "Lot Size": lot_sz,
+                "Strike Step": step_sz,
+                "Peak Surge": max_surge,
+                "Top EOD Block": f"{int(top_row['StrkPric']) if float(top_row['StrkPric']).is_integer() else top_row['StrkPric']} {top_row['OptnTp']}",
+                "Block Cls": f"₹{round(float(top_row['ClsPric']), 2)}",
+                "Lots Added": f"{int(round(top_row['ChngInOpnIntrst'] / max(lot_sz, 1))):+,}",
+            })
+
+    rank_df = pd.DataFrame(rank_rows).sort_values("Peak Surge", ascending=False) if rank_rows else pd.DataFrame()
+    return meta, rank_df, latest_dt, near_exp
+
+
+# ==============================================================================
+# 📁 EOD DATA LOADER (AUTO-DISCOVERS ALL 200+ F&O STOCKS FROM NSE BHAVCOPY)
+# ==============================================================================
+with st.expander("📁 NSE F&O Bhavcopy Loader (Auto-Discovers All F&O Stocks, Lot Sizes & Strike Steps)", expanded=True):
+    col_a, col_b = st.columns([2, 1])
+    with col_a:
+        mode = st.radio("Bhavcopy Source", ["Upload Files Manually", "Auto-Load from GitHub Folder (./bhavcopy_data)"], horizontal=True, key="stk_bhav_mode")
+        if mode == "Upload Files Manually":
+            nse_uploaded = st.file_uploader(
+                "Upload NSE F&O Bhavcopies (.zip / .csv)",
+                type=["zip", "csv"],
+                accept_multiple_files=True,
+                key="stk_nse_uploader",
+            )
+            for f in (nse_uploaded or []):
+                f.seek(0)
+                st.session_state["stk_bhav_store"][f.name] = f.read()
+
+            if st.session_state["stk_bhav_store"]:
+                c_stat, c_clr = st.columns([3, 1])
+                c_stat.success(f"📦 **{len(st.session_state['stk_bhav_store'])}** NSE Bhavcopy file(s) loaded in session memory.")
+                if c_clr.button("🗑️ Clear Stored Files", key="stk_clr_btn", use_container_width=True):
+                    st.session_state["stk_bhav_store"] = {}
+                    st.rerun()
+
+            files = []
+            for fname, raw_bytes in st.session_state["stk_bhav_store"].items():
+                buf = io.BytesIO(raw_bytes)
+                buf.name = fname
+                files.append(buf)
+        else:
+            files = []
+            paths = sorted(glob.glob("bhavcopy_data/*.zip") + glob.glob("bhavcopy_data/*.csv"))
+            if paths:
+                st.success(f"Loaded {len(paths)} file(s) from ./bhavcopy_data/")
+                for p in paths:
+                    with open(p, "rb") as fp:
+                        buf = io.BytesIO(fp.read())
+                        buf.name = os.path.basename(p)
+                        files.append(buf)
+    with col_b:
+        part_csv = st.file_uploader("Optional: NSE Participant OI CSV", type=["csv"], key="stk_part_csv")
+
+skip_expired = st.sidebar.checkbox("Auto-Skip Expired Contracts (Bhavcopy)", value=True, key="stk_skip_exp")
+all_stocks_master = parse_all_fo_stocks(files) if files else None
+
+if all_stocks_master is not None and not all_stocks_master.empty:
+    stock_meta, top_surge_df, latest_bhav_dt, active_near_exp = build_stock_metadata_and_ranking(all_stocks_master, skip_expired)
+    avail_symbols = sorted(stock_meta.keys())
+else:
+    stock_meta = {
+        "RELIANCE": {"lot": 500, "step": 10.0, "spot": 1300.0, "fyers": "NSE:RELIANCE-EQ", "max_surge": 0.0},
+        "HDFCBANK": {"lot": 550, "step": 10.0, "spot": 1750.0, "fyers": "NSE:HDFCBANK-EQ", "max_surge": 0.0},
+        "INFY": {"lot": 400, "step": 20.0, "spot": 1850.0, "fyers": "NSE:INFY-EQ", "max_surge": 0.0},
+        "TCS": {"lot": 175, "step": 20.0, "spot": 4100.0, "fyers": "NSE:TCS-EQ", "max_surge": 0.0},
+        "ICICIBANK": {"lot": 700, "step": 10.0, "spot": 1320.0, "fyers": "NSE:ICICIBANK-EQ", "max_surge": 0.0},
+    }
+    top_surge_df = pd.DataFrame()
+    avail_symbols = sorted(stock_meta.keys())
+
+# ==============================================================================
+# 🔧 SIDEBAR: STOCK SELECTION & BROKER SETTINGS
+# ==============================================================================
+st.sidebar.header("1. F&O Stock & Broker Settings")
+only_high_surge = st.sidebar.checkbox("Filter Dropdown to Top EOD Surge Stocks (>= 3.0x)", value=False)
+if only_high_surge and not top_surge_df.empty:
+    dropdown_syms = top_surge_df["Stock"].tolist()
+else:
+    dropdown_syms = avail_symbols
+
+idx = st.sidebar.selectbox("Select F&O Stock (Type to Search)", dropdown_syms)
+cfg = stock_meta[idx]
+step, lot_size = cfg["step"], cfg["lot"]
+st.sidebar.caption(f"Auto-Detected → **Lot Size:** `{lot_size}` | **Strike Step:** `{step}`")
+
+use_fyers = st.sidebar.checkbox("Fetch Live Spot & Option Chain (Fyers)", value=True, key="stk_use_fyers")
+client_id = st.sidebar.text_input("Fyers App ID (Client ID)", placeholder="e.g. XC4XXXXM-100", key="stk_cid")
+
+with st.sidebar.expander("🔑 Generate Today's Fyers Access Token"):
+    secret_id = st.text_input("Fyers Secret ID", type="password", key="stk_sec")
+def _fmt_strk(val):
+    """Formats strike cleanly as integer if whole number (e.g., 1300), or float if fractional (e.g., 127.5)."""
+    v = float(val)
+    return int(v) if v.is_integer() else round(v, 2)
+
+
+def get_fyers_live_chain(cid, tok, sym):
+    from fyers_apiv3 import fyersModel
+    fyers = fyersModel.FyersModel(client_id=cid.strip(), token=tok.strip(), is_async=False)
+    q_res = fyers.quotes(data={"symbols": sym})
+    spot = next(iter(q_res["d"]))["v"]["lp"] if q_res.get("s") == "ok" and q_res.get("d") else None
+    oc_res = fyers.optionchain(data={"symbol": sym, "strikecount": 10, "timestamp": ""})
+    chain_rows = oc_res.get("data", {}).get("optionsChain", []) if oc_res.get("s") == "ok" else []
+    return spot, chain_rows
+
+
+def render_top_fo_stocks_radar(top_df, meta_dict, cid, tok):
+    """
+    Batch-scans the Top 12 EOD Surge F&O Stocks via Fyers API to detect live intraday squeezes.
+    """
+    from fyers_apiv3 import fyersModel
+    if "fo_radar_cache" not in st.session_state:
+        st.session_state["fo_radar_cache"] = None
+
+    c1, c2 = st.columns([3, 1])
+    with c1:
+        st.caption("Scans your **Top 12 EOD OI Surge F&O Stocks** against Fyers Live Option Chains in ~3 seconds.")
+    with c2:
+        run_batch = st.button("📡 Scan Top 12 F&O Stocks Live", use_container_width=True, key="btn_fo_batch")
+
+    if not top_df.empty:
+        with st.expander("🏆 View EOD Institutional Surge Ranking (Top 20 F&O Stocks)", expanded=False):
+            st.dataframe(top_df.head(20), hide_index=True, use_container_width=True)
+
+    if run_batch:
+        if top_df.empty:
+            st.warning("Upload at least 1 NSE F&O Bhavcopy file above first so the radar knows which Top 12 stocks to scan.")
+            return
+        fyers = fyersModel.FyersModel(client_id=cid.strip(), token=tok.strip(), is_async=False)
+        scan_syms = top_df["Stock"].head(12).tolist()
+        live_rows = []
+
+        with st.spinner(f"Scanning {len(scan_syms)} high-surge F&O stocks on Fyers..."):
+            for sym in scan_syms:
+                m = meta_dict[sym]
+                try:
+                    q_res = fyers.quotes(data={"symbols": m["fyers"]})
+                    spot = next(iter(q_res["d"]))["v"]["lp"] if q_res.get("s") == "ok" and q_res.get("d") else None
+                    oc_res = fyers.optionchain(data={"symbol": m["fyers"], "strikecount": 8, "timestamp": ""})
+                    chain = oc_res.get("data", {}).get("optionsChain", []) if oc_res.get("s") == "ok" else []
+                    if not spot or not chain:
+                        continue
+
+                    df = pd.DataFrame(chain)
+                    df = df[df["option_type"].isin(["CE", "PE"])].copy()
+                    df["prev_oi"] = df["oi"] - df["oich"]
+                    df["lots_chg"] = (df["oich"] / max(m["lot"], 1)).round(0)
+
+                    ce = df[df["option_type"] == "CE"].set_index("strike_price")
+                    pe = df[df["option_type"] == "PE"].set_index("strike_price")
+                    if ce.empty or pe.empty:
+                        continue
+
+                    pcr = round(pe["oi"].sum() / ce["oi"].sum(), 2) if ce["oi"].sum() > 0 else 0
+                    pe_lots, ce_lots = int(pe["lots_chg"].sum()), int(ce["lots_chg"].sum())
+
+                    trap_ce = ce[(ce["prev_oi"] > ce["prev_oi"].median()) & (ce.index < spot) & (ce["oich"] < 0)]
+                    trap_pe = pe[(pe["prev_oi"] > pe["prev_oi"].median()) & (pe.index > spot) & (pe["oich"] < 0)]
+
+                    atm_s = round(spot / m["step"]) * m["step"]
+                    if not trap_ce.empty and pe_lots > ce_lots:
+                        sig = f"🚀 CALL SQUEEZE ({[_fmt_strk(x) for x in trap_ce.index.tolist()[:2]]})"
+                        best = f"{_fmt_strk(atm_s)} CE"
+                    elif not trap_pe.empty and ce_lots > pe_lots:
+                        sig = f"🔻 PUT SQUEEZE ({[_fmt_strk(x) for x in trap_pe.index.tolist()[:2]]})"
+                        best = f"{_fmt_strk(atm_s)} PE"
+                    else:
+                        sig, best = "⚖️ Consolidating", "—"
+
+                    live_rows.append({
+                        "Stock": sym,
+                        "EOD Surge": f"{m['max_surge']}x",
+                        "Live Spot": spot,
+                        "PCR": pcr,
+                        "PE Lots Chg": f"{pe_lots:+,}",
+                        "CE Lots Chg": f"{ce_lots:+,}",
+                        "Live Signal": sig,
+                        "Focus Strike": best,
+                    })
+                except Exception:
+                    pass
+
+        if live_rows:
+            st.session_state["fo_radar_cache"] = pd.DataFrame(live_rows)
+
+    if st.session_state["fo_radar_cache"] is not None:
+        st.dataframe(st.session_state["fo_radar_cache"], hide_index=True, use_container_width=True)
+
+
+# Fetch Live Data for Selected F&O Stock
+live_price, live_chain = manual_spot, []
+if use_fyers and client_id and token:
+    try:
+        f_spot, live_chain = get_fyers_live_chain(client_id, token, cfg["fyers"])
+        if f_spot:
+            live_price = f_spot
+            st.sidebar.success(f"Live {idx}: {live_price}")
+    except Exception as e:
+        st.sidebar.error(f"Fyers Live Error: {e}")
+
+if use_fyers and client_id and token:
+    with st.expander("📡 Top-12 High-Surge F&O Stocks Live Squeeze Radar", expanded=True):
+        render_top_fo_stocks_radar(top_surge_df, stock_meta, client_id, token)
+
+# Isolate selected stock's EOD DataFrame for all 3 tabs
+eod_master = all_stocks_master[all_stocks_master["TckrSymb"] == idx].copy() if all_stocks_master is not None else None
+
+tab_live, tab_eod, tab_both = st.tabs([
+    f"⚡ 1. Live {idx} & Institutional Footprint",
+    f"📁 2. EOD Bhavcopy & Writer Pain ({idx})",
+    f"🎯 3. Combined Confluence ({idx})",
+])
+
+ce_live, pe_live = pd.DataFrame(), pd.DataFrame()
+call_sq, put_sq = False, False
+atm = round(live_price / step) * step
+
+if live_chain:
+    lc_df = pd.DataFrame(live_chain)
+    lc_df = lc_df[lc_df["option_type"].isin(["CE", "PE"])].copy()
+    lc_df["prev_eod_oi"] = lc_df["oi"] - lc_df["oich"]
+    ce_live = lc_df[lc_df["option_type"] == "CE"].set_index("strike_price")
+    pe_live = lc_df[lc_df["option_type"] == "PE"].set_index("strike_price")
+
+with tab_live:
+    if live_chain and not ce_live.empty and not pe_live.empty:
+        live_pcr = round(pe_live["oi"].sum() / ce_live["oi"].sum(), 2) if ce_live["oi"].sum() > 0 else 0
+        res_wall, sup_wall = ce_live["oi"].idxmax(), pe_live["oi"].idxmax()
+
+        trapped_ce = ce_live[(ce_live["prev_eod_oi"] > ce_live["prev_eod_oi"].median()) & (ce_live.index < live_price) & (ce_live["oich"] < 0)].sort_values(by="oich")
+        trapped_pe = pe_live[(pe_live["prev_eod_oi"] > pe_live["prev_eod_oi"].median()) & (pe_live.index > live_price) & (pe_live["oich"] < 0)].sort_values(by="oich")
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric(f"Live {idx} Spot", live_price)
+        m2.metric("Live Intraday PCR", live_pcr)
+        m3.metric("Live Call Wall", f"{_fmt_strk(res_wall)} CE")
+        m4.metric("Live Put Wall", f"{_fmt_strk(sup_wall)} PE")
+
+        if not trapped_ce.empty and live_pcr > 0.85:
+            call_sq = True
+            st.success(f"🚀 LIVE CALL SQUEEZE ({idx}): Unwinding at {[_fmt_strk(x) for x in trapped_ce.index.tolist()[:3]]}. Best Strike: **{_fmt_strk(atm)} CE**")
+        if not trapped_pe.empty and live_pcr < 0.80:
+            put_sq = True
+            st.error(f"🔻 LIVE PUT SQUEEZE ({idx}): Unwinding at {[_fmt_strk(x) for x in trapped_pe.index.tolist()[:3]]}. Best Strike: **{_fmt_strk(atm)} PE**")
+        if not call_sq and not put_sq:
+            st.info(f"No confirmed live squeeze. Resistance: **{_fmt_strk(res_wall)} CE** | Support: **{_fmt_strk(sup_wall)} PE**")
+
+        # Placeholder for Unified Cross-Module A+ / B / No-Trade Banner + Intraday Signal Log
+        unified_grade_slot = st.empty()
+
+        # ==============================================================================
+        # ⚡ AUTOMATED 10-SECOND ATM BREAKOUT & DIRECTION ENGINE (STOCK-CALIBRATED)
+        # ==============================================================================
+        st.divider()
+        st.subheader(f"⚡ Automated 10-Second ATM ({_fmt_strk(atm)}) Breakout & Direction Engine")
+
+        if atm in ce_live.index and atm in pe_live.index:
+            atm_ce_oich = int(ce_live.loc[atm, "oich"])
+            atm_pe_oich = int(pe_live.loc[atm, "oich"])
+            atm_ce_ltp = float(ce_live.loc[atm, "ltp"])
+            atm_pe_ltp = float(pe_live.loc[atm, "ltp"])
+            atm_straddle_ltp = round(atm_ce_ltp + atm_pe_ltp, 2)
+
+            straddle_key = f"stk_prev_straddle_{idx}_{_fmt_strk(atm)}"
+            prev_straddle = st.session_state.get(straddle_key, atm_straddle_ltp)
+            straddle_diff = round(atm_straddle_ltp - prev_straddle, 2)
+            st.session_state[straddle_key] = atm_straddle_ltp
+
+            up_gate = atm + (2 * step)
+            dn_gate = atm - (2 * step)
+            up_gate_oich = int(ce_live.loc[up_gate, "oich"]) if up_gate in ce_live.index else 0
+            dn_gate_oich = int(pe_live.loc[dn_gate, "oich"]) if dn_gate in pe_live.index else 0
+
+            if atm_ce_oich < 0 and atm_pe_oich > 0:
+                verdict = "🚀 BULLISH BREAKOUT"
+                action = f"Enter **{_fmt_strk(atm - step)} / {_fmt_strk(atm)} CE**; target **{_fmt_strk(up_gate)}–{_fmt_strk(up_gate + 2 * step)}**."
+                box_fn = st.success
+            elif atm_pe_oich < 0 and atm_ce_oich > 0:
+                verdict = "🔻 BEARISH BREAKDOWN"
+                action = f"Enter **{_fmt_strk(atm + step)} / {_fmt_strk(atm)} PE**; target **{_fmt_strk(dn_gate)}–{_fmt_strk(dn_gate - 2 * step)}**."
+                box_fn = st.error
+            elif atm_ce_oich > 0 and atm_pe_oich > 0:
+        # ==============================================================================
+        # 🏦 LIVE INSTITUTIONAL FOOTPRINT (STOCK-CALIBRATED WALL THRESHOLD)
+        # ==============================================================================
+        st.divider()
+        st.subheader(f"🏦 Live Institutional Footprint ({idx} | Lot Size: {lot_size})")
+        inst_df = lc_df.copy()
+        inst_df["OI_Lots_Chg"] = (inst_df["oich"] / max(lot_size, 1)).round(0)
+        pe_lots = int(inst_df[inst_df["option_type"] == "PE"]["OI_Lots_Chg"].sum())
+        ce_lots = int(inst_df[inst_df["option_type"] == "CE"]["OI_Lots_Chg"].sum())
+
+        if pe_lots > ce_lots * 1.25:
+            bias = "🟢 INSTITUTIONAL BULLISH (Heavy Put Writing)"
+        elif ce_lots > pe_lots * 1.25:
+            bias = "🔴 INSTITUTIONAL BEARISH (Heavy Call Writing)"
+        else:
+            bias = "🟡 NEUTRAL / STRADDLE WRITING"
+
+        i1, i2, i3 = st.columns(3)
+        i1.metric("Smart Money Intraday Bias", bias)
+        i2.metric("Net Put (PE) Lots Added", f"{pe_lots:+,}")
+        i3.metric("Net Call (CE) Lots Added", f"{ce_lots:+,}")
+
+        stk_wall_lots = st.number_input(
+            "Institutional Stock Wall Threshold (Lots):",
+            min_value=25,
+            value=150,
+            step=25,
+            key=f"stk_wall_lots_{idx}",
+        )
+
+        inst_walls = inst_df[inst_df["OI_Lots_Chg"] >= stk_wall_lots].sort_values(by="OI_Lots_Chg", ascending=False)
+        inst_unwind = inst_df[inst_df["OI_Lots_Chg"] <= -stk_wall_lots].sort_values(by="OI_Lots_Chg")
+
+        w1, w2 = st.columns(2)
+        with w1:
+            st.caption(f"🧱 Institutional Writing Walls (+{stk_wall_lots} Lots Added)")
+            st.dataframe(
+                inst_walls[["strike_price", "option_type", "ltp", "OI_Lots_Chg", "volume"]]
+                if not inst_walls.empty
+                else pd.DataFrame(),
+                hide_index=True,
+                use_container_width=True,
+            )
+        with w2:
+            st.caption(f"🏃 Institutional Short Covering (-{stk_wall_lots} Lots Unwound)")
+            st.dataframe(
+                inst_unwind[["strike_price", "option_type", "ltp", "OI_Lots_Chg", "volume"]]
+                if not inst_unwind.empty
+                else pd.DataFrame(),
+                hide_index=True,
+                use_container_width=True,
+            )
+
+        # ==============================================================================
+        # 🧠 AUTOMATED EOD BLOCKS VS. LIVE MARKET ACTION ENGINE + WALL BREACH SQUEEZE
+        # ==============================================================================
+        trapped_list = []
+        trapped_strikes_map = {}
+        breached_ce_walls = []
+        breached_pe_walls = []
+
+        if eod_master is not None and not eod_master.empty:
+            latest_dt = eod_master["TradDt"].max()
+            active_exps = get_active_expiries(eod_master, latest_dt, skip_expired, is_backtest=False)
+            if active_exps:
+                near_exp = active_exps[0]
+                st.divider()
+                st.subheader(
+                    f"🧠 Automated EOD vs. Live Institutional Action Plan ({idx} | "
+                    f"{latest_dt.strftime('%d %b')} EOD → Exp: {near_exp.strftime('%d %b')})"
+                )
+
+                f_col1, f_col2 = st.columns(2)
+                with f_col1:
+                    min_eod_cls = st.number_input(
+                        "Min EOD Option Price (₹) — Filters Penny Wings:",
+                        min_value=0.0,
+                        value=2.0,
+                        step=0.5,
+                        key=f"stk_min_cls_{idx}",
+                    )
+                with f_col2:
+                    max_spot_dist = st.number_input(
+                        "Max Strike Distance from Live Spot (pts):",
+                        min_value=float(step),
+                        value=float(6 * step),
+                        step=float(step),
+                        key=f"stk_max_dist_{idx}",
+                    )
+
+                df_blk = eod_master[(eod_master["TradDt"] == latest_dt) & (eod_master["XpryDt"] == near_exp)].copy()
+                df_blk = compute_eod_surge_df(df_blk)
+
+                pos_blk = df_blk[
+                    (df_blk["ChngInOpnIntrst"] > 0)
+                    & (df_blk["ClsPric"] >= min_eod_cls)
+                    & ((df_blk["StrkPric"] - live_price).abs() <= max_spot_dist)
+                ].copy()
+
+                top_blocks = pos_blk[pos_blk["Surge_x"] >= 3.0].sort_values("Surge_x", ascending=False).head(15)
+
+                breaking_pe, defending_pe, defending_ce, breaking_ce, action_rows = [], [], [], [], []
+                wall_mem_key = f"stk_watched_walls_{idx}_{near_exp.strftime('%Y%m%d')}"
+                if wall_mem_key not in st.session_state:
+                    st.session_state[wall_mem_key] = {"CE": {}, "PE": {}}
+
+                for _, r in top_blocks.iterrows():
+                    opt = str(r["OptnTp"]).strip()
+                    strk = float(r["StrkPric"])
+                    strk_lbl = _fmt_strk(strk)
+                    surge = float(r["Surge_x"])
+                    eod_cls_val = round(float(r["ClsPric"]), 2)
+
+                    live_lots = 0
+                    if opt == "CE" and strk in ce_live.index:
+                        live_lots = int(round(ce_live.loc[strk, "oich"] / max(lot_size, 1)))
+                    elif opt == "PE" and strk in pe_live.index:
+                        live_lots = int(round(pe_live.loc[strk, "oich"] / max(lot_size, 1)))
+
+                    crossed = (opt == "PE" and live_price < strk) or (opt == "CE" and live_price > strk)
+
+                    if crossed:
+                        trapped_list.append(f"**{strk_lbl} {opt}** ({surge}x EOD | ₹{eod_cls_val} → `{live_lots:+,} lots`)")
+                        trapped_strikes_map[(opt, strk)] = live_lots
+                        tag = "🔥 TRAPPED & UNWINDING (Fuel)"
+                        meaning = f"{opt} sellers crossed by spot; forced liquidation fueling trend."
+                        act = f"Ride {'downside (Buy PE)' if opt == 'PE' else 'upside (Buy CE)'} until unwinding stops."
+                    else:
+                        if opt == "PE":
+                            if live_lots <= -stk_wall_lots:
+                                breaking_pe.append(f"**{strk_lbl} PE** ({surge}x EOD | ₹{eod_cls_val} → `{live_lots:+,} lots`)")
+                                tag = "🔻 BREAKING DOWN (PE)"
+                                meaning = "Support floor collapsing before price hits it."
+                                act = f"Do NOT buy support at {strk_lbl}; hold Put trades through this strike."
+                            elif live_lots >= stk_wall_lots:
+                                defending_pe.append(f"**{strk_lbl} PE** ({surge}x EOD | ₹{eod_cls_val} → `{live_lots:+,} lots`)")
+                                prev_pk = st.session_state[wall_mem_key]["PE"].get(strk, 0)
+                                st.session_state[wall_mem_key]["PE"][strk] = max(prev_pk, live_lots)
+                                tag = "🛡️ DEFENDING FLOOR (PE)"
+                                meaning = "Institutions actively defending this support floor."
+                                act = f"Book Put profits just above {strk_lbl}; look for bounce setups."
+                            else:
+                                tag = "🟡 WATCHING FLOOR (PE)"
+                                meaning = "Active EOD wall awaiting live intraday defense."
+                                act = f"Monitor {strk_lbl} PE for +{stk_wall_lots} lots defense if spot approaches."
+                        else:
+                            if live_lots <= -stk_wall_lots:
+                                breaking_ce.append(f"**{strk_lbl} CE** ({surge}x EOD | ₹{eod_cls_val} → `{live_lots:+,} lots`)")
+                                tag = "🔻 BREAKING DOWN (CE)"
+                                meaning = "Call writers retreating from overhead resistance."
+                                act = f"Exit Put trades immediately; prepare for breakout above {strk_lbl}."
+                            elif live_lots >= stk_wall_lots:
+                                defending_ce.append(f"**{strk_lbl} CE** ({surge}x EOD | ₹{eod_cls_val} → `{live_lots:+,} lots`)")
+                                prev_pk = st.session_state[wall_mem_key]["CE"].get(strk, 0)
+                                st.session_state[wall_mem_key]["CE"][strk] = max(prev_pk, live_lots)
+                                tag = "🛡️ DEFENDING CEILING (CE)"
+                                meaning = "Institutions reinforcing overhead resistance."
+                                act = f"Book Call profits before hitting {strk_lbl}."
+                            else:
+                                tag = "🟡 WATCHING CEILING (CE)"
+                                meaning = "Active EOD wall awaiting live intraday defense."
+                                act = f"Monitor {strk_lbl} CE for +{stk_wall_lots} lots defense if spot rallies."
+
+                    action_rows.append({
+                        "Strike": f"{strk_lbl} {opt}",
+                        "EOD Cls": f"₹{eod_cls_val}",
+                        "EOD Surge": f"{surge}x",
+                        "Live Lots Chg": f"{live_lots:+,}",
+                        "Status Tag": tag,
+                        "What It Means": meaning,
+                        "Exact Live Action": act,
+                    })
+
+                breached_ce_walls = [
+                    (s, pk, trapped_strikes_map[("CE", s)])
+                    for s, pk in st.session_state[wall_mem_key]["CE"].items()
+                    if ("CE", s) in trapped_strikes_map
+                ]
+                breached_pe_walls = [
