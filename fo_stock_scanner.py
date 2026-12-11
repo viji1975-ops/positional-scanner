@@ -271,43 +271,98 @@ def get_fyers_live_chain(cid, tok, sym):
     oc_res = fyers.optionchain(data={"symbol": sym, "strikecount": 8, "timestamp": ""})
     chain_rows = oc_res.get("data", {}).get("optionsChain", []) if oc_res.get("s") == "ok" else []
     return spot, chain_rows
-
-
-def render_top_fo_stocks_radar(top_df, meta_dict, cid, tok):
+def render_top_fo_stocks_radar(top_df, meta_dict, all_stk_df, skip_exp, cid, tok):
     """
-    Batch-scans the Top 12 EOD Surge F&O Stocks via Fyers API to detect live intraday squeezes.
+    2-Stage Morning Sniper Funnel across ALL ~220 F&O Stocks:
+    Stage 1: Bulk fyers.quotes() across all ~220 stocks (5 API calls, <1 sec) to catch 9:15-9:30 AM breakouts.
+    Stage 2: Deep Option Chain Squeeze + EOD Trap check on the Top 15 live movers -> outputs Top 5 Sniper Picks.
     """
     from fyers_apiv3 import fyersModel
+    if "fo_sniper_top5" not in st.session_state:
+        st.session_state["fo_sniper_top5"] = None
     if "fo_radar_cache" not in st.session_state:
         st.session_state["fo_radar_cache"] = None
 
     c1, c2 = st.columns([3, 1])
     with c1:
-        st.caption("Scans your **Top 12 EOD OI Surge F&O Stocks** against Fyers Live Option Chains in ~3 seconds.")
+        st.caption(
+            f"Scans **all {len(meta_dict)} F&O stocks** in ~3 sec (Bulk Quote Pre-Filter → Option Chain Squeeze) "
+            "to pinpoint your **Top 5 Morning Breakout Stocks**."
+        )
     with c2:
-        run_batch = st.button("📡 Scan Top 12 F&O Stocks Live", use_container_width=True, key="btn_fo_batch")
+        run_batch = st.button("🎯 Scan All 220+ Stocks (Top 5 Sniper)", use_container_width=True, key="btn_fo_batch")
 
     if not top_df.empty:
         with st.expander("🏆 View EOD Institutional Surge Ranking (Top 20 F&O Stocks)", expanded=False):
             st.dataframe(top_df.head(20), hide_index=True, use_container_width=True)
 
     if run_batch:
-        if top_df.empty:
-            st.warning("Upload at least 1 NSE F&O Bhavcopy file above first so the radar knows which Top 12 stocks to scan.")
-            return
         fyers = fyersModel.FyersModel(client_id=cid.strip(), token=tok.strip(), is_async=False)
-        scan_syms = top_df["Stock"].head(12).tolist()
-        live_rows = []
+        all_syms = sorted(meta_dict.keys())
+        fyers_syms = [meta_dict[s]["fyers"] for s in all_syms]
 
-        with st.spinner(f"Scanning {len(scan_syms)} high-surge F&O stocks on Fyers..."):
-            for sym in scan_syms:
-                m = meta_dict[sym]
+        # --- STAGE 1: BULK QUOTES ACROSS ALL ~220 STOCKS (50 PER CALL) ---
+        quote_candidates = []
+        with st.spinner(f"Stage 1: Scanning live quotes across {len(all_syms)} F&O stocks..."):
+            for i in range(0, len(fyers_syms), 50):
+                batch = ",".join(fyers_syms[i : i + 50])
                 try:
-                    q_res = fyers.quotes(data={"symbols": m["fyers"]})
-                    spot = next(iter(q_res["d"]))["v"]["lp"] if q_res.get("s") == "ok" and q_res.get("d") else None
+                    q_res = fyers.quotes(data={"symbols": batch})
+                    if q_res.get("s") == "ok" and q_res.get("d"):
+                        for item in q_res["d"]:
+                            v = item.get("v", {})
+                            n = item.get("n", "")
+                            sym = n.replace("NSE:", "").replace("-EQ", "")
+                            lp = float(v.get("lp", 0) or 0)
+                            op = float(v.get("open_price", 0) or 0)
+                            prev_c = float(v.get("prev_close_price", 0) or 0)
+                            hi = float(v.get("high_price", 0) or 0)
+                            lo = float(v.get("low_price", 0) or 0)
+                            vol = float(v.get("volume", 0) or 0)
+
+                            if lp <= 0 or prev_c <= 0 or sym not in meta_dict:
+                                continue
+
+                            pct_chg = ((lp - prev_c) / prev_c) * 100.0
+                            orb_bull = (lp > op) and (hi > lo) and ((lp - lo) / (hi - lo) >= 0.70)
+                            orb_bear = (lp < op) and (hi > lo) and ((hi - lp) / (hi - lo) >= 0.70)
+                            eod_surge = meta_dict[sym].get("max_surge", 0.0)
+
+                            # Score morning momentum + ORB alignment + EOD surge
+                            momo_score = (abs(pct_chg) * 15.0) + (20.0 if (orb_bull or orb_bear) else 0.0) + min(eod_surge * 2.0, 25.0)
+                            if abs(pct_chg) >= 0.8 or eod_surge >= 3.0:
+                                quote_candidates.append({
+                                    "sym": sym,
+                                    "lp": lp,
+                                    "pct_chg": round(pct_chg, 2),
+                                    "orb": "🟢 Bull ORB" if orb_bull else ("🔴 Bear ORB" if orb_bear else "⚪ Mid-Range"),
+                                    "vol": vol,
+                                    "momo_score": momo_score,
+                                })
+                except Exception:
+                    pass
+
+        top_candidates = sorted(quote_candidates, key=lambda x: x["momo_score"], reverse=True)[:15]
+
+        # Pre-load latest EOD trapped strikes if Bhavcopy is available
+        eod_latest = None
+        if all_stk_df is not None and not all_stk_df.empty:
+            ldt = all_stk_df["TradDt"].max()
+            exps = get_active_expiries(all_stk_df, ldt, skip_exp, is_backtest=False)
+            if exps:
+                eod_latest = all_stk_df[(all_stk_df["TradDt"] == ldt) & (all_stk_df["XpryDt"] == exps[0])].copy()
+
+        # --- STAGE 2: DEEP OPTION CHAIN SQUEEZE CHECK ON TOP 15 MOVERS ---
+        live_rows = []
+        with st.spinner(f"Stage 2: Checking Option Chains & Trapped Writers on Top {len(top_candidates)} movers..."):
+            for cand in top_candidates:
+                sym = cand["sym"]
+                m = meta_dict[sym]
+                spot = cand["lp"]
+                try:
                     oc_res = fyers.optionchain(data={"symbol": m["fyers"], "strikecount": 8, "timestamp": ""})
                     chain = oc_res.get("data", {}).get("optionsChain", []) if oc_res.get("s") == "ok" else []
-                    if not spot or not chain:
+                    if not chain:
                         continue
 
                     df = pd.DataFrame(chain)
@@ -322,39 +377,71 @@ def render_top_fo_stocks_radar(top_df, meta_dict, cid, tok):
 
                     pcr = round(pe["oi"].sum() / ce["oi"].sum(), 2) if ce["oi"].sum() > 0 else 0
                     pe_lots, ce_lots = int(pe["lots_chg"].sum()), int(ce["lots_chg"].sum())
+                    atm_s = round(spot / m["step"]) * m["step"]
+
+                    atm_ce_ch = int(ce.loc[atm_s, "oich"]) if atm_s in ce.index else 0
+                    atm_pe_ch = int(pe.loc[atm_s, "oich"]) if atm_s in pe.index else 0
 
                     trap_ce = ce[(ce["prev_oi"] > ce["prev_oi"].median()) & (ce.index < spot) & (ce["oich"] < 0)]
                     trap_pe = pe[(pe["prev_oi"] > pe["prev_oi"].median()) & (pe.index > spot) & (pe["oich"] < 0)]
 
-                    atm_s = round(spot / m["step"]) * m["step"]
-                    if not trap_ce.empty and pe_lots > ce_lots:
-                        sig = f"🚀 CALL SQUEEZE ({[_fmt_strk(x) for x in trap_ce.index.tolist()[:2]]})"
-                        best = f"{_fmt_strk(atm_s)} CE"
-                    elif not trap_pe.empty and ce_lots > pe_lots:
-                        sig = f"🔻 PUT SQUEEZE ({[_fmt_strk(x) for x in trap_pe.index.tolist()[:2]]})"
-                        best = f"{_fmt_strk(atm_s)} PE"
+                    # Check EOD Bhavcopy traps too
+                    eod_ce_traps, eod_pe_traps = [], []
+                    if eod_latest is not None:
+                        s_eod = eod_latest[eod_latest["TckrSymb"] == sym]
+                        if not s_eod.empty:
+                            s_surg = compute_eod_surge_df(s_eod)
+                            eod_ce_traps = s_surg[(s_surg["OptnTp"] == "CE") & (s_surg["Surge_x"] >= 3.0) & (s_surg["StrkPric"] < spot)]["StrkPric"].tolist()
+                            eod_pe_traps = s_surg[(s_surg["OptnTp"] == "PE") & (s_surg["Surge_x"] >= 3.0) & (s_surg["StrkPric"] > spot)]["StrkPric"].tolist()
+
+                    conv_score = cand["momo_score"]
+                    if not trap_ce.empty or eod_ce_traps:
+                        conv_score += 25
+                    if not trap_pe.empty or eod_pe_traps:
+                        conv_score += 25
+
+                    if (not trap_ce.empty or eod_ce_traps) and pe_lots > ce_lots and cand["pct_chg"] > 0:
+                        grade = "🏆 A+ BULL SQUEEZE" if (atm_ce_ch < 0 and atm_pe_ch > 0) else "✅ B BULL SQUEEZE"
+                        traps_lbl = [_fmt_strk(x) for x in (eod_ce_traps or trap_ce.index.tolist())[:2]]
+                        best = f"Buy {_fmt_strk(atm_s - m['step'])} / {_fmt_strk(atm_s)} CE"
+                        conv_score += 30
+                    elif (not trap_pe.empty or eod_pe_traps) and ce_lots > pe_lots and cand["pct_chg"] < 0:
+                        grade = "🏆 A+ BEAR SQUEEZE" if (atm_pe_ch < 0 and atm_ce_ch > 0) else "✅ B BEAR SQUEEZE"
+                        traps_lbl = [_fmt_strk(x) for x in (eod_pe_traps or trap_pe.index.tolist())[:2]]
+                        best = f"Buy {_fmt_strk(atm_s + m['step'])} / {_fmt_strk(atm_s)} PE"
+                        conv_score += 30
+                    elif atm_ce_ch > 0 and atm_pe_ch > 0:
+                        grade, traps_lbl, best = "⛔ ATM PINNED", [], "Avoid"
+                        conv_score -= 30
                     else:
-                        sig, best = "⚖️ Consolidating", "—"
+                        grade, traps_lbl, best = "⚖️ Watchlist", [], "—"
 
                     live_rows.append({
+                        "_score": conv_score,
                         "Stock": sym,
-                        "EOD Surge": f"{m['max_surge']}x",
+                        "% Chg": f"{cand['pct_chg']:+.2f}%",
+                        "Morning ORB": cand["orb"],
                         "Live Spot": spot,
                         "PCR": pcr,
-                        "PE Lots Chg": f"{pe_lots:+,}",
-                        "CE Lots Chg": f"{ce_lots:+,}",
-                        "Live Signal": sig,
-                        "Focus Strike": best,
+                        "Trapped Strikes": str(traps_lbl) if traps_lbl else "None",
+                        "Signal Grade": grade,
+                        "Actionable Strike": best,
                     })
                 except Exception:
                     pass
 
         if live_rows:
-            st.session_state["fo_radar_cache"] = pd.DataFrame(live_rows)
+            res_df = pd.DataFrame(live_rows).sort_values("_score", ascending=False).drop(columns=["_score"])
+            st.session_state["fo_sniper_top5"] = res_df.head(5)
+            st.session_state["fo_radar_cache"] = res_df
 
-    if st.session_state["fo_radar_cache"] is not None:
-        st.dataframe(st.session_state["fo_radar_cache"], hide_index=True, use_container_width=True)
+    if st.session_state["fo_sniper_top5"] is not None and not st.session_state["fo_sniper_top5"].empty:
+        st.markdown("#### 🎯 Top 5 Morning Sniper Picks (Highest Conviction Right Now)")
+        st.dataframe(st.session_state["fo_sniper_top5"], hide_index=True, use_container_width=True)
 
+    if st.session_state["fo_radar_cache"] is not None and len(st.session_state["fo_radar_cache"]) > 5:
+        with st.expander(f"📋 View All {len(st.session_state['fo_radar_cache'])} Scanned Live Movers"):
+            st.dataframe(st.session_state["fo_radar_cache"], hide_index=True, use_container_width=True)
 
 # Fetch Live Data for Selected F&O Stock
 manual_spot = st.sidebar.number_input("Simulated / Fallback Spot Price", value=float(cfg["spot"]), step=float(step), key="stk_man_spot")
@@ -369,8 +456,8 @@ if use_fyers and client_id and token:
         st.sidebar.error(f"Fyers Live Error: {e}")
 
 if use_fyers and client_id and token:
-    with st.expander("📡 Top-12 High-Surge F&O Stocks Live Squeeze Radar", expanded=True):
-        render_top_fo_stocks_radar(top_surge_df, stock_meta, client_id, token)
+    with st.expander("🎯 All-220 F&O Stocks Morning Sniper Radar (Top 5 Picks)", expanded=True):
+        render_top_fo_stocks_radar(top_surge_df, stock_meta, all_stocks_master, skip_expired, client_id, token)
 
 # Isolate selected stock's EOD DataFrame for all 3 tabs
 eod_master = all_stocks_master[all_stocks_master["TckrSymb"] == idx].copy() if all_stocks_master is not None else None
