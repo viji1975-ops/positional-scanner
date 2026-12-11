@@ -728,24 +728,18 @@ with tab_live:
         else:
             sig_state = "NO_TRADE"
 
-        sig_mem_key = f"unified_sig_v2_{idx}"
+        sig_mem_key = f"unified_sig_v3_{idx}"
+        cur_t_map = locals().get("trapped_strikes_map", {})
 
         def _find_exact_intraday_trigger_time(t_map):
             try:
-                if fyers is not None:
+                if use_fyers and client_id and token:
+                    from fyers_apiv3 import fyersModel
+                    f_hist = fyersModel.FyersModel(client_id=client_id.strip(), token=token.strip(), is_async=False)
                     today_str = pd.Timestamp.now(tz="Asia/Kolkata").strftime("%Y-%m-%d")
-                    fyers_sym = {
-                        "NIFTY": "NSE:NIFTY50-INDEX",
-                        "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
-                        "FINNIFTY": "NSE:FINNIFTY-INDEX",
-                        "MIDCPNIFTY": "NSE:MIDCPNIFTY-INDEX",
-                        "NIFTYNXT50": "NSE:NIFTYNXT50-INDEX",
-                        "SENSEX": "BSE:SENSEX-INDEX",
-                        "BANKEX": "BSE:BANKEX-INDEX",
-                    }.get(idx, "NSE:NIFTYBANK-INDEX")
 
-                    hist_resp = fyers.history(data={
-                        "symbol": fyers_sym,
+                    hist_resp = f_hist.history(data={
+                        "symbol": cfg["fyers"],
                         "resolution": "5",
                         "date_format": "1",
                         "range_from": today_str,
@@ -756,8 +750,9 @@ with tab_live:
                     if candles:
                         hdf = pd.DataFrame(candles, columns=["ts", "o", "h", "l", "c", "v"])
                         hdf["dt"] = pd.to_datetime(hdf["ts"], unit="s", utc=True).dt.tz_convert("Asia/Kolkata")
-                        trapped_ce_s = [s for (o, s) in t_map if o == "CE"]
-                        trapped_pe_s = [s for (o, s) in t_map if o == "PE"]
+
+                        trapped_ce_s = [s for (o, s) in t_map if o == "CE"] or [int(s) for s in trapped_ce.index.tolist()]
+                        trapped_pe_s = [s for (o, s) in t_map if o == "PE"] or [int(s) for s in trapped_pe.index.tolist()]
 
                         if "BULL" in sig_state and trapped_ce_s:
                             break_lvl = min(trapped_ce_s)
@@ -776,11 +771,10 @@ with tab_live:
         if sig_mem_key not in st.session_state or st.session_state[sig_mem_key]["state"] != sig_state:
             st.session_state[sig_mem_key] = {
                 "state": sig_state,
-                "triggered_at": _find_exact_intraday_trigger_time(trapped_strikes_map),
+                "triggered_at": _find_exact_intraday_trigger_time(cur_t_map),
             }
 
         trig_time = st.session_state[sig_mem_key]["triggered_at"]
-
         # Pull live LTP & EOD-close Stop-Loss for the focus strikes
         itm_ce, atm_ce = int(atm - step), int(atm)
         itm_pe, atm_pe = int(atm + step), int(atm)
