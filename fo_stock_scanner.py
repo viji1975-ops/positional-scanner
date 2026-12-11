@@ -248,6 +248,7 @@ with st.sidebar.expander("🔑 Generate Today's Fyers Access Token"):
                 resp = sess.generate_token()
                 if "access_token" in resp:
                     st.session_state["fyers_token"] = resp["access_token"]
+                    st.rerun()
                     st.success("Token applied!")
                 else:
                     st.error(f"Error: {resp}")
@@ -267,7 +268,7 @@ def get_fyers_live_chain(cid, tok, sym):
     fyers = fyersModel.FyersModel(client_id=cid.strip(), token=tok.strip(), is_async=False)
     q_res = fyers.quotes(data={"symbols": sym})
     spot = next(iter(q_res["d"]))["v"]["lp"] if q_res.get("s") == "ok" and q_res.get("d") else None
-    oc_res = fyers.optionchain(data={"symbol": sym, "strikecount": 10, "timestamp": ""})
+    oc_res = fyers.optionchain(data={"symbol": sym, "strikecount": 8, "timestamp": ""})
     chain_rows = oc_res.get("data", {}).get("optionsChain", []) if oc_res.get("s") == "ok" else []
     return spot, chain_rows
 
