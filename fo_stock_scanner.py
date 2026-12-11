@@ -190,7 +190,8 @@ with st.expander("📁 NSE F&O Bhavcopy Loader (Auto-Discovers All F&O Stocks, L
         part_csv = st.file_uploader("Optional: NSE Participant OI CSV", type=["csv"], key="stk_part_csv")
 
 skip_expired = st.sidebar.checkbox("Auto-Skip Expired Contracts (Bhavcopy)", value=True, key="stk_skip_exp")
-all_stocks_master = parse_all_fo_stocks(files) if files else None
+file_blobs = tuple((f.name, f.getvalue()) for f in files) if files else ()
+all_stocks_master = parse_all_fo_stocks(file_blobs) if file_blobs else None
 
 if all_stocks_master is not None and not all_stocks_master.empty:
     stock_meta, top_surge_df, latest_bhav_dt, active_near_exp = build_stock_metadata_and_ranking(all_stocks_master, skip_expired)
