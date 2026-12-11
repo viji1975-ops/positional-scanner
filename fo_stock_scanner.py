@@ -446,6 +446,40 @@ def render_top_fo_stocks_radar(top_df, meta_dict, all_stk_df, skip_exp, cid, tok
 
         if live_rows:
             sorted_rows = sorted(live_rows, key=lambda x: x["_score"], reverse=True)
+            st.session_state["fo_top5_details"] = {r["Stock"]: r for r in sorted_rows[:5]}
+
+            summary_cols = ["Stock", "% Chg", "Morning ORB", "Live Spot", "PCR", "Trapped Strikes", "Signal Grade", "Actionable Strike"]
+            res_df = pd.DataFrame(sorted_rows)[summary_cols]
+            st.session_state["fo_sniper_top5"] = res_df.head(5)
+            st.session_state["fo_radar_cache"] = res_df
+
+    if st.session_state["fo_sniper_top5"] is not None and not st.session_state["fo_sniper_top5"].empty:
+        st.markdown("#### 🎯 Top 5 Morning Sniper Picks (Highest Conviction Right Now)")
+        st.dataframe(st.session_state["fo_sniper_top5"], hide_index=True, use_container_width=True)
+
+    if st.session_state.get("fo_top5_details"):
+        st.markdown("#### 🔍 Simultaneous Deep-Dive Breakdown (All Top 5 Sniper Stocks)")
+        for rank_i, (s_name, d) in enumerate(st.session_state["fo_top5_details"].items(), start=1):
+            hdr = (
+                f"#{rank_i} • **{s_name}** (`{d['% Chg']}`) — {d['Signal Grade']} | "
+                f"Spot: `{d['Live Spot']}` | Action: **{d['Actionable Strike']}**"
+            )
+            with st.expander(hdr, expanded=(rank_i == 1)):
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("Live Spot / % Chg", f"{d['Live Spot']}", delta=d["% Chg"])
+                c2.metric(f"ATM {d.get('atm_s', '')} CE / PE Lots", f"{d.get('atm_ce_lots', 0):+,} / {d.get('atm_pe_lots', 0):+,}")
+                c3.metric("Net Inst PE / CE Lots", f"{d.get('net_pe_lots', 0):+,} / {d.get('net_ce_lots', 0):+,}")
+                c4.metric("Battleground Gates", f"{d.get('dn_gate', '—')} – {d.get('up_gate', '—')}")
+
+                st.write(
+                    f"• **Contract Lot Size:** `{d.get('lot_size', 1)}` | **Morning ORB:** {d['Morning ORB']} | **PCR:** `{d['PCR']}` | **Trapped Strikes:** `{d['Trapped Strikes']}`\n"
+                    f"• **Execution Plan:** **{d['Actionable Strike']}** (ATM Option LTP: `₹{d.get('atm_ltp', 0)}`) | "
+                    f"Upside Target Gate: **{d.get('up_gate', '—')}** | Downside Target Gate: **{d.get('dn_gate', '—')}**"
+                )
+
+    if st.session_state["fo_radar_cache"] is not None and len(st.session_state["fo_radar_cache"]) > 5:
+        with st.expander(f"📋 View All {len(st.session_state['fo_radar_cache'])} Scanned Live Movers"):
+            st.dataframe(st.session_state["fo_radar_cache"], hide_index=True, use_container_width=True)
 
 # Fetch Live Data for Selected F&O Stock
 manual_spot = st.sidebar.number_input("Simulated / Fallback Spot Price", value=float(cfg["spot"]), step=float(step), key="stk_man_spot")
