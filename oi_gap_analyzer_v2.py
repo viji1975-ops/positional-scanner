@@ -165,6 +165,12 @@ ce_live, pe_live = pd.DataFrame(), pd.DataFrame()
 call_sq, put_sq = False, False
 atm = round(live_price / step) * step
 
+    if live_chain:
+        lc_df = pd.DataFrame(live_chain)
+        lc_df = lc_df[lc_df["option_type"].isin(["CE", "PE"])].copy()
+        lc_df["prev_eod_oi"] = lc_df["oi"] - lc_df["oich"]
+
+
 render_smart_checklist(
     eod_master,
     ce_live,
@@ -176,10 +182,6 @@ render_smart_checklist(
     part_file=part_csv,
 )
 with tab_live:
-    if live_chain:
-        lc_df = pd.DataFrame(live_chain)
-        lc_df = lc_df[lc_df["option_type"].isin(["CE", "PE"])].copy()
-        lc_df["prev_eod_oi"] = lc_df["oi"] - lc_df["oich"]
 
         ce_live = lc_df[lc_df["option_type"] == "CE"].set_index("strike_price")
         pe_live = lc_df[lc_df["option_type"] == "PE"].set_index("strike_price")
