@@ -184,9 +184,7 @@ render_smart_checklist(
     part_file=part_csv,
 )
 with tab_live:
-
-        ce_live = lc_df[lc_df["option_type"] == "CE"].set_index("strike_price")
-        pe_live = lc_df[lc_df["option_type"] == "PE"].set_index("strike_price")
+    if live_chain:
 
         live_pcr = round(pe_live["oi"].sum() / ce_live["oi"].sum(), 2) if ce_live["oi"].sum() > 0 else 0
         res_wall, sup_wall = ce_live["oi"].idxmax(), pe_live["oi"].idxmax()
