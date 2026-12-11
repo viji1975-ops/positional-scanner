@@ -248,8 +248,8 @@ with st.sidebar.expander("🔑 Generate Today's Fyers Access Token"):
                 resp = sess.generate_token()
                 if "access_token" in resp:
                     st.session_state["fyers_token"] = resp["access_token"]
+                    st.session_state["stk_tok"] = resp["access_token"]
                     st.rerun()
-                    st.success("Token applied!")
                 else:
                     st.error(f"Error: {resp}")
             except Exception as e:
