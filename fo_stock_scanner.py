@@ -275,13 +275,16 @@ def render_top_fo_stocks_radar(top_df, meta_dict, all_stk_df, skip_exp, cid, tok
     """
     2-Stage Morning Sniper Funnel across ALL ~220 F&O Stocks:
     Stage 1: Bulk fyers.quotes() across all ~220 stocks (5 API calls, <1 sec) to catch 9:15-9:30 AM breakouts.
-    Stage 2: Deep Option Chain Squeeze + EOD Trap check on the Top 15 live movers -> outputs Top 5 Sniper Picks.
+    Stage 2: Deep Option Chain Squeeze + EOD Trap check on the Top 15 live movers -> outputs Top 5 Sniper Picks
+             plus simultaneous deep-dive breakdown cards for all 5 stocks.
     """
     from fyers_apiv3 import fyersModel
     if "fo_sniper_top5" not in st.session_state:
         st.session_state["fo_sniper_top5"] = None
     if "fo_radar_cache" not in st.session_state:
         st.session_state["fo_radar_cache"] = None
+    if "fo_top5_details" not in st.session_state:
+        st.session_state["fo_top5_details"] = {}
 
     c1, c2 = st.columns([3, 1])
     with c1:
@@ -328,7 +331,6 @@ def render_top_fo_stocks_radar(top_df, meta_dict, all_stk_df, skip_exp, cid, tok
                             orb_bear = (lp < op) and (hi > lo) and ((hi - lp) / (hi - lo) >= 0.70)
                             eod_surge = meta_dict[sym].get("max_surge", 0.0)
 
-                            # Score morning momentum + ORB alignment + EOD surge
                             momo_score = (abs(pct_chg) * 15.0) + (20.0 if (orb_bull or orb_bear) else 0.0) + min(eod_surge * 2.0, 25.0)
                             if abs(pct_chg) >= 0.8 or eod_surge >= 3.0:
                                 quote_candidates.append({
@@ -381,11 +383,12 @@ def render_top_fo_stocks_radar(top_df, meta_dict, all_stk_df, skip_exp, cid, tok
 
                     atm_ce_ch = int(ce.loc[atm_s, "oich"]) if atm_s in ce.index else 0
                     atm_pe_ch = int(pe.loc[atm_s, "oich"]) if atm_s in pe.index else 0
+                    atm_ce_ltp = round(float(ce.loc[atm_s, "ltp"]), 1) if atm_s in ce.index else 0.0
+                    atm_pe_ltp = round(float(pe.loc[atm_s, "ltp"]), 1) if atm_s in pe.index else 0.0
 
                     trap_ce = ce[(ce["prev_oi"] > ce["prev_oi"].median()) & (ce.index < spot) & (ce["oich"] < 0)]
                     trap_pe = pe[(pe["prev_oi"] > pe["prev_oi"].median()) & (pe.index > spot) & (pe["oich"] < 0)]
 
-                    # Check EOD Bhavcopy traps too
                     eod_ce_traps, eod_pe_traps = [], []
                     if eod_latest is not None:
                         s_eod = eod_latest[eod_latest["TckrSymb"] == sym]
@@ -404,17 +407,19 @@ def render_top_fo_stocks_radar(top_df, meta_dict, all_stk_df, skip_exp, cid, tok
                         grade = "🏆 A+ BULL SQUEEZE" if (atm_ce_ch < 0 and atm_pe_ch > 0) else "✅ B BULL SQUEEZE"
                         traps_lbl = [_fmt_strk(x) for x in (eod_ce_traps or trap_ce.index.tolist())[:2]]
                         best = f"Buy {_fmt_strk(atm_s - m['step'])} / {_fmt_strk(atm_s)} CE"
+                        focus_ltp = atm_ce_ltp
                         conv_score += 30
                     elif (not trap_pe.empty or eod_pe_traps) and ce_lots > pe_lots and cand["pct_chg"] < 0:
                         grade = "🏆 A+ BEAR SQUEEZE" if (atm_pe_ch < 0 and atm_ce_ch > 0) else "✅ B BEAR SQUEEZE"
                         traps_lbl = [_fmt_strk(x) for x in (eod_pe_traps or trap_pe.index.tolist())[:2]]
                         best = f"Buy {_fmt_strk(atm_s + m['step'])} / {_fmt_strk(atm_s)} PE"
+                        focus_ltp = atm_pe_ltp
                         conv_score += 30
                     elif atm_ce_ch > 0 and atm_pe_ch > 0:
-                        grade, traps_lbl, best = "⛔ ATM PINNED", [], "Avoid"
+                        grade, traps_lbl, best, focus_ltp = "⛔ ATM PINNED", [], "Avoid", round(atm_ce_ltp + atm_pe_ltp, 1)
                         conv_score -= 30
                     else:
-                        grade, traps_lbl, best = "⚖️ Watchlist", [], "—"
+                        grade, traps_lbl, best, focus_ltp = "⚖️ Watchlist", [], "—", atm_ce_ltp
 
                     live_rows.append({
                         "_score": conv_score,
@@ -426,22 +431,21 @@ def render_top_fo_stocks_radar(top_df, meta_dict, all_stk_df, skip_exp, cid, tok
                         "Trapped Strikes": str(traps_lbl) if traps_lbl else "None",
                         "Signal Grade": grade,
                         "Actionable Strike": best,
+                        "lot_size": m["lot"],
+                        "atm_s": _fmt_strk(atm_s),
+                        "atm_ce_lots": round(atm_ce_ch / max(m["lot"], 1)),
+                        "atm_pe_lots": round(atm_pe_ch / max(m["lot"], 1)),
+                        "net_pe_lots": pe_lots,
+                        "net_ce_lots": ce_lots,
+                        "up_gate": _fmt_strk(atm_s + 2 * m["step"]),
+                        "dn_gate": _fmt_strk(atm_s - 2 * m["step"]),
+                        "atm_ltp": focus_ltp,
                     })
                 except Exception:
                     pass
 
         if live_rows:
-            res_df = pd.DataFrame(live_rows).sort_values("_score", ascending=False).drop(columns=["_score"])
-            st.session_state["fo_sniper_top5"] = res_df.head(5)
-            st.session_state["fo_radar_cache"] = res_df
-
-    if st.session_state["fo_sniper_top5"] is not None and not st.session_state["fo_sniper_top5"].empty:
-        st.markdown("#### 🎯 Top 5 Morning Sniper Picks (Highest Conviction Right Now)")
-        st.dataframe(st.session_state["fo_sniper_top5"], hide_index=True, use_container_width=True)
-
-    if st.session_state["fo_radar_cache"] is not None and len(st.session_state["fo_radar_cache"]) > 5:
-        with st.expander(f"📋 View All {len(st.session_state['fo_radar_cache'])} Scanned Live Movers"):
-            st.dataframe(st.session_state["fo_radar_cache"], hide_index=True, use_container_width=True)
+            sorted_rows = sorted(live_rows, key=lambda x: x["_score"], reverse=True)
 
 # Fetch Live Data for Selected F&O Stock
 manual_spot = st.sidebar.number_input("Simulated / Fallback Spot Price", value=float(cfg["spot"]), step=float(step), key="stk_man_spot")
