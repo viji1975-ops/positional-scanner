@@ -16,20 +16,51 @@ except Exception:
 def first_item(seq, default=0.0):
     return next(iter(seq), default) if seq is not None else default
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, ttl=3600)
 def fetch_spot_ohlc_auto(exch, sym, t_date, fallback_close):
-    """Fetches exact Spot Open, High, Low, Close for any NSE Index, F&O Stock, or SENSEX."""
+    """Fetches exact Spot Open, High, Low, Close from NSE Archives or Yahoo Finance."""
     s = sym.upper().strip()
+    hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+
+    # 1. Primary: Official NSE Daily Index EOD File for NSE Indices
+    if exch == "NSE" and s in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"]:
+        nse_name_map = {
+            "NIFTY": "Nifty 50",
+            "BANKNIFTY": "Nifty Bank",
+            "FINNIFTY": "Nifty Financial Services",
+            "MIDCPNIFTY": "Nifty Midcap Select"
+        }
+        ddmmyyyy = t_date.strftime("%d%m%Y")
+        nse_url = f"https://nseindia.com_{ddmmyyyy}.csv"
+        try:
+            resp = requests.get(nse_url, headers=hdrs, timeout=6)
+            if resp.status_code == 200:
+                idf = pd.read_csv(io.StringIO(resp.text))
+                idf.columns = [c.strip() for c in idf.columns]
+                target = nse_name_map[s].lower()
+                row = idf[idf["Index Name"].astype(str).str.strip().str.lower() == target]
+                if not row.empty:
+                    r = row.iloc[0]
+                    return {
+                        "Open": round(float(r["Open Index Value"]), 2),
+                        "High": round(float(r["High Index Value"]), 2),
+                        "Low": round(float(r["Low Index Value"]), 2),
+                        "Close": round(float(r["Closing Index Value"]), 2),
+                    }
+        except Exception:
+            pass
+
+    # 2. Fallback: Yahoo Finance Chart API (Covers SENSEX, Indices, and F&O Stocks)
     ymap = {
-        "NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK", "FINNIFTY": "NIFTY_FIN_SERVICE.NS",
-        "MIDCPNIFTY": "NIFTY_MID_SELECT.NS", "SENSEX": "^BSESN", "BANKEX": "BSE-BANK.BO"
+        "NIFTY": "%5ENSEI", "BANKNIFTY": "%5ENSEBANK", "FINNIFTY": "NIFTY_FIN_SERVICE.NS",
+        "MIDCPNIFTY": "NIFTY_MID_SELECT.NS", "SENSEX": "%5EBSESN", "BANKEX": "BSE-BANK.BO"
     }
     ytkr = ymap.get(s, f"{s}.BO" if exch == "BSE" else f"{s}.NS")
     p1 = int(dt.datetime.combine(t_date - dt.timedelta(days=5), dt.time.min).timestamp())
     p2 = int(dt.datetime.combine(t_date + dt.timedelta(days=2), dt.time.min).timestamp())
-    url = f"https://yahoo.com{ytkr}?period1={p1}&period2={p2}&interval=1d"
+    y_url = f"https://yahoo.com{ytkr}?period1={p1}&period2={p2}&interval=1d"
     try:
-        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6).json()
+        r = requests.get(y_url, headers=hdrs, timeout=6).json()
         res = r["chart"]["result"][0]
         ts_list = res["timestamp"]
         q = res["indicators"]["quote"][0]
@@ -45,6 +76,7 @@ def fetch_spot_ohlc_auto(exch, sym, t_date, fallback_close):
                 }
     except Exception:
         pass
+
     fc = round(float(fallback_close), 2)
     return {"Open": fc, "High": fc, "Low": fc, "Close": fc}
 
@@ -141,21 +173,3 @@ def build_excel(sym, d_str, spot, ce_df, pe_df, base):
     ws.cell(16, 3, base).font = bf; ws.cell(17, 1, "HIGH").font = bf; ws.cell(18, 1, "LOW").font = bf
     ws.cell(18, 2, ce_h); ws.cell(19, 2, ce_l); ws.cell(20, 2, round(ce_h+ce_l, 2)); ws.cell(21, 2, round((ce_h+ce_l)/2, 3)).font = bf
     ws.cell(18, 3, pe_h); ws.cell(19, 3, pe_l); ws.cell(20, 3, round(pe_h+pe_l, 2)); ws.cell(21, 3, round((pe_h+pe_l)/2, 3)).font = bf
-    ws.cell(18, 6, ce_c); ws.cell(19, 6, pe_c); ws.cell(20, 6, ssum).font = bf; ws.cell(21, 6, round(ssum/2, 3)).font = bf
-    cup, pdn = round(base + ce_c, 2), round(base - pe_c, 2)
-    ws.cell(24, 6, base); ws.cell(24, 7, ce_c); ws.cell(24, 8, cup).font = bf
-    ws.cell(25, 6, base); ws.cell(25, 7, pe_c); ws.cell(25, 8, pdn).font = bf
-    ws.cell(26, 8, round(cup + pdn, 2)); ws.cell(27, 8, round((cup + pdn)/2, 2)).font = bf
-    bup, bdn = round(base + ssum, 2), round(base - ssum, 2)
-    ws.cell(30, 6, base); ws.cell(30, 7, ssum); ws.cell(30, 8, bup).font = bf
-    ws.cell(31, 6, base); ws.cell(31, 7, ssum); ws.cell(31, 8, bdn).font = bf
-    ws.cell(32, 8, round(bup + bdn, 2)); ws.cell(33, 8, round((bup + bdn)/2, 2)).font = bf
-    o, h, l, c = spot["Open"], spot["High"], spot["Low"], spot["Close"]
-    for idx, (lbl, vals) in enumerate({"OH": [o, h, round(o+h, 2), round((o+h)/2, 2)], "OL": [o, l, round(o+l, 2), round((o+l)/2, 2)], "OC": [o, c, round(o+c, 2), round((o+c)/2, 2)], "H L": [h, l, round(h+l, 2), round((h+l)/2, 2)]}.items(), 10):
-        ws.cell(16, idx, lbl).font = bf
-        for ro, v in enumerate(vals, 17):
-            ws.cell(ro, idx, v)
-    buf = io.BytesIO()
-    wb.save(buf)
-    buf.seek(0)
-    return buf
