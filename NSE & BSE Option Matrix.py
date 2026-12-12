@@ -29,10 +29,13 @@ def load_bhavcopy(file):
     df.columns = [c.strip() for c in df.columns]
     if "OptnTp" in df.columns:
         df = df[df["OptnTp"].isin(["CE", "PE"])].copy()
-    cmap = {"TckrSymb": "Symbol", "XpryDt": "Expiry", "StrkPric": "Strike", "OptnTp": "OptionType",
-            "OpnPric": "Open", "HghPric": "High", "LwPric": "Low", "ClsPric": "Close",
-            "PrvsClsgPric": "PrevClose", "LastPric": "LTP", "TtlTradgVol": "Volume",
-            "TtlTrfVal": "Value", "UndrlygPric": "UnderlyingClose", "TradDt": "TradeDate"}
+    cmap = {
+        "TckrSymb": "Symbol", "XpryDt": "Expiry", "StrkPric": "Strike",
+        "OptnTp": "OptionType", "OpnPric": "Open", "HghPric": "High",
+        "LwPric": "Low", "ClsPric": "Close", "PrvsClsgPric": "PrevClose",
+        "LastPric": "LTP", "TtlTradgVol": "Volume", "TtlTrfVal": "Value",
+        "UndrlygPric": "UnderlyingClose", "TradDt": "TradeDate"
+    }
     df = df.rename(columns={k: v for k, v in cmap.items() if k in df.columns})
     df["Symbol"] = df["Symbol"].astype(str).str.strip().replace({"BSX": "SENSEX"})
     df["Strike"] = pd.to_numeric(df["Strike"], errors="coerce")
@@ -56,6 +59,7 @@ def fetch_fyers_date(cid, tok, exch, sym, exp_code, t_date, base, step):
     fyers = fyersModel.FyersModel(client_id=cid, token=tok, is_async=False, log_path="")
     d_to = t_date.strftime("%Y-%m-%d")
     d_from = (t_date - dt.timedelta(days=7)).strftime("%Y-%m-%d")
+
     def candle(tkr):
         r = fyers.history(data={"symbol": tkr, "resolution": "D", "date_format": "1", "range_from": d_from, "range_to": d_to, "cont_flag": "1"})
         if r.get("s") != "ok" or not r.get("candles"):
@@ -70,6 +74,7 @@ def fetch_fyers_date(cid, tok, exch, sym, exp_code, t_date, base, step):
                 pc = cs[i - 1][4] if i > 0 else row[1]
                 break
         return {"Open": float(ch[1]), "High": float(ch[2]), "Low": float(ch[3]), "Close": float(ch[4]), "PrevClose": float(pc), "Volume": float(ch[5])}
+
     sc = candle(fyers_spot_sym(exch, sym))
     if not sc:
         raise ValueError(f"No Spot data from Fyers for {sym} on {d_to}.")
@@ -82,7 +87,12 @@ def fetch_fyers_date(cid, tok, exch, sym, exp_code, t_date, base, step):
             if cd:
                 chg = round(cd["Close"] - cd["PrevClose"], 2)
                 pct = round((chg / cd["PrevClose"]) * 100, 2) if cd["PrevClose"] else 0.0
-                rows.append({"Symbol": sym, "Expiry": exp_code, "OptionType": otype, "Strike": sv, "Open": cd["Open"], "High": cd["High"], "Low": cd["Low"], "Close": cd["Close"], "PrevClose": cd["PrevClose"], "LTP": cd["Close"], "Change": chg, "PctChange": pct, "Volume": cd["Volume"], "Value": round((cd["Close"]*cd["Volume"])/1e5, 2)})
+                rows.append({
+                    "Symbol": sym, "Expiry": exp_code, "OptionType": otype, "Strike": sv,
+                    "Open": cd["Open"], "High": cd["High"], "Low": cd["Low"], "Close": cd["Close"],
+                    "PrevClose": cd["PrevClose"], "LTP": cd["Close"], "Change": chg, "PctChange": pct,
+                    "Volume": cd["Volume"], "Value": round((cd["Close"] * cd["Volume"]) / 1e5, 2)
+                })
     if not rows:
         raise ValueError("No option candles found. Verify Expiry Code (e.g., 26D15) and Base Strike.")
     return spot, pd.DataFrame(rows)
@@ -160,7 +170,13 @@ def build_excel(sym, d_str, spot, ce_df, pe_df, base):
     ws.cell(32, 9, "BEP").font = bf
     ws.cell(33, 8, round((bup + bdn) / 2, 2)).font = bf
     o, h, l, c = spot["Open"], spot["High"], spot["Low"], spot["Close"]
-    for idx, (lbl, vals) in enumerate({"OH": [o, h, round(o+h, 2), round((o+h)/2, 2)], "OL": [o, l, round(o+l, 2), round((o+l)/2, 2)], "OC": [o, c, round(o+c, 2), round((o+c)/2, 2)], "H L": [h, l, round(h+l, 2), round((h+l)/2, 2)]}.items(), 10):
+    spot_pairs = {
+        "OH": [o, h, round(o + h, 2), round((o + h) / 2, 2)],
+        "OL": [o, l, round(o + l, 2), round((o + l) / 2, 2)],
+        "OC": [o, c, round(o + c, 2), round((o + c) / 2, 2)],
+        "H L": [h, l, round(h + l, 2), round((h + l) / 2, 2)]
+    }
+    for idx, (lbl, vals) in enumerate(spot_pairs.items(), 10):
         ws.cell(16, idx, lbl).font = bf
         for ro, v in enumerate(vals, 17):
             ws.cell(ro, idx, v)
@@ -192,8 +208,3 @@ if mode == "Fyers API v3 (Auto by Date)":
     exp_sel = st.sidebar.text_input("Fyers Expiry Code (e.g. 26D15)", value="26D15").upper().strip()
     if st.sidebar.button("Load Data for Selected Date", type="primary"):
         if not FYERS_OK:
-            st.error("fyers-apiv3 missing. Set Python 3.11 in Streamlit Settings.")
-        elif not cid or not tok:
-            st.error("Enter Fyers App ID and Access Token.")
-        else:
-            try:
