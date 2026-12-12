@@ -32,11 +32,9 @@ def load_udiff_bhavcopy(uploaded_file):
 
     df.columns = [c.strip() for c in df.columns]
 
-    # Filter only Options (CE / PE)
     if "OptnTp" in df.columns:
         df = df[df["OptnTp"].isin(["CE", "PE"])].copy()
 
-    # Standardize column names across NSE & BSE UDiFF Bhavcopy formats
     col_map = {
         "TckrSymb": "Symbol",
         "XpryDt": "Expiry",
@@ -55,7 +53,6 @@ def load_udiff_bhavcopy(uploaded_file):
     }
     df = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns})
 
-    # Normalize BSE SENSEX symbol if needed
     df["Symbol"] = df["Symbol"].astype(str).str.strip()
     df["Symbol"] = df["Symbol"].replace({"BSX": "SENSEX"})
     df["Strike"] = pd.to_numeric(df["Strike"], errors="coerce")
@@ -96,14 +93,12 @@ def format_fyers_spot_symbol(exchange, symbol):
 
 
 def build_fyers_option_symbols(exchange, symbol, expiry_code, strikes, opt_type):
-    """Builds Fyers option tickers (e.g., NSE:NIFTY26D1525900CE or BSE:SENSEX26D1885000CE)."""
     sym = symbol.upper().strip()
     prefix = "BSE" if (exchange == "BSE" or sym == "SENSEX") else "NSE"
     return [f"{prefix}:{sym}{expiry_code}{int(st_val)}{opt_type}" for st_val in strikes]
 
 
 def fetch_fyers_matrix_data(client_id, access_token, exchange, symbol, expiry_code, manual_strike, strike_step):
-    """Fetches Spot OHLC and 6 Option Strike OHLCs directly from Fyers API v3."""
     fyers = fyersModel.FyersModel(client_id=client_id, token=access_token, is_async=False, log_path="")
 
     spot_ticker = format_fyers_spot_symbol(exchange, symbol)
@@ -135,7 +130,6 @@ def fetch_fyers_matrix_data(client_id, access_token, exchange, symbol, expiry_co
         full_sym = item.get("n", "")
         ov = item.get("v", {})
         opt_type = "CE" if full_sym.endswith("CE") else "PE"
-        # Match strike back from list
         matched_strike = None
         for s_val in (ce_strikes if opt_type == "CE" else pe_strikes):
             if f"{int(s_val)}{opt_type}" in full_sym:
@@ -173,7 +167,6 @@ def generate_formatted_excel(symbol, date_str, spot_ohlc, ce_df, pe_df, manual_s
     ws = wb.active
     ws.title = f"{symbol}_Matrix"
 
-    # Styling definitions
     bold_font = Font(bold=True, size=10)
     header_fill = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
     green_fill = PatternFill(start_color="A9D08E", end_color="A9D08E", fill_type="solid")
@@ -181,14 +174,12 @@ def generate_formatted_excel(symbol, date_str, spot_ohlc, ce_df, pe_df, manual_s
     box_border = Border(left=thin, right=thin, top=thin, bottom=thin)
     center = Alignment(horizontal="center", vertical="center")
 
-    # Row 1: Title & Date
     ws["A1"] = symbol
     ws["A1"].font = bold_font
     ws["C1"] = "DATE"
     ws["C1"].font = bold_font
     ws["D1"] = date_str
 
-    # Row 3-4: Spot OHLC & Highlighted Manual Strike
     spot_headers = ["Date", "Open", "High", "Low", "Close"]
     for idx, h_text in enumerate(spot_headers, start=1):
         cell = ws.cell(row=3, column=idx, value=h_text)
@@ -206,7 +197,6 @@ def generate_formatted_excel(symbol, date_str, spot_ohlc, ce_df, pe_df, manual_s
     strike_box.border = box_border
     strike_box.alignment = center
 
-    # Helper to write CE and PE tables
     opt_cols = ["Expiry", "OptionType", "Strike", "Open", "High", "Low", "Close", "PrevClose", "LTP", "Change", "PctChange", "Volume", "Value"]
     opt_headers = ["Expiry Date", "Option Type", "Strike Price", "OPEN", "HIGH", "LOW", "CLOSE", "PREV. CLOSE", "LTP", "CHANGE", "%CHANGE", "VOLUME", "VALUE"]
 
@@ -226,11 +216,9 @@ def generate_formatted_excel(symbol, date_str, spot_ohlc, ce_df, pe_df, manual_s
     write_option_block(6, ce_df)
     write_option_block(11, pe_df)
 
-    # Extract ATM CE & PE rows
     atm_ce = ce_df[ce_df["Strike"] == manual_strike].iloc[0]
     atm_pe = pe_df[pe_df["Strike"] == manual_strike].iloc[0]
 
-    # Lower-Left Block (Row 16-20): CE/PE High-Low Midpoints
     ws.cell(row=16, column=3, value=manual_strike).font = bold_font
     ws.cell(row=17, column=1, value="HIGH").font = bold_font
     ws.cell(row=18, column=1, value="LOW").font = bold_font
@@ -242,3 +230,17 @@ def generate_formatted_excel(symbol, date_str, spot_ohlc, ce_df, pe_df, manual_s
     ws.cell(row=18, column=2, value=ce_h)
     ws.cell(row=19, column=2, value=ce_l)
     ws.cell(row=20, column=2, value=round(ce_h + ce_l, 2))
+    ws.cell(row=21, column=2, value=round((ce_h + ce_l) / 2, 3)).font = bold_font
+
+    ws.cell(row=18, column=3, value=pe_h)
+    ws.cell(row=19, column=3, value=pe_l)
+    ws.cell(row=20, column=3, value=round(pe_h + pe_l, 2))
+    ws.cell(row=21, column=3, value=round((pe_h + pe_l) / 2, 3)).font = bold_font
+
+    ce_c, pe_c = float(atm_ce["Close"]), float(atm_pe["Close"])
+    straddle_sum = round(ce_c + pe_c, 2)
+    straddle_mid = round(straddle_sum / 2, 3)
+
+    ws.cell(row=16, column=6, value="MID POINT").font = bold_font
+    ws.cell(row=17, column=5, value=f"{manual_strike} CE CLOSE").font = bold_font
+    ws.cell(row=18, column=5, value=f"{manual_strike} PE CLOSE").font = bold_font
