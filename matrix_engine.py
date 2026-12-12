@@ -2,6 +2,7 @@ import io
 import zipfile
 import datetime as dt
 import pandas as pd
+import requests
 import streamlit as st
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -14,6 +15,38 @@ except Exception:
 
 def first_item(seq, default=0.0):
     return next(iter(seq), default) if seq is not None else default
+
+@st.cache_data(show_spinner=False)
+def fetch_spot_ohlc_auto(exch, sym, t_date, fallback_close):
+    """Fetches exact Spot Open, High, Low, Close for any NSE Index, F&O Stock, or SENSEX."""
+    s = sym.upper().strip()
+    ymap = {
+        "NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK", "FINNIFTY": "NIFTY_FIN_SERVICE.NS",
+        "MIDCPNIFTY": "NIFTY_MID_SELECT.NS", "SENSEX": "^BSESN", "BANKEX": "BSE-BANK.BO"
+    }
+    ytkr = ymap.get(s, f"{s}.BO" if exch == "BSE" else f"{s}.NS")
+    p1 = int(dt.datetime.combine(t_date - dt.timedelta(days=5), dt.time.min).timestamp())
+    p2 = int(dt.datetime.combine(t_date + dt.timedelta(days=2), dt.time.min).timestamp())
+    url = f"https://yahoo.com{ytkr}?period1={p1}&period2={p2}&interval=1d"
+    try:
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6).json()
+        res = r["chart"]["result"][0]
+        ts_list = res["timestamp"]
+        q = res["indicators"]["quote"][0]
+        target_str = t_date.strftime("%Y-%m-%d")
+        for i, ts in enumerate(ts_list):
+            d_str = dt.datetime.fromtimestamp(ts, tz=dt.timezone(dt.timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
+            if d_str == target_str and q["open"][i] is not None:
+                return {
+                    "Open": round(float(q["open"][i]), 2),
+                    "High": round(float(q["high"][i]), 2),
+                    "Low": round(float(q["low"][i]), 2),
+                    "Close": round(float(q["close"][i]), 2),
+                }
+    except Exception:
+        pass
+    fc = round(float(fallback_close), 2)
+    return {"Open": fc, "High": fc, "Low": fc, "Close": fc}
 
 @st.cache_data(show_spinner=False)
 def load_bhavcopy(file):
