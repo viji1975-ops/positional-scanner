@@ -15,9 +15,6 @@ except ImportError:
 st.set_page_config(page_title="NSE & BSE Option Matrix", layout="wide")
 
 
-# ==============================================================================
-# 1. DATA PARSERS (UDiFF BHAVCOPY & FYERS HISTORICAL / QUOTES API)
-# ==============================================================================
 @st.cache_data(show_spinner=False)
 def load_udiff_bhavcopy(uploaded_file):
     name = uploaded_file.name.lower()
@@ -95,7 +92,6 @@ def build_fyers_option_symbols(exchange, symbol, expiry_code, strikes, opt_type)
 
 
 def fetch_fyers_by_date(client_id, access_token, exchange, symbol, expiry_code, target_date, manual_strike, strike_step):
-    """Fetches daily OHLC for Spot and 6 Option Strikes for the selected Date via Fyers History API."""
     fyers = fyersModel.FyersModel(client_id=client_id, token=access_token, is_async=False, log_path="")
     date_iso = target_date.strftime("%Y-%m-%d")
     prev_iso = (target_date - dt.timedelta(days=7)).strftime("%Y-%m-%d")
@@ -113,11 +109,12 @@ def fetch_fyers_by_date(client_id, access_token, exchange, symbol, expiry_code, 
         if resp.get("s") != "ok" or not resp.get("candles"):
             return None
         candles = resp["candles"]
-        # Find exact date candle or take latest up to target_date
         chosen = candles[-1]
         prev_c = candles[-2][4] if len(candles) >= 2 else chosen[1]
         for idx_c, c_row in enumerate(candles):
-            c_date = dt.datetime.fromtimestamp(c_row[0], tz=dt.timezone(dt.timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
+            c_date = dt.datetime.fromtimestamp(
+                c_row[0], tz=dt.timezone(dt.timedelta(hours=5, minutes=30))
+            ).strftime("%Y-%m-%d")
             if c_date == date_iso:
                 chosen = c_row
                 prev_c = candles[idx_c - 1][4] if idx_c > 0 else c_row[1]
@@ -177,9 +174,6 @@ def fetch_fyers_by_date(client_id, access_token, exchange, symbol, expiry_code, 
     return spot_ohlc, pd.DataFrame(rows)
 
 
-# ==============================================================================
-# 2. EXCEL EXPORTER
-# ==============================================================================
 def generate_formatted_excel(symbol, date_str, spot_ohlc, ce_df, pe_df, manual_strike):
     wb = Workbook()
     ws = wb.active
@@ -245,3 +239,14 @@ def generate_formatted_excel(symbol, date_str, spot_ohlc, ce_df, pe_df, manual_s
 
     ce_h, ce_l = float(atm_ce["High"]), float(atm_ce["Low"])
     pe_h, pe_l = float(atm_pe["High"]), float(atm_pe["Low"])
+    ws.cell(row=18, column=2, value=ce_h)
+    ws.cell(row=19, column=2, value=ce_l)
+    ws.cell(row=20, column=2, value=round(ce_h + ce_l, 2))
+    ws.cell(row=21, column=2, value=round((ce_h + ce_l) / 2, 3)).font = bold_font
+
+    ws.cell(row=18, column=3, value=pe_h)
+    ws.cell(row=19, column=3, value=pe_l)
+    ws.cell(row=20, column=3, value=round(pe_h + pe_l, 2))
+    ws.cell(row=21, column=3, value=round((pe_h + pe_l) / 2, 3)).font = bold_font
+
+    ce_c, pe_c = float(atm_ce["Close"]), float(atm_pe["Close"])
