@@ -62,7 +62,19 @@ if mode == "Fyers API v3 (Auto by Date)":
     tok = st.sidebar.text_input("Active Fyers Access Token", value=st.session_state.get("fyers_tok", ""), type="password")
     if tok:
         st.session_state["fyers_tok"] = tok
-    auto_exp = s_date.strftime("%y%b").upper() if (seg == "F&O Stocks" or sym in ["BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "BANKEX"]) else ("26D17" if sym == "SENSEX" else "26D15")
+    def calc_fyers_expiry(seg_name, symbol_name, ref_date):
+        if seg_name == "F&O Stocks" or symbol_name in ["BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "BANKEX"]:
+            return ref_date.strftime("%y%b").upper()
+        target_wd = 3 if symbol_name == "SENSEX" else 1
+        days_ahead = (target_wd - ref_date.weekday()) % 7
+        exp_dt = ref_date + dt.timedelta(days=days_ahead)
+        if (exp_dt + dt.timedelta(days=7)).month != exp_dt.month:
+            return exp_dt.strftime("%y%b").upper()
+        m_codes = {1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6", 7: "7", 8: "8", 9: "9", 10: "O", 11: "N", 12: "D"}
+        return f"{exp_dt.strftime('%y')}{m_codes[exp_dt.month]}{exp_dt.strftime('%d')}"
+
+    auto_exp = calc_fyers_expiry(seg, sym, s_date)
+    
     exp_sel = st.sidebar.text_input("Fyers Expiry Code (e.g. 26D15 / 26DEC)", value=auto_exp, key=f"exp_{seg}_{sym}_{s_date}").upper().strip()
     if st.sidebar.button("Load Data for Selected Date", type="primary"):
         if not cid or not tok:
