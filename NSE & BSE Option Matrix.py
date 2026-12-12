@@ -185,16 +185,22 @@ def build_excel(sym, d_str, spot, ce_df, pe_df, base):
     buf.seek(0)
     return buf
 
+# ==============================================================================
+# FLAT UI FLOW (NO DEEP INDENTATION)
+# ==============================================================================
 st.title("NSE & BSE EOD Option Matrix")
 st.sidebar.header("1. Date, Instrument & Strike")
 s_date = st.sidebar.date_input("Select Trading Date", value=dt.date(2026, 12, 11))
 d_str = s_date.strftime("%d-%b-%y")
 exch = st.sidebar.selectbox("Exchange", ["NSE", "BSE"])
 seg = st.sidebar.radio("Segment", ["Indices", "F&O Stocks"], horizontal=True)
+
 if seg == "Indices":
-    sym = st.sidebar.selectbox("Select Index", ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"] if exch == "NSE" else ["SENSEX", "BANKEX"])
+    idx_list = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"] if exch == "NSE" else ["SENSEX", "BANKEX"]
+    sym = st.sidebar.selectbox("Select Index", idx_list)
 else:
     sym = st.sidebar.text_input("F&O Stock Symbol", value="RELIANCE").upper().strip()
+
 base = int(st.sidebar.number_input("Base Strike (Manual)", value=25900, step=50))
 step = int(st.sidebar.number_input("Strike Distance (Step)", value=100, step=5))
 
@@ -205,6 +211,3 @@ spot, opt_df, exp_sel = None, None, ""
 if mode == "Fyers API v3 (Auto by Date)":
     cid = st.sidebar.text_input("Fyers App ID")
     tok = st.sidebar.text_input("Fyers Access Token", type="password")
-    exp_sel = st.sidebar.text_input("Fyers Expiry Code (e.g. 26D15)", value="26D15").upper().strip()
-    if st.sidebar.button("Load Data for Selected Date", type="primary"):
-        if not FYERS_OK:
