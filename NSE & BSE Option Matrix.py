@@ -3,27 +3,38 @@ from urllib.parse import urlparse, parse_qs
 import pandas as pd
 import streamlit as st
 from fyers_apiv3 import fyersModel
-from matrix_engine import FYERS_OK, first_item, fetch_spot_ohlc_auto, load_bhavcopy, fetch_fyers_date, build_excel
+from matrix_engine import FYERS_OK, first_item, load_bhavcopy, get_fyers_spot_candle, fetch_fyers_date, build_excel
 
 st.set_page_config(page_title="NSE & BSE Option Matrix", layout="wide")
 st.title("NSE & BSE EOD Option Matrix")
 
 st.sidebar.header("1. Date, Instrument & Strike")
-s_date = st.sidebar.date_input("Select Trading Date", value=dt.date(2026, 12, 10))
+s_date = st.sidebar.date_input("Select Trading Date", value=dt.date(2026, 12, 11))
 d_str = s_date.strftime("%d-%b-%y")
 exch = st.sidebar.selectbox("Exchange", ["NSE", "BSE"])
 seg = st.sidebar.radio("Segment", ["Indices", "F&O Stocks"], horizontal=True)
-sym = st.sidebar.selectbox("Select Index", ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"] if exch == "NSE" else ["SENSEX", "BANKEX"]) if seg == "Indices" else st.sidebar.text_input("F&O Stock Symbol", value="RELIANCE").upper().strip()
-base = int(st.sidebar.number_input("Base Strike (Manual)", value=25700, step=50))
-step = int(st.sidebar.number_input("Strike Distance (Step)", value=100, step=5))
+if seg == "Indices":
+    sym = st.sidebar.selectbox("Select Index", ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"] if exch == "NSE" else ["SENSEX", "BANKEX"])
+else:
+    sym = st.sidebar.text_input("F&O Stock Symbol (e.g., RELIANCE, HDFCBANK)", value="RELIANCE").upper().strip()
+
+cid_active = st.session_state.get("saved_cid", "D2B1MP5NVR-100")
+tok_active = st.session_state.get("fyers_tok", "")
+sc_prev = get_fyers_spot_candle(cid_active, tok_active, exch, sym, s_date)
+if sc_prev:
+    st.sidebar.info(f"**{sym} Close ({d_str}):** `{sc_prev['Close']:,.2f}`")
+
+base = int(st.sidebar.number_input("Base Strike (Manual)", value=25900, step=5))
+step = int(st.sidebar.number_input("Strike Distance (Step)", value=100 if seg == "Indices" else 20, step=5))
 
 st.sidebar.divider()
-mode = st.sidebar.radio("2. Data Feed", ["EOD Bhavcopy CSV / ZIP", "Fyers API v3 (Auto by Date)"])
+mode = st.sidebar.radio("2. Data Feed", ["Fyers API v3 (Auto by Date)", "EOD Bhavcopy CSV / ZIP"])
 spot, opt_df, exp_sel = None, None, ""
 
 if mode == "Fyers API v3 (Auto by Date)":
-    cid = st.sidebar.text_input("Fyers App ID (Client ID)", value="D2B1MP5NVR-100")
-    with st.sidebar.expander("Generate Today's Fyers Access Token", expanded=True):
+    cid = st.sidebar.text_input("Fyers App ID (Client ID)", value=cid_active)
+    st.session_state["saved_cid"] = cid
+    with st.sidebar.expander("Generate Today's Fyers Access Token", expanded=not bool(tok_active)):
         sec_key = st.text_input("Fyers Secret ID", type="password")
         redir_uri = st.text_input("Redirect URI", value="https://127.0.0.1")
         if FYERS_OK and cid and sec_key:
@@ -42,13 +53,17 @@ if mode == "Fyers API v3 (Auto by Date)":
                     if "access_token" in resp:
                         st.session_state["fyers_tok"] = resp["access_token"]
                         st.success("Token applied!")
+                        st.rerun()
                     else:
                         st.error(f"Token Error: {resp}")
             except Exception as ex:
                 st.error(str(ex))
 
     tok = st.sidebar.text_input("Active Fyers Access Token", value=st.session_state.get("fyers_tok", ""), type="password")
-    exp_sel = st.sidebar.text_input("Fyers Expiry Code (e.g. 26D15)", value="26D15").upper().strip()
+    if tok:
+        st.session_state["fyers_tok"] = tok
+    auto_exp = s_date.strftime("%y%b").upper() if (seg == "F&O Stocks" or sym in ["BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "BANKEX"]) else ("26D17" if sym == "SENSEX" else "26D15")
+    exp_sel = st.sidebar.text_input("Fyers Expiry Code (e.g. 26D15 / 26DEC)", value=auto_exp, key=f"exp_{seg}_{sym}_{s_date}").upper().strip()
     if st.sidebar.button("Load Data for Selected Date", type="primary"):
         if not cid or not tok:
             st.error("Generate or paste Fyers Access Token first.")
@@ -70,15 +85,8 @@ else:
         sdf = rdf[rdf["Symbol"] == sym].copy()
         exp_sel = st.sidebar.selectbox("Select Expiry", sorted(sdf["Expiry"].dropna().unique().tolist()))
         uc = float(first_item(sdf["UnderlyingClose"], base)) if "UnderlyingClose" in sdf.columns else float(base)
-        auto_spot = fetch_spot_ohlc_auto(exch, sym, s_date, uc)
-        st.sidebar.markdown("**Spot OHLC (Auto-Fetched / Editable)**")
         c1, c2 = st.sidebar.columns(2)
-        spot = {
-            "Open": c1.number_input("Spot Open", value=float(auto_spot["Open"]), format="%.2f"),
-            "High": c2.number_input("Spot High", value=float(auto_spot["High"]), format="%.2f"),
-            "Low": c1.number_input("Spot Low", value=float(auto_spot["Low"]), format="%.2f"),
-            "Close": c2.number_input("Spot Close", value=float(uc if uc > 0 else auto_spot["Close"]), format="%.2f"),
-        }
+        spot = {"Open": c1.number_input("Spot Open", value=uc), "High": c2.number_input("Spot High", value=uc), "Low": c1.number_input("Spot Low", value=uc), "Close": c2.number_input("Spot Close", value=uc)}
         opt_df = sdf
 
 if spot is not None and opt_df is not None and not opt_df.empty:
