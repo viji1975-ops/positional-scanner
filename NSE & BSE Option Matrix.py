@@ -3,22 +3,22 @@ from urllib.parse import urlparse, parse_qs
 import pandas as pd
 import streamlit as st
 from fyers_apiv3 import fyersModel
-from matrix_engine import FYERS_OK, first_item, load_bhavcopy, fetch_fyers_date, build_excel
+from matrix_engine import FYERS_OK, first_item, fetch_spot_ohlc_auto, load_bhavcopy, fetch_fyers_date, build_excel
 
 st.set_page_config(page_title="NSE & BSE Option Matrix", layout="wide")
 st.title("NSE & BSE EOD Option Matrix")
 
 st.sidebar.header("1. Date, Instrument & Strike")
-s_date = st.sidebar.date_input("Select Trading Date", value=dt.date(2026, 12, 11))
+s_date = st.sidebar.date_input("Select Trading Date", value=dt.date(2026, 12, 10))
 d_str = s_date.strftime("%d-%b-%y")
 exch = st.sidebar.selectbox("Exchange", ["NSE", "BSE"])
 seg = st.sidebar.radio("Segment", ["Indices", "F&O Stocks"], horizontal=True)
 sym = st.sidebar.selectbox("Select Index", ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"] if exch == "NSE" else ["SENSEX", "BANKEX"]) if seg == "Indices" else st.sidebar.text_input("F&O Stock Symbol", value="RELIANCE").upper().strip()
-base = int(st.sidebar.number_input("Base Strike (Manual)", value=25900, step=50))
+base = int(st.sidebar.number_input("Base Strike (Manual)", value=25700, step=50))
 step = int(st.sidebar.number_input("Strike Distance (Step)", value=100, step=5))
 
 st.sidebar.divider()
-mode = st.sidebar.radio("2. Data Feed", ["Fyers API v3 (Auto by Date)", "EOD Bhavcopy CSV / ZIP"])
+mode = st.sidebar.radio("2. Data Feed", ["EOD Bhavcopy CSV / ZIP", "Fyers API v3 (Auto by Date)"])
 spot, opt_df, exp_sel = None, None, ""
 
 if mode == "Fyers API v3 (Auto by Date)":
@@ -70,8 +70,15 @@ else:
         sdf = rdf[rdf["Symbol"] == sym].copy()
         exp_sel = st.sidebar.selectbox("Select Expiry", sorted(sdf["Expiry"].dropna().unique().tolist()))
         uc = float(first_item(sdf["UnderlyingClose"], base)) if "UnderlyingClose" in sdf.columns else float(base)
+        auto_spot = fetch_spot_ohlc_auto(exch, sym, s_date, uc)
+        st.sidebar.markdown("**Spot OHLC (Auto-Fetched / Editable)**")
         c1, c2 = st.sidebar.columns(2)
-        spot = {"Open": c1.number_input("Spot Open", value=uc), "High": c2.number_input("Spot High", value=uc), "Low": c1.number_input("Spot Low", value=uc), "Close": c2.number_input("Spot Close", value=uc)}
+        spot = {
+            "Open": c1.number_input("Spot Open", value=float(auto_spot["Open"]), format="%.2f"),
+            "High": c2.number_input("Spot High", value=float(auto_spot["High"]), format="%.2f"),
+            "Low": c1.number_input("Spot Low", value=float(auto_spot["Low"]), format="%.2f"),
+            "Close": c2.number_input("Spot Close", value=float(uc if uc > 0 else auto_spot["Close"]), format="%.2f"),
+        }
         opt_df = sdf
 
 if spot is not None and opt_df is not None and not opt_df.empty:
@@ -91,18 +98,18 @@ if spot is not None and opt_df is not None and not opt_df.empty:
     else:
         ace, ape = first_item(ce_df[ce_df["Strike"] == base].to_dict("records")), first_item(pe_df[pe_df["Strike"] == base].to_dict("records"))
         st.divider()
-        c1, c2, c3 = st.columns(3)
+        c1, c2, c3 = st.columns([1.0, 1.85, 1.35])
         with c1:
             st.markdown(f"**{base} CE & PE H/L Midpoints**")
-            st.dataframe(pd.DataFrame({"Metric": ["HIGH", "LOW", "SUM", "MIDPOINT"], f"{base} CE": [ace["High"], ace["Low"], round(ace["High"]+ace["Low"], 2), round((ace["High"]+ace["Low"])/2, 3)], f"{base} PE": [ape["High"], ape["Low"], round(ape["High"]+ape["Low"], 2), round((ape["High"]+ape["Low"])/2, 3)]}), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame({"Metric": ["HIGH", "LOW", "SUM", "MID"], f"{base} CE": [ace["High"], ace["Low"], round(ace["High"]+ace["Low"], 2), round((ace["High"]+ace["Low"])/2, 3)], f"{base} PE": [ape["High"], ape["Low"], round(ape["High"]+ape["Low"], 2), round((ape["High"]+ape["Low"])/2, 3)]}), use_container_width=True, hide_index=True)
         with c2:
             st.markdown("**Straddle Close & BEP**")
             cc, pc = ace["Close"], ape["Close"]
             ss = round(cc + pc, 2)
-            st.dataframe(pd.DataFrame([{"Type": "Straddle Sum/Mid", "CE": cc, "PE": pc, "Sum": ss, "Mid": round(ss/2, 3)}, {"Type": "Close Range", "CE": round(base+cc, 2), "PE": round(base-pc, 2), "Sum": round(2*base+cc-pc, 2), "Mid": round(base+(cc-pc)/2, 2)}, {"Type": "Full Straddle BEP", "CE": round(base+ss, 2), "PE": round(base-ss, 2), "Sum": 2*base, "Mid": float(base)}]), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame([{"Type": "Straddle Sum", "CE": cc, "PE": pc, "Sum": ss, "Mid": round(ss/2, 3)}, {"Type": "Close Range", "CE": round(base+cc, 2), "PE": round(base-pc, 2), "Sum": round(2*base+cc-pc, 2), "Mid": round(base+(cc-pc)/2, 2)}, {"Type": "Straddle BEP", "CE": round(base+ss, 2), "PE": round(base-ss, 2), "Sum": 2*base, "Mid": float(base)}]), use_container_width=True, hide_index=True)
         with c3:
             st.markdown("**Spot OHLC Midpoints**")
-            st.dataframe(pd.DataFrame({"Row": ["Val 1", "Val 2", "Sum", "Midpoint"], "OH": [o, h, round(o+h, 2), round((o+h)/2, 2)], "OL": [o, l, round(o+l, 2), round((o+l)/2, 2)], "OC": [o, c, round(o+c, 2), round((o+c)/2, 2)], "HL": [h, l, round(h+l, 2), round((h+l)/2, 2)]}), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame({"Row": ["Val 1", "Val 2", "Sum", "Mid"], "OH": [o, h, round(o+h, 2), round((o+h)/2, 2)], "OL": [o, l, round(o+l, 2), round((o+l)/2, 2)], "OC": [o, c, round(o+c, 2), round((o+c)/2, 2)], "HL": [h, l, round(h+l, 2), round((h+l)/2, 2)]}), use_container_width=True, hide_index=True)
         st.download_button("Download Formatted Excel (.xlsx)", data=build_excel(sym, d_str, spot, ce_df, pe_df, base), file_name=f"{sym}_{base}_{d_str}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
 else:
     st.info("Select Date, Index/Stock, and Base Strike in the sidebar to load data.")
