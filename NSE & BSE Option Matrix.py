@@ -12,15 +12,14 @@ try:
 except ImportError:
     FYERS_AVAILABLE = False
 
-st.set_page_config(page_title="NSE & BSE Option Matrix (Fyers + Bhavcopy)", layout="wide")
+st.set_page_config(page_title="NSE & BSE Option Matrix", layout="wide")
 
 
 # ==============================================================================
-# 1. DATA PARSERS (UDiFF BHAVCOPY CSV/ZIP & FYERS API v3)
+# 1. DATA PARSERS (UDiFF BHAVCOPY & FYERS HISTORICAL / QUOTES API)
 # ==============================================================================
 @st.cache_data(show_spinner=False)
 def load_udiff_bhavcopy(uploaded_file):
-    """Parses NSE or BSE UDiFF F&O Bhavcopy (.csv or .zip)."""
     name = uploaded_file.name.lower()
     if name.endswith(".zip"):
         with zipfile.ZipFile(uploaded_file) as z:
@@ -31,7 +30,6 @@ def load_udiff_bhavcopy(uploaded_file):
         df = pd.read_csv(uploaded_file, low_memory=False)
 
     df.columns = [c.strip() for c in df.columns]
-
     if "OptnTp" in df.columns:
         df = df[df["OptnTp"].isin(["CE", "PE"])].copy()
 
@@ -52,10 +50,9 @@ def load_udiff_bhavcopy(uploaded_file):
         "TradDt": "TradeDate"
     }
     df = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns})
-
-    df["Symbol"] = df["Symbol"].astype(str).str.strip()
-    df["Symbol"] = df["Symbol"].replace({"BSX": "SENSEX"})
+    df["Symbol"] = df["Symbol"].astype(str).str.strip().replace({"BSX": "SENSEX"})
     df["Strike"] = pd.to_numeric(df["Strike"], errors="coerce")
+
     for num_col in ["Open", "High", "Low", "Close", "PrevClose", "LTP", "Volume", "Value", "UnderlyingClose"]:
         if num_col in df.columns:
             df[num_col] = pd.to_numeric(df[num_col], errors="coerce").fillna(0.0)
@@ -72,7 +69,6 @@ def load_udiff_bhavcopy(uploaded_file):
 
 @st.cache_data(show_spinner=False)
 def load_nse_index_csv(uploaded_file):
-    """Parses NSE daily index EOD CSV (ind_close_all_DDMMYYYY.csv) for exact Index OHLC."""
     df = pd.read_csv(uploaded_file)
     df.columns = [c.strip() for c in df.columns]
     return df
@@ -98,69 +94,91 @@ def build_fyers_option_symbols(exchange, symbol, expiry_code, strikes, opt_type)
     return [f"{prefix}:{sym}{expiry_code}{int(st_val)}{opt_type}" for st_val in strikes]
 
 
-def fetch_fyers_matrix_data(client_id, access_token, exchange, symbol, expiry_code, manual_strike, strike_step):
+def fetch_fyers_by_date(client_id, access_token, exchange, symbol, expiry_code, target_date, manual_strike, strike_step):
+    """Fetches daily OHLC for Spot and 6 Option Strikes for the selected Date via Fyers History API."""
     fyers = fyersModel.FyersModel(client_id=client_id, token=access_token, is_async=False, log_path="")
+    date_iso = target_date.strftime("%Y-%m-%d")
+    prev_iso = (target_date - dt.timedelta(days=7)).strftime("%Y-%m-%d")
+
+    def get_day_candle(ticker):
+        payload = {
+            "symbol": ticker,
+            "resolution": "D",
+            "date_format": "1",
+            "range_from": prev_iso,
+            "range_to": date_iso,
+            "cont_flag": "1"
+        }
+        resp = fyers.history(data=payload)
+        if resp.get("s") != "ok" or not resp.get("candles"):
+            return None
+        candles = resp["candles"]
+        # Find exact date candle or take latest up to target_date
+        chosen = candles[-1]
+        prev_c = candles[-2][4] if len(candles) >= 2 else chosen[1]
+        for idx_c, c_row in enumerate(candles):
+            c_date = dt.datetime.fromtimestamp(c_row[0], tz=dt.timezone(dt.timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
+            if c_date == date_iso:
+                chosen = c_row
+                prev_c = candles[idx_c - 1][4] if idx_c > 0 else c_row[1]
+                break
+        return {
+            "Open": float(chosen[1]),
+            "High": float(chosen[2]),
+            "Low": float(chosen[3]),
+            "Close": float(chosen[4]),
+            "PrevClose": float(prev_c),
+            "Volume": float(chosen[5]),
+        }
 
     spot_ticker = format_fyers_spot_symbol(exchange, symbol)
-    spot_resp = fyers.quotes(data={"symbols": spot_ticker})
-    if spot_resp.get("s") != "ok" or not spot_resp.get("d"):
-        raise ValueError(f"Fyers Spot Error: {spot_resp}")
+    spot_candle = get_day_candle(spot_ticker)
+    if not spot_candle:
+        raise ValueError(f"No Spot data returned by Fyers for {spot_ticker} on {date_iso}.")
 
-    v = spot_resp["d"][0]["v"]
     spot_ohlc = {
-        "Open": float(v.get("open_price", 0)),
-        "High": float(v.get("high_price", 0)),
-        "Low": float(v.get("low_price", 0)),
-        "Close": float(v.get("lp", 0)),
+        "Open": spot_candle["Open"],
+        "High": spot_candle["High"],
+        "Low": spot_candle["Low"],
+        "Close": spot_candle["Close"],
     }
 
     ce_strikes = [manual_strike - 2 * strike_step, manual_strike - strike_step, manual_strike]
     pe_strikes = [manual_strike, manual_strike + strike_step, manual_strike + 2 * strike_step]
 
-    ce_tickers = build_fyers_option_symbols(exchange, symbol, expiry_code, ce_strikes, "CE")
-    pe_tickers = build_fyers_option_symbols(exchange, symbol, expiry_code, pe_strikes, "PE")
-    all_tickers = ce_tickers + pe_tickers
-
-    opt_resp = fyers.quotes(data={"symbols": ",".join(all_tickers)})
-    if opt_resp.get("s") != "ok":
-        raise ValueError(f"Fyers Option Quotes Error: {opt_resp}")
-
     rows = []
-    for item in opt_resp.get("d", []):
-        full_sym = item.get("n", "")
-        ov = item.get("v", {})
-        opt_type = "CE" if full_sym.endswith("CE") else "PE"
-        matched_strike = None
-        for s_val in (ce_strikes if opt_type == "CE" else pe_strikes):
-            if f"{int(s_val)}{opt_type}" in full_sym:
-                matched_strike = s_val
-                break
-        ltp = float(ov.get("lp", 0))
-        prev_c = float(ov.get("prev_close_price", 0))
-        chg = round(ltp - prev_c, 2)
-        pct = round((chg / prev_c) * 100, 2) if prev_c else 0.0
-        rows.append({
-            "Symbol": symbol,
-            "Expiry": expiry_code,
-            "OptionType": opt_type,
-            "Strike": matched_strike,
-            "Open": float(ov.get("open_price", 0)),
-            "High": float(ov.get("high_price", 0)),
-            "Low": float(ov.get("low_price", 0)),
-            "Close": ltp,
-            "PrevClose": prev_c,
-            "LTP": ltp,
-            "Change": chg,
-            "PctChange": pct,
-            "Volume": float(ov.get("volume", 0)),
-            "Value": round((ltp * float(ov.get("volume", 0))) / 1e5, 2),
-        })
+    for opt_type, s_list in [("CE", ce_strikes), ("PE", pe_strikes)]:
+        tickers = build_fyers_option_symbols(exchange, symbol, expiry_code, s_list, opt_type)
+        for st_val, tkr in zip(s_list, tickers):
+            c_data = get_day_candle(tkr)
+            if c_data:
+                chg = round(c_data["Close"] - c_data["PrevClose"], 2)
+                pct = round((chg / c_data["PrevClose"]) * 100, 2) if c_data["PrevClose"] else 0.0
+                rows.append({
+                    "Symbol": symbol,
+                    "Expiry": expiry_code,
+                    "OptionType": opt_type,
+                    "Strike": st_val,
+                    "Open": c_data["Open"],
+                    "High": c_data["High"],
+                    "Low": c_data["Low"],
+                    "Close": c_data["Close"],
+                    "PrevClose": c_data["PrevClose"],
+                    "LTP": c_data["Close"],
+                    "Change": chg,
+                    "PctChange": pct,
+                    "Volume": c_data["Volume"],
+                    "Value": round((c_data["Close"] * c_data["Volume"]) / 1e5, 2),
+                })
+
+    if not rows:
+        raise ValueError("No option candles found. Verify Expiry Code (e.g., 26D15 or 26DEC) and Base Strike.")
 
     return spot_ohlc, pd.DataFrame(rows)
 
 
 # ==============================================================================
-# 2. EXCEL EXPORTER (MATCHING YOUR SPREADSHEET LAYOUT)
+# 2. EXCEL EXPORTER
 # ==============================================================================
 def generate_formatted_excel(symbol, date_str, spot_ohlc, ce_df, pe_df, manual_strike):
     wb = Workbook()
@@ -227,20 +245,3 @@ def generate_formatted_excel(symbol, date_str, spot_ohlc, ce_df, pe_df, manual_s
 
     ce_h, ce_l = float(atm_ce["High"]), float(atm_ce["Low"])
     pe_h, pe_l = float(atm_pe["High"]), float(atm_pe["Low"])
-    ws.cell(row=18, column=2, value=ce_h)
-    ws.cell(row=19, column=2, value=ce_l)
-    ws.cell(row=20, column=2, value=round(ce_h + ce_l, 2))
-    ws.cell(row=21, column=2, value=round((ce_h + ce_l) / 2, 3)).font = bold_font
-
-    ws.cell(row=18, column=3, value=pe_h)
-    ws.cell(row=19, column=3, value=pe_l)
-    ws.cell(row=20, column=3, value=round(pe_h + pe_l, 2))
-    ws.cell(row=21, column=3, value=round((pe_h + pe_l) / 2, 3)).font = bold_font
-
-    ce_c, pe_c = float(atm_ce["Close"]), float(atm_pe["Close"])
-    straddle_sum = round(ce_c + pe_c, 2)
-    straddle_mid = round(straddle_sum / 2, 3)
-
-    ws.cell(row=16, column=6, value="MID POINT").font = bold_font
-    ws.cell(row=17, column=5, value=f"{manual_strike} CE CLOSE").font = bold_font
-    ws.cell(row=18, column=5, value=f"{manual_strike} PE CLOSE").font = bold_font
