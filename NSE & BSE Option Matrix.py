@@ -123,18 +123,42 @@ def build_excel(sym, d_str, spot, ce_df, pe_df, base):
     ws.cell(18, 1, "LOW").font = bf
     ws.cell(17, 2, "CE").font = bf
     ws.cell(17, 3, "PE").font = bf
-    ws.cell(18, 2, ce_h); ws.cell(19, 2, ce_l); ws.cell(20, 2, round(ce_h+ce_l, 2)); ws.cell(21, 2, round((ce_h+ce_l)/2, 3)).font = bf
-    ws.cell(18, 3, pe_h); ws.cell(19, 3, pe_l); ws.cell(20, 3, round(pe_h+pe_l, 2)); ws.cell(21, 3, round((pe_h+pe_l)/2, 3)).font = bf
+    ws.cell(18, 2, ce_h)
+    ws.cell(19, 2, ce_l)
+    ws.cell(20, 2, round(ce_h + ce_l, 2))
+    ws.cell(21, 2, round((ce_h + ce_l) / 2, 3)).font = bf
+    ws.cell(18, 3, pe_h)
+    ws.cell(19, 3, pe_l)
+    ws.cell(20, 3, round(pe_h + pe_l, 2))
+    ws.cell(21, 3, round((pe_h + pe_l) / 2, 3)).font = bf
     ws.cell(16, 6, "MID POINT").font = bf
-    ws.cell(18, 6, ce_c); ws.cell(19, 6, pe_c); ws.cell(20, 6, ssum).font = bf; ws.cell(21, 6, round(ssum/2, 3)).font = bf
+    ws.cell(18, 6, ce_c)
+    ws.cell(19, 6, pe_c)
+    ws.cell(20, 6, ssum).font = bf
+    ws.cell(21, 6, round(ssum / 2, 3)).font = bf
     cup, pdn = round(base + ce_c, 2), round(base - pe_c, 2)
-    ws.cell(24, 5, "CE"); ws.cell(24, 6, base); ws.cell(24, 7, ce_c); ws.cell(24, 8, cup).font = bf
-    ws.cell(25, 5, "PE"); ws.cell(25, 6, base); ws.cell(25, 7, pe_c); ws.cell(25, 8, pdn).font = bf
-    ws.cell(26, 8, round(cup + pdn, 2)); ws.cell(27, 8, round((cup + pdn)/2, 2)).font = bf
+    ws.cell(24, 5, "CE")
+    ws.cell(24, 6, base)
+    ws.cell(24, 7, ce_c)
+    ws.cell(24, 8, cup).font = bf
+    ws.cell(25, 5, "PE")
+    ws.cell(25, 6, base)
+    ws.cell(25, 7, pe_c)
+    ws.cell(25, 8, pdn).font = bf
+    ws.cell(26, 8, round(cup + pdn, 2))
+    ws.cell(27, 8, round((cup + pdn) / 2, 2)).font = bf
     bup, bdn = round(base + ssum, 2), round(base - ssum, 2)
-    ws.cell(30, 5, "CE"); ws.cell(30, 6, base); ws.cell(30, 7, ssum); ws.cell(30, 8, bup).font = bf
-    ws.cell(31, 5, "PE"); ws.cell(31, 6, base); ws.cell(31, 7, ssum); ws.cell(31, 8, bdn).font = bf
-    ws.cell(32, 8, round(bup + bdn, 2)); ws.cell(32, 9, "BEP").font = bf; ws.cell(33, 8, round((bup + bdn)/2, 2)).font = bf
+    ws.cell(30, 5, "CE")
+    ws.cell(30, 6, base)
+    ws.cell(30, 7, ssum)
+    ws.cell(30, 8, bup).font = bf
+    ws.cell(31, 5, "PE")
+    ws.cell(31, 6, base)
+    ws.cell(31, 7, ssum)
+    ws.cell(31, 8, bdn).font = bf
+    ws.cell(32, 8, round(bup + bdn, 2))
+    ws.cell(32, 9, "BEP").font = bf
+    ws.cell(33, 8, round((bup + bdn) / 2, 2)).font = bf
     o, h, l, c = spot["Open"], spot["High"], spot["Low"], spot["Close"]
     for idx, (lbl, vals) in enumerate({"OH": [o, h, round(o+h, 2), round((o+h)/2, 2)], "OL": [o, l, round(o+l, 2), round((o+l)/2, 2)], "OC": [o, c, round(o+c, 2), round((o+c)/2, 2)], "H L": [h, l, round(h+l, 2), round((h+l)/2, 2)]}.items(), 10):
         ws.cell(16, idx, lbl).font = bf
@@ -151,7 +175,10 @@ s_date = st.sidebar.date_input("Select Trading Date", value=dt.date(2026, 12, 11
 d_str = s_date.strftime("%d-%b-%y")
 exch = st.sidebar.selectbox("Exchange", ["NSE", "BSE"])
 seg = st.sidebar.radio("Segment", ["Indices", "F&O Stocks"], horizontal=True)
-sym = st.sidebar.selectbox("Select Index", ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"] if exch == "NSE" else ["SENSEX", "BANKEX"]) if seg == "Indices" else st.sidebar.text_input("F&O Stock Symbol", value="RELIANCE").upper().strip()
+if seg == "Indices":
+    sym = st.sidebar.selectbox("Select Index", ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"] if exch == "NSE" else ["SENSEX", "BANKEX"])
+else:
+    sym = st.sidebar.text_input("F&O Stock Symbol", value="RELIANCE").upper().strip()
 base = int(st.sidebar.number_input("Base Strike (Manual)", value=25900, step=50))
 step = int(st.sidebar.number_input("Strike Distance (Step)", value=100, step=5))
 
@@ -170,4 +197,3 @@ if mode == "Fyers API v3 (Auto by Date)":
             st.error("Enter Fyers App ID and Access Token.")
         else:
             try:
-                spot, opt_df = fetch_fyers_date(cid, tok, exch, sym, exp_sel, s_date, base, step)
