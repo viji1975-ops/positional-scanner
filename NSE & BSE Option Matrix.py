@@ -9,10 +9,16 @@ from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 try:
     from fyers_apiv3 import fyersModel
     FYERS_AVAILABLE = True
-except ImportError:
+except Exception:
     FYERS_AVAILABLE = False
 
 st.set_page_config(page_title="NSE & BSE Option Matrix", layout="wide")
+
+
+def first_val(series, default=0.0):
+    if series is None or len(series) == 0:
+        return default
+    return next(iter(series))
 
 
 @st.cache_data(show_spinner=False)
@@ -21,7 +27,7 @@ def load_udiff_bhavcopy(uploaded_file):
     if name.endswith(".zip"):
         with zipfile.ZipFile(uploaded_file) as z:
             csv_names = [f for f in z.namelist() if f.lower().endswith(".csv")]
-            with z.open(csv_names[0]) as f:
+            with z.open(first_val(csv_names)) as f:
                 df = pd.read_csv(f, low_memory=False)
     else:
         df = pd.read_csv(uploaded_file, low_memory=False)
@@ -169,7 +175,7 @@ def fetch_fyers_by_date(client_id, access_token, exchange, symbol, expiry_code, 
                 })
 
     if not rows:
-        raise ValueError("No option candles found. Verify Expiry Code (e.g., 26D15 or 26DEC) and Base Strike.")
+        raise ValueError("No option candles found. Check Expiry Code (e.g., 26D15 or 26DEC) and Base Strike.")
 
     return spot_ohlc, pd.DataFrame(rows)
 
@@ -228,8 +234,8 @@ def generate_formatted_excel(symbol, date_str, spot_ohlc, ce_df, pe_df, manual_s
     write_option_block(6, ce_df)
     write_option_block(11, pe_df)
 
-    atm_ce = ce_df[ce_df["Strike"] == manual_strike].iloc[0]
-    atm_pe = pe_df[pe_df["Strike"] == manual_strike].iloc[0]
+    ce_row = ce_df[ce_df["Strike"] == manual_strike].to_dict("records")[0]
+    pe_row = pe_df[pe_df["Strike"] == manual_strike].to_dict("records")[0]
 
     ws.cell(row=16, column=3, value=manual_strike).font = bold_font
     ws.cell(row=17, column=1, value="HIGH").font = bold_font
@@ -237,8 +243,8 @@ def generate_formatted_excel(symbol, date_str, spot_ohlc, ce_df, pe_df, manual_s
     ws.cell(row=17, column=2, value="CE").font = bold_font
     ws.cell(row=17, column=3, value="PE").font = bold_font
 
-    ce_h, ce_l = float(atm_ce["High"]), float(atm_ce["Low"])
-    pe_h, pe_l = float(atm_pe["High"]), float(atm_pe["Low"])
+    ce_h, ce_l = float(ce_row["High"]), float(ce_row["Low"])
+    pe_h, pe_l = float(pe_row["High"]), float(pe_row["Low"])
     ws.cell(row=18, column=2, value=ce_h)
     ws.cell(row=19, column=2, value=ce_l)
     ws.cell(row=20, column=2, value=round(ce_h + ce_l, 2))
@@ -247,6 +253,3 @@ def generate_formatted_excel(symbol, date_str, spot_ohlc, ce_df, pe_df, manual_s
     ws.cell(row=18, column=3, value=pe_h)
     ws.cell(row=19, column=3, value=pe_l)
     ws.cell(row=20, column=3, value=round(pe_h + pe_l, 2))
-    ws.cell(row=21, column=3, value=round((pe_h + pe_l) / 2, 3)).font = bold_font
-
-    ce_c, pe_c = float(atm_ce["Close"]), float(atm_pe["Close"])
