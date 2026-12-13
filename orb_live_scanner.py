@@ -449,18 +449,29 @@ if st.session_state.get("orb_active") or auto_ref:
                 render_wrapped_orb_cards(res_df, sym, base_strike)
 
                 all3_df = res_df[res_df["Signal"] != "-"]
-                curr_set = set((all3_df["Instrument"] + " (" + all3_df["Signal"] + ")").tolist())
+                curr_set = set((all3_df["Instrument"] + " → " + all3_df["Signal"]).tolist())
                 prev_set = st.session_state.get("prev_all3", set())
-                if (curr_set - prev_set) and prev_set:
-                    st.toast(f"NEW 3-ORB BREAKOUT: {', '.join(sorted(curr_set - prev_set))}", icon="🚨")
+                new_hits = curr_set - prev_set
+
+                if "alert_log" not in st.session_state:
+                    st.session_state["alert_log"] = []
+
+                if new_hits:
+                    st.toast(f"NEW BREAKOUT: {', '.join(sorted(new_hits))}", icon="🚨")
+                    for item in sorted(new_hits):
+                        st.session_state["alert_log"].insert(0, f"[{ist_now}] {item}")
+
                 st.session_state["prev_all3"] = curr_set
 
                 if not all3_df.empty:
-                    st.warning(f"**LIVE ALERT — All 3 ORBs (5m + 15m + 30m) Broken:** {', '.join(sorted(curr_set))}")
+                    st.warning(f"**ACTIVE 3-ORB SIGNALS:** {', '.join(sorted(curr_set))}")
 
-                st.divider()
-                st.subheader("Detailed Spot & Option ORB Levels")
-                render_detailed_tables(res_df, cols_detail)
+                if st.session_state["alert_log"]:
+                    with st.expander(f"Live Breakout Alert Log ({len(st.session_state['alert_log'])} alerts recorded)", expanded=True):
+                        if st.button("Clear Alert Log"):
+                            st.session_state["alert_log"] = []
+                            st.rerun()
+                        st.code("\n".join(st.session_state["alert_log"][:25]), language="text")
         else:
             all_rows, matrix_rows = [], []
             with st.spinner(f"Scanning All 7 Indices (5 NSE + 2 BSE) at {ist_now}..."):
