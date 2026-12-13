@@ -103,12 +103,12 @@ def fetch_fyers_5min_candle(cid, tok, ticker, t_date, candidate_times):
         return None
 
 def build_sqrt_66_table(candle_dict):
-    r_ohlc, r_sqrt, r_66, r_final = {"Metric": "OHLC"}, {"Metric": "Square Root"}, {"Metric": "66.66 (x0.6666)"}, {"Metric": "Derived Level"}
+    r_ohlc, r_sqrt, r_66, r_final = {"Item": "OHLC"}, {"Item": "Sqrt"}, {"Item": "66.66%"}, {"Item": "Level"}
     for col in ["Open", "High", "Low", "Close"]:
         val = float(candle_dict[col])
         sq = math.sqrt(val) if val > 0 else 0.0
         f66 = sq * 0.6666
-        r_ohlc[col], r_sqrt[col], r_66[col], r_final[col] = round(val, 2), round(sq, 5), round(f66, 6), round((val - f66) if col == "Low" else (val + f66), 4)
+        r_ohlc[col], r_sqrt[col], r_66[col], r_final[col] = round(val, 2), round(sq, 4), round(f66, 4), round((val - f66) if col == "Low" else (val + f66), 2)
     return pd.DataFrame([r_ohlc, r_sqrt, r_66, r_final])
 
 def build_excel(sym, d_str, spot, ce_df, pe_df, base, c5_spot=None, c5_ce=None, c5_pe=None):
@@ -163,11 +163,11 @@ def build_excel(sym, d_str, spot, ce_df, pe_df, base, c5_spot=None, c5_ce=None, 
     for sc, title_txt, cd in [(1, f"{sym} SPOT ({c5_spot['Time'] if c5_spot else '15:25'})", c5_spot), (6, f"{base} CE ({c5_ce['Time'] if c5_ce else '15:40'})", c5_ce), (11, f"{base} PE ({c5_pe['Time'] if c5_pe else '15:40'})", c5_pe)]:
         if cd:
             ws.cell(36, sc, title_txt).font = bf
-            for ci, ht in enumerate(["Metric", "Open", "High", "Low", "Close"], sc):
-                cell = ws.cell(37, ci, ht)
+            for ci, ht in enumerate(["Item", "Open", "High", "Low", "Close"], sc):
+                cell = ws.cell(37, ci, ht); cell.font, cell.fill, cell.border, cell.alignment = bf, hf, bd, ct
                 cell.font, cell.fill, cell.border, cell.alignment = bf, hf, bd, ct
             for ri, (_, rd) in enumerate(build_sqrt_66_table(cd).iterrows(), 38):
-                for ci, ck in enumerate(["Metric", "Open", "High", "Low", "Close"], sc):
+                for ci, ck in enumerate(["Item", "Open", "High", "Low", "Close"], sc):
                     cell = ws.cell(ri, ci, rd[ck])
                     cell.border, cell.alignment = bd, ct
                     if ri in (38, 41):
@@ -175,3 +175,4 @@ def build_excel(sym, d_str, spot, ce_df, pe_df, base, c5_spot=None, c5_ce=None, 
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
+
