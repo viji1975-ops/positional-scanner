@@ -1,9 +1,14 @@
 import streamlit as st
 import pandas as pd
 from datetime import datetime, timedelta
+from urllib.parse import urlparse, parse_qs
 from fyers_apiv3 import fyersModel
 
 st.set_page_config(page_title="09:15 5m Cross-Strike Pivot Calculator", layout="wide")
+
+# --- SESSION STATE INITIALIZATION ---
+if "fyers_token" not in st.session_state:
+    st.session_state.fyers_token = ""
 
 # --- INDEX MAPPING FOR FYERS API v3 ---
 INDEX_SYMBOLS = {
@@ -32,42 +37,93 @@ def get_0915_5m_candle(fyers, symbol, target_date_str):
     res = fyers.history(data=data)
     if res.get("s") == "ok" and res.get("candles"):
         for c in res["candles"]:
-            # c = [epoch_timestamp, open, high, low, close, volume]
             dt_ist = datetime.utcfromtimestamp(c[0]) + timedelta(hours=5, minutes=30)
             if dt_ist.hour == 9 and dt_ist.minute == 15:
-                return {"open": c[1], "high": c[2], "low": c[3], "close": c[4]}
-    return None
+                return {"open": c[1], "high": c[2], "low": c[3], "close": c[4]}, None
+        return None, "09:15 candle not found in returned data."
+    return None, res.get("message", "API Error")
 
-# --- SIDEBAR UI (MATCHING YOUR SCREENSHOT) ---
+# --- SIDEBAR UI ---
 with st.sidebar:
     st.header("1. Date, Instrument & Strikes")
     selected_date = st.date_input("Select Trading Date", value=datetime(2026, 12, 10))
     date_str = selected_date.strftime("%Y-%m-%d")
-    
+
     exchange = st.selectbox("Exchange", ["NSE", "BSE"])
     index_name = st.selectbox("Select Index", list(INDEX_SYMBOLS[exchange].keys()))
-    
-    st.divider()
-    st.header("2. Fyers API v3 Feed")
-    client_id = st.text_input("Fyers App ID (Client ID)", value="D2B1MP5NVR-100")
-    access_token = st.text_input("Active Fyers Access Token", type="password")
-    expiry_code = st.text_input("Fyers Expiry Code (e.g. 26D15 / 26DEC)", value="26D15")
 
+    st.divider()
+    st.header("2. Data Feed")
+    client_id = st.text_input("Fyers App ID (Client ID)", value="D2B1MP5NVR-100")
+
+    # --- GENERATE TODAY'S FYERS ACCESS TOKEN EXPANDER (MATCHING 2ND IMAGE) ---
+    with st.expander("Generate Today's Fyers Access Token"):
+        secret_key = st.text_input("Fyers Secret Key", type="password", key="fyers_secret")
+        redirect_uri = st.text_input(
+            "Redirect URI (Must match Fyers Dashboard)",
+            value="https://fyers.in"
+        )
+
+        if client_id and secret_key and redirect_uri:
+            session = fyersModel.SessionModel(
+                client_id=client_id,
+                secret_key=secret_key,
+                redirect_uri=redirect_uri,
+                response_type="code",
+                grant_type="authorization_code"
+            )
+            auth_url = session.generate_authcode()
+            st.markdown(f"[1. Click here to Login & Get Auth Code]({auth_url})")
+
+            redirected_input = st.text_input("2. Paste Full Redirected URL (or auth_code) here")
+            if st.button("Generate & Save Token"):
+                try:
+                    if "auth_code=" in redirected_input:
+                        parsed = urlparse(redirected_input)
+                        auth_code = parse_qs(parsed.query)["auth_code"][0]
+                    else:
+                        auth_code = redirected_input.strip()
+
+                    session.set_token(auth_code)
+                    token_res = session.generate_token()
+                    if token_res.get("s") == "ok" and "access_token" in token_res:
+                        st.session_state.fyers_token = token_res["access_token"]
+                        st.success("Access Token generated and loaded!")
+                    else:
+                        st.error(f"Token Error: {token_res.get('message', token_res)}")
+                except Exception as e:
+                    st.error(f"Failed to parse URL/Code: {e}")
+
+    # Active Access Token Field (Auto-filled when generated above, or paste manually)
+    access_token = st.text_input(
+        "Active Fyers Access Token",
+        value=st.session_state.fyers_token,
+        type="password"
+    )
+    if access_token != st.session_state.fyers_token:
+        st.session_state.fyers_token = access_token
+
+    expiry_code = st.text_input("Fyers Expiry Code (e.g. 26D15 / 26DEC)", value="26D15")
+    load_btn = st.button("Load Data for Selected Date", type="primary", use_container_width=True)
+
+    # --- FETCH SPOT 09:15 CANDLE ---
     fyers = None
     spot_candle = None
+    api_err = None
     spot_sym, opt_prefix = INDEX_SYMBOLS[exchange][index_name]
 
     if client_id and access_token:
         fyers = fyersModel.FyersModel(client_id=client_id, token=access_token, is_async=False, log_path="")
-        spot_candle = get_0915_5m_candle(fyers, spot_sym, date_str)
+        spot_candle, api_err = get_0915_5m_candle(fyers, spot_sym, date_str)
 
-    # Display 09:15 AM 5m Close Box
     if spot_candle:
         spot_close = spot_candle["close"]
         st.info(f"**{index_name} 09:15 (5m) Close ({selected_date.strftime('%d-%b-%y')}):**\n### {spot_close:,.2f}")
     else:
-        spot_close = 25945.35  # Default fallback from your example
-        st.warning(f"Connect Fyers Token to fetch live 09:15 candle. Showing sample close: **{spot_close}**")
+        spot_close = 25945.35
+        if api_err:
+            st.error(f"Fyers API Message: {api_err}")
+        st.warning(f"Showing sample 09:15 close: **{spot_close}**")
 
     st.divider()
     st.subheader("Enter 4 Strikes")
@@ -95,10 +151,9 @@ for idx, strike in enumerate(strikes, start=1):
     pe_sym = f"{opt_prefix}{expiry_code}{strike}PE"
 
     if fyers and spot_candle:
-        ce_c = get_0915_5m_candle(fyers, ce_sym, date_str)
-        pe_c = get_0915_5m_candle(fyers, pe_sym, date_str)
+        ce_c, _ = get_0915_5m_candle(fyers, ce_sym, date_str)
+        pe_c, _ = get_0915_5m_candle(fyers, pe_sym, date_str)
     else:
-        # Sample data for Strike 25950 on 10-Dec-2026
         if strike == 25950:
             ce_c = {"high": 219.95, "low": 133.90}
             pe_c = {"high": 219.40, "low": 138.95}
@@ -129,7 +184,7 @@ for idx, strike in enumerate(strikes, start=1):
 df = pd.DataFrame(results)
 st.dataframe(df, use_container_width=True, hide_index=True)
 
-# --- TRADINGVIEW EXPORT BOX (MATCHING YOUR 3RD SCREENSHOT) ---
+# --- TRADINGVIEW EXPORT BOX ---
 st.subheader("TradingView Multi-Chart Pine Script Export (CE + PE)")
 export_string = ",".join(export_parts)
 st.code(export_string, language="text")
