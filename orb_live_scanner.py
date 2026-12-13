@@ -48,6 +48,27 @@ def get_spot_ticker(exch, sym):
     }
     return s_map.get(sym, f"NSE:{sym}-EQ" if exch == "NSE" else f"BSE:{sym}-A")
 
+def get_prev_day_close(cid, tok, exch, sym, scan_date):
+    """Fetches the previous trading session's closing price before scan_date."""
+    if not FYERS_OK or not cid or not tok:
+        return None
+    try:
+        fyers = fyersModel.FyersModel(client_id=cid, token=tok, is_async=False, log_path="")
+        d_to = (scan_date - dt.timedelta(days=1)).strftime("%Y-%m-%d")
+        d_from = (scan_date - dt.timedelta(days=10)).strftime("%Y-%m-%d")
+        r = fyers.history(data={
+            "symbol": get_spot_ticker(exch, sym), "resolution": "D", "date_format": "1",
+            "range_from": d_from, "range_to": d_to, "cont_flag": "1"
+        })
+        if r.get("s") == "ok" and r.get("candles"):
+            ist = dt.timezone(dt.timedelta(hours=5, minutes=30))
+            last_c = r["candles"][-1]
+            p_dt = dt.datetime.fromtimestamp(last_c[0], tz=ist).strftime("%d-%b-%y")
+            return round(float(last_c[4]), 2), p_dt
+    except Exception:
+        return None
+    return None
+
 def analyze_orb_5m(fyers, ticker, scan_date):
     d_str = scan_date.strftime("%Y-%m-%d")
     r = fyers.history(data={
@@ -78,29 +99,37 @@ def analyze_orb_5m(fyers, ticker, scan_date):
     last_bar = bars[-1]
     ltp = last_bar["close"]
 
-    def check_status(price, hi, lo, min_bars):
+    def check_status_and_cross(price, hi, lo, min_bars):
         if len(bars) <= min_bars or hi is None:
-            return "FORMING"
+            return "FORMING", "-"
+        # Find exact timestamp when price first crossed above ORB High or below ORB Low
+        first_up, first_dn = None, None
+        for b in bars[min_bars:]:
+            if first_up is None and (b["high"] > hi or b["close"] > hi):
+                first_up = b["time"]
+            if first_dn is None and (b["low"] < lo or b["close"] < lo):
+                first_dn = b["time"]
         if price > hi:
-            return "ABOVE"
+            return "ABOVE", f"↑ {first_up}" if first_up else "-"
         if price < lo:
-            return "BELOW"
-        return "INSIDE"
+            return "BELOW", f"↓ {first_dn}" if first_dn else "-"
+        if first_up or first_dn:
+            return "INSIDE", f"Tested ({first_up or first_dn})"
+        return "INSIDE", "-"
 
-    s5 = check_status(ltp, orb5_h, orb5_l, 1)
-    s15 = check_status(ltp, orb15_h, orb15_l, 3)
-    s30 = check_status(ltp, orb30_h, orb30_l, 6)
+    s5, t5 = check_status_and_cross(ltp, orb5_h, orb5_l, 1)
+    s15, t15 = check_status_and_cross(ltp, orb15_h, orb15_l, 3)
+    s30, t30 = check_status_and_cross(ltp, orb30_h, orb30_l, 6)
 
     all_up = (s5 == "ABOVE" and s15 == "ABOVE" and s30 == "ABOVE")
     all_dn = (s5 == "BELOW" and s15 == "BELOW" and s30 == "BELOW")
     signal = "ALL 3 ORB UP" if all_up else ("ALL 3 ORB DOWN" if all_dn else "-")
 
     return {
-        "Time": last_bar["time"], "LTP": round(ltp, 2),
-        "5m_H": round(orb5_h, 2), "5m_L": round(orb5_l, 2), "5m_Status": s5,
-        "15m_H": round(orb15_h, 2) if orb15_h else 0.0, "15m_L": round(orb15_l, 2) if orb15_l else 0.0, "15m_Status": s15,
-        "30m_H": round(orb30_h, 2) if orb30_h else 0.0, "30m_L": round(orb30_l, 2) if orb30_l else 0.0, "30m_Status": s30,
-        "Signal": signal
+        "Time": last_bar["time"], "LTP": round(ltp, 2), "Signal": signal,
+        "5m_Status": s5, "5m_Cross": t5, "5m_H": round(orb5_h, 2), "5m_L": round(orb5_l, 2),
+        "15m_Status": s15, "15m_Cross": t15, "15m_H": round(orb15_h, 2) if orb15_h else 0.0, "15m_L": round(orb15_l, 2) if orb15_l else 0.0,
+        "30m_Status": s30, "30m_Cross": t30, "30m_H": round(orb30_h, 2) if orb30_h else 0.0, "30m_L": round(orb30_l, 2) if orb30_l else 0.0,
     }
 
 def scan_single_instrument(fyers, exch, sym, exp_code, scan_date, base_strike, step, num_strikes):
@@ -120,6 +149,9 @@ st.sidebar.header("1. Scan Mode & Instrument")
 scan_date = st.sidebar.date_input("Trading Date", value=dt.date.today())
 scan_mode = st.sidebar.radio("Scan Scope", ["Single Index / Stock", "All 7 Indices (5 NSE + 2 BSE)"])
 
+cid_saved = st.session_state.get("orb_cid", "D2B1MP5NVR-100")
+tok_saved = st.session_state.get("orb_tok", "")
+
 if scan_mode == "Single Index / Stock":
     exch = st.sidebar.selectbox("Exchange", ["NSE", "BSE"])
     seg = st.sidebar.radio("Segment", ["Indices", "F&O Stocks"], horizontal=True)
@@ -130,6 +162,11 @@ if scan_mode == "Single Index / Stock":
         top_stocks = ["MARUTI", "DIXON", "ULTRACEMCO", "RELIANCE", "HDFCBANK", "Other (Type Manually)"]
         pick_s = st.sidebar.selectbox("Select F&O Stock", top_stocks)
         sym = st.sidebar.text_input("Stock Symbol", value="ICICIBANK").upper().strip() if pick_s == "Other (Type Manually)" else pick_s
+
+    prev_info = get_prev_day_close(cid_saved, tok_saved, exch, sym, scan_date)
+    if prev_info:
+        st.sidebar.info(f"**{sym} Prev Close ({prev_info[1]}):** `{prev_info[0]:,.2f}`")
+
     base_strike = int(st.sidebar.number_input("Center Strike", value=25700, step=5))
     step = int(st.sidebar.number_input("Strike Step", value=100, step=5))
     num_strikes = int(st.sidebar.slider("Strikes Each Side (±)", min_value=1, max_value=8, value=4))
@@ -138,9 +175,8 @@ else:
 
 st.sidebar.divider()
 st.sidebar.header("2. Fyers Live Connection")
-cid = st.sidebar.text_input("Fyers App ID", value=st.session_state.get("orb_cid", "D2B1MP5NVR-100"))
+cid = st.sidebar.text_input("Fyers App ID", value=cid_saved)
 st.session_state["orb_cid"] = cid
-tok_saved = st.session_state.get("orb_tok", "")
 
 with st.sidebar.expander("Generate Fyers Token", expanded=not bool(tok_saved)):
     sec_key = st.text_input("Secret ID", type="password")
@@ -189,12 +225,9 @@ if st.sidebar.button(btn_label, type="primary"):
 def filter_summary_df(df):
     if buy_filter == "Option Buying Only (CE ABOVE & PE ABOVE)":
         return df[df["Type"].isin(["CE", "PE"])].copy()
-    if buy_filter == "Directional Pair (CE ABOVE / PE BELOW)":
-        return df[(df["Type"] == "SPOT") | (df["Type"] == "CE") | (df["Type"] == "PE")].copy()
     return df
 
 def render_wrapped_orb_cards(df, title_label, strike_label):
-    """Renders 5m, 15m, and 30m ORB breakouts in 3 full-width wrapped columns with zero horizontal clipping."""
     f_df = filter_summary_df(df)
     c5, c15, c30 = st.columns(3)
     for col_box, tf_name, st_col in [(c5, "5 min ORB", "5m_Status"), (c15, "15 min ORB", "15m_Status"), (c30, "30 min ORB", "30m_Status")]:
@@ -234,6 +267,13 @@ def render_detailed_tables(df, cols_show):
     else:
         st.dataframe(df[cols_show], use_container_width=True, hide_index=True)
 
+cols_detail = [
+    "Instrument", "Time", "LTP", "Signal",
+    "5m_Status", "5m_Cross", "5m_H", "5m_L",
+    "15m_Status", "15m_Cross", "15m_H", "15m_L",
+    "30m_Status", "30m_Cross", "30m_H", "30m_L",
+]
+
 if st.session_state.get("orb_active") or auto_ref:
     if not FYERS_OK or not cid or not tok:
         st.error("Please apply your Fyers Access Token first.")
@@ -252,13 +292,11 @@ if st.session_state.get("orb_active") or auto_ref:
                 st.subheader(f"ORB Breakout Summary — {sym} (Center Strike: {base_strike})")
                 render_wrapped_orb_cards(res_df, sym, base_strike)
 
-                # Live Visual Alert Banner for All 3 ORBs Broken (and Toast on New Breakouts)
                 all3_df = res_df[res_df["Signal"] != "-"]
                 curr_set = set((all3_df["Instrument"] + " (" + all3_df["Signal"] + ")").tolist())
                 prev_set = st.session_state.get("prev_all3", set())
-                new_hits = curr_set - prev_set
-                if new_hits and prev_set:
-                    st.toast(f"NEW 3-ORB BREAKOUT: {', '.join(sorted(new_hits))}", icon="🚨")
+                if (curr_set - prev_set) and prev_set:
+                    st.toast(f"NEW 3-ORB BREAKOUT: {', '.join(sorted(curr_set - prev_set))}", icon="🚨")
                 st.session_state["prev_all3"] = curr_set
 
                 if not all3_df.empty:
@@ -266,8 +304,7 @@ if st.session_state.get("orb_active") or auto_ref:
 
                 st.divider()
                 st.subheader("Detailed Spot & Option ORB Levels")
-                cols_show = ["Instrument", "Time", "LTP", "Signal", "5m_Status", "5m_H", "5m_L", "15m_Status", "15m_H", "15m_L", "30m_Status", "30m_H", "30m_L"]
-                render_detailed_tables(res_df, cols_show)
+                render_detailed_tables(res_df, cols_detail)
         else:
             all_rows, matrix_rows = [], []
             with st.spinner(f"Scanning All 7 Indices (5 NSE + 2 BSE) at {ist_now}..."):
@@ -301,8 +338,7 @@ if st.session_state.get("orb_active") or auto_ref:
                 full_df = pd.DataFrame(all_rows)
                 st.divider()
                 st.subheader("Detailed Spot & Option ORB Levels (Strike-Wise)")
-                cols_show = ["Symbol", "Instrument", "Time", "LTP", "Signal", "5m_Status", "5m_H", "5m_L", "15m_Status", "15m_H", "15m_L", "30m_Status", "30m_H", "30m_L"]
-                render_detailed_tables(full_df, cols_show)
+                render_detailed_tables(full_df, ["Symbol"] + cols_detail)
 
         if auto_ref:
             time.sleep(ref_sec)
