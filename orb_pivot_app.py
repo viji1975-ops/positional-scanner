@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
 import time
+import calendar
 from datetime import datetime, timedelta
 from urllib.parse import urlparse, parse_qs
 from fyers_apiv3 import fyersModel
@@ -24,6 +25,44 @@ INDEX_SYMBOLS = {
         "BANKEX": ("BSE:BANKEX-INDEX", "BSE:BANKEX"),
     }
 }
+
+# Fyers Weekly Month Codes: Jan-Sep = 1-9, Oct = O, Nov = N, Dec = D
+FYERS_WEEKLY_MONTH = {
+    1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6",
+    7: "7", 8: "8", 9: "9", 10: "O", 11: "N", 12: "D"
+}
+
+def get_last_weekday_of_month(year, month, target_weekday):
+    """Returns the date of the last target_weekday (Mon=0..Sun=6) in a given year and month."""
+    last_day = calendar.monthrange(year, month)[1]
+    dt = datetime(year, month, last_day).date()
+    while dt.weekday() != target_weekday:
+        dt -= timedelta(days=1)
+    return dt
+
+def get_auto_fyers_expiry(selected_date, index_name):
+    """Calculates Fyers expiry string automatically based on NSE (Tue) and BSE (Thu) rules."""
+    # NSE expires on Tuesday (weekday=1), BSE expires on Thursday (weekday=3)
+    target_wd = 1 if index_name in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"] else 3
+    is_weekly = index_name in ["NIFTY", "SENSEX"]
+
+    if is_weekly:
+        days_ahead = (target_wd - selected_date.weekday()) % 7
+        exp_date = selected_date + timedelta(days=days_ahead)
+        last_wd = get_last_weekday_of_month(exp_date.year, exp_date.month, target_wd)
+        if exp_date == last_wd:
+            return exp_date.strftime("%y%b").upper()
+        yy = exp_date.strftime("%y")
+        m_code = FYERS_WEEKLY_MONTH[exp_date.month]
+        dd = exp_date.strftime("%d")
+        return f"{yy}{m_code}{dd}"
+    else:
+        exp_date = get_last_weekday_of_month(selected_date.year, selected_date.month, target_wd)
+        if selected_date > exp_date:
+            next_month = selected_date.month + 1 if selected_date.month < 12 else 1
+            next_year = selected_date.year if selected_date.month < 12 else selected_date.year + 1
+            exp_date = get_last_weekday_of_month(next_year, next_month, target_wd)
+        return exp_date.strftime("%y%b").upper()
 
 def get_ist_now():
     return datetime.utcnow() + timedelta(hours=5, minutes=30)
@@ -113,7 +152,15 @@ with st.sidebar:
     if access_token != st.session_state.fyers_token:
         st.session_state.fyers_token = access_token
 
-    expiry_code = st.text_input("Fyers Expiry Code (e.g. 26D15 / 26DEC)", value="26D17")
+    # Auto-calculate Fyers expiry code dynamically when date or index changes
+    auto_expiry = get_auto_fyers_expiry(selected_date, index_name)
+    expiry_key = f"exp_{date_str}_{index_name}"
+    expiry_code = st.text_input(
+        "Fyers Expiry Code (Auto-Detected / Editable)",
+        value=auto_expiry,
+        key=expiry_key
+    )
+
     load_btn = st.button("Load Data for Selected Date", type="primary", use_container_width=True)
     auto_refresh = st.checkbox("Auto-Refresh Live LTP & Alerts (Every 10s)", value=False)
 
@@ -150,6 +197,7 @@ with st.sidebar:
             strike_4 = st.number_input("Strike 4", value=base_atm + (step * 3), step=step)
 
         strikes = [int(strike_1), int(strike_2), int(strike_3), int(strike_4)]
+
 def get_historical_crossovers(fyers, ce_sym, pe_sym, target_date_str, pivot_val):
     """Scans intraday 1m candles on target_date_str after 09:20 IST to find actual crossover times."""
     if not fyers or pivot_val <= 0:
@@ -258,6 +306,15 @@ for idx, strike in enumerate(strikes, start=1):
     pe_ltp = live_ltps.get(pe_sym, 0.0) if is_today else hist_pe_close
 
     if is_today and avg_val > 0 and ce_ltp > 0 and pe_ltp > 0:
+        live_time = get_ist_now().strftime("%H:%M:%S")
+        ce_live_side = "Above" if ce_ltp > avg_val else "Below"
+        pe_live_side = "Above" if pe_ltp > avg_val else "Below"
+
+        if f"CE {ce_live_side}" not in alert_text and f"CE Crossed {ce_live_side}" not in alert_text:
+            alert_text = f"CE Crossed {ce_live_side} ({live_time}) | PE {pe_live_side}"
+        elif f"PE {pe_live_side}" not in alert_text and f"PE Crossed {pe_live_side}" not in alert_text:
+            alert_text = f"PE Crossed {pe_live_side} ({live_time}) | CE {ce_live_side}"
+
         if ce_ltp > avg_val and pe_ltp < avg_val:
             signal_status = "Crossover Done - Bullish"
         elif pe_ltp > avg_val and ce_ltp < avg_val:
@@ -302,4 +359,3 @@ st.code(export_string, language="text")
 if auto_refresh and is_today:
     time.sleep(10)
     st.rerun()
-
