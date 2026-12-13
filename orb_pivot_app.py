@@ -150,6 +150,76 @@ with st.sidebar:
             strike_4 = st.number_input("Strike 4", value=base_atm + (step * 3), step=step)
 
         strikes = [int(strike_1), int(strike_2), int(strike_3), int(strike_4)]
+def get_historical_crossovers(fyers, ce_sym, pe_sym, target_date_str, pivot_val):
+    """Scans intraday 1m candles on target_date_str after 09:20 IST to find actual crossover times."""
+    if not fyers or pivot_val <= 0:
+        return "No Pivot Data", "Awaiting Crossover", 0.0, 0.0
+
+    ce_res = fyers.history(data={
+        "symbol": ce_sym, "resolution": "1", "date_format": "1",
+        "range_from": target_date_str, "range_to": target_date_str, "cont_flag": "1"
+    })
+    pe_res = fyers.history(data={
+        "symbol": pe_sym, "resolution": "1", "date_format": "1",
+        "range_from": target_date_str, "range_to": target_date_str, "cont_flag": "1"
+    })
+
+    if ce_res.get("s") != "ok" or pe_res.get("s") != "ok":
+        return "Candle History Unavailable", "Awaiting Crossover", 0.0, 0.0
+
+    ce_candles = ce_res.get("candles", [])
+    pe_candles = pe_res.get("candles", [])
+    if not ce_candles or not pe_candles:
+        return "No Intraday Candles", "Awaiting Crossover", 0.0, 0.0
+
+    ce_last_close = ce_candles[-1][4]
+    pe_last_close = pe_candles[-1][4]
+
+    last_ce_alert = None
+    prev_ce_side = None
+    for c in ce_candles:
+        dt_ist = datetime.utcfromtimestamp(c[0]) + timedelta(hours=5, minutes=30)
+        if dt_ist.hour == 9 and dt_ist.minute < 20:
+            continue
+        t_str = dt_ist.strftime("%H:%M")
+        close_p = c[4]
+        curr_side = "ABOVE" if close_p > pivot_val else "BELOW"
+        if prev_ce_side is None:
+            prev_ce_side = curr_side
+            last_ce_alert = f"CE {curr_side.title()} ({t_str})"
+        elif curr_side != prev_ce_side:
+            prev_ce_side = curr_side
+            last_ce_alert = f"CE Crossed {curr_side.title()} ({t_str})"
+
+    last_pe_alert = None
+    prev_pe_side = None
+    for c in pe_candles:
+        dt_ist = datetime.utcfromtimestamp(c[0]) + timedelta(hours=5, minutes=30)
+        if dt_ist.hour == 9 and dt_ist.minute < 20:
+            continue
+        t_str = dt_ist.strftime("%H:%M")
+        close_p = c[4]
+        curr_side = "ABOVE" if close_p > pivot_val else "BELOW"
+        if prev_pe_side is None:
+            prev_pe_side = curr_side
+            last_pe_alert = f"PE {curr_side.title()} ({t_str})"
+        elif curr_side != prev_pe_side:
+            prev_pe_side = curr_side
+            last_pe_alert = f"PE Crossed {curr_side.title()} ({t_str})"
+
+    alert_parts = [x for x in [last_ce_alert, last_pe_alert] if x]
+    alert_text = " | ".join(alert_parts) if alert_parts else "No Cross After 09:20"
+
+    if ce_last_close > pivot_val and pe_last_close < pivot_val:
+        sig = "Crossover Done - Bullish"
+    elif pe_last_close > pivot_val and ce_last_close < pivot_val:
+        sig = "Crossover Done - Bearish"
+    else:
+        sig = "No Crossover (Both Same Side)"
+
+    return alert_text, sig, ce_last_close, pe_last_close
+
+
 st.title(f"{index_name} — 09:15 AM (5m) Cross-Strike Pivot Calculator")
 
 all_opt_symbols = []
@@ -158,7 +228,7 @@ for strike in strikes:
     all_opt_symbols.append(f"{opt_prefix}{expiry_code}{strike}PE")
 
 live_ltps = get_live_ltps(fyers, all_opt_symbols) if (fyers and spot_candle) else {}
-now_str = get_ist_now().strftime("%H:%M:%S")
+is_today = (selected_date == get_ist_now().date())
 
 results = []
 export_parts = [f"SYM={index_name}", f"DATE={date_str}", f"SPOT_0915_C={spot_close}"]
@@ -180,45 +250,14 @@ for idx, strike in enumerate(strikes, start=1):
     else:
         ce_h = ce_l = pe_h = pe_l = avg_val = 0.0
 
-    ce_ltp = live_ltps.get(ce_sym, 0.0)
-    pe_ltp = live_ltps.get(pe_sym, 0.0)
+    alert_text, signal_status, hist_ce_close, hist_pe_close = get_historical_crossovers(
+        fyers, ce_sym, pe_sym, date_str, avg_val
+    )
 
-    state_key = f"{date_str}_{ce_sym}_{pe_sym}"
-    if state_key not in st.session_state.cross_state:
-        st.session_state.cross_state[state_key] = {
-            "ce_side": None,
-            "pe_side": None,
-            "last_alert": "Waiting for LTP..."
-        }
+    ce_ltp = live_ltps.get(ce_sym, 0.0) if is_today else hist_ce_close
+    pe_ltp = live_ltps.get(pe_sym, 0.0) if is_today else hist_pe_close
 
-    tracker = st.session_state.cross_state[state_key]
-    signal_status = "Awaiting Crossover"
-
-    if avg_val > 0 and ce_ltp > 0 and pe_ltp > 0:
-        curr_ce_side = "ABOVE" if ce_ltp > avg_val else "BELOW"
-        curr_pe_side = "ABOVE" if pe_ltp > avg_val else "BELOW"
-
-        alerts_triggered = []
-        if tracker["ce_side"] is not None and curr_ce_side != tracker["ce_side"]:
-            direction = "Above" if curr_ce_side == "ABOVE" else "Below"
-            alerts_triggered.append(f"CE Crossed {direction} ({now_str})")
-        elif tracker["ce_side"] is None:
-            direction = "Above" if curr_ce_side == "ABOVE" else "Below"
-            alerts_triggered.append(f"CE {direction} ({now_str})")
-
-        if tracker["pe_side"] is not None and curr_pe_side != tracker["pe_side"]:
-            direction = "Above" if curr_pe_side == "ABOVE" else "Below"
-            alerts_triggered.append(f"PE Crossed {direction} ({now_str})")
-        elif tracker["pe_side"] is None:
-            direction = "Above" if curr_pe_side == "ABOVE" else "Below"
-            alerts_triggered.append(f"PE {direction} ({now_str})")
-
-        if alerts_triggered:
-            tracker["last_alert"] = " | ".join(alerts_triggered)
-
-        tracker["ce_side"] = curr_ce_side
-        tracker["pe_side"] = curr_pe_side
-
+    if is_today and avg_val > 0 and ce_ltp > 0 and pe_ltp > 0:
         if ce_ltp > avg_val and pe_ltp < avg_val:
             signal_status = "Crossover Done - Bullish"
         elif pe_ltp > avg_val and ce_ltp < avg_val:
@@ -231,9 +270,9 @@ for idx, strike in enumerate(strikes, start=1):
         "CE H / L": f"{ce_h:.2f} / {ce_l:.2f}",
         "PE H / L": f"{pe_h:.2f} / {pe_l:.2f}",
         "Calc Pivot": avg_val,
-        "CE LTP": ce_ltp,
-        "PE LTP": pe_ltp,
-        "Pivot Alert (Time)": tracker["last_alert"],
+        "CE LTP/Close": ce_ltp,
+        "PE LTP/Close": pe_ltp,
+        "Pivot Alert (Time)": alert_text,
         "Crossover Signal": signal_status
     })
 
@@ -250,8 +289,8 @@ def style_signals(val):
 
 styled_df = df.style.map(style_signals, subset=["Crossover Signal"]).format({
     "Calc Pivot": "{:.2f}",
-    "CE LTP": "{:.2f}",
-    "PE LTP": "{:.2f}"
+    "CE LTP/Close": "{:.2f}",
+    "PE LTP/Close": "{:.2f}"
 })
 
 st.dataframe(styled_df, use_container_width=True, hide_index=True)
@@ -260,6 +299,7 @@ st.subheader("TradingView Multi-Chart Pine Script Export (CE + PE)")
 export_string = ",".join(export_parts)
 st.code(export_string, language="text")
 
-if auto_refresh:
+if auto_refresh and is_today:
     time.sleep(10)
     st.rerun()
+
