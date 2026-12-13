@@ -5,7 +5,7 @@ import streamlit as st
 from fyers_apiv3 import fyersModel
 from matrix_engine import (
     FYERS_OK, first_item, load_bhavcopy, get_fyers_spot_candle,
-    fetch_fyers_date, fetch_fyers_5min_candle, build_sqrt_66_table, build_excel
+    fetch_fyers_date, fetch_fyers_5min_candle, build_sqrt_66_table, build_excel, build_pine_data_string
 )
 
 st.set_page_config(page_title="NSE & BSE Option Matrix", layout="wide")
@@ -158,6 +158,11 @@ if spot is not None and opt_df is not None and not opt_df.empty:
                     st.dataframe(build_sqrt_66_table(c5_pe), use_container_width=True, hide_index=True)
                 else:
                     st.warning("15:40 / 15:25 5-min PE candle not found.")
+        st.divider()
+        st.subheader("TradingView Multi-Chart Pine Script Export (Spot + CE + PE)")
+        pine_str = build_pine_data_string(sym, base, ce_df, pe_df, c5_spot, c5_ce, c5_pe)
+        st.caption("Click the Copy icon on the right and paste into your TradingView Indicator Settings:")
+        st.code(pine_str, language="text")
         st.download_button("Download Formatted Excel (.xlsx)", data=build_excel(sym, d_str, spot, ce_df, pe_df, base, c5_spot, c5_ce, c5_pe), file_name=f"{sym}_{base}_{d_str}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
 else:
     st.info("Select Date, Index/Stock, and Base Strike in the sidebar to load data.")
