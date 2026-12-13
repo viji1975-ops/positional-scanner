@@ -212,28 +212,16 @@ def build_pine_data_string(sym, base, ce_df, pe_df, c5_spot=None, c5_ce=None, c5
     ])
 
 def build_coupled_pine_string(sym, base, ce_df, pe_df):
-    """Packs Base CE/PE + 3 Coupled Opposite Strikes (Close, High, Low) into a single TradingView string."""
-    ce_sorted = ce_df.sort_values("Strike", ascending=False).to_dict("records") # [Base, Base-Step, Base-2*Step]
-    pe_sorted = pe_df.sort_values("Strike", ascending=True).to_dict("records")  # [Base, Base+Step, Base+2*Step]
-
+    ce_sorted = ce_df.sort_values("Strike", ascending=False).to_dict("records")
+    pe_sorted = pe_df.sort_values("Strike", ascending=True).to_dict("records")
     while len(ce_sorted) < 3:
         ce_sorted.append({"Strike": 0, "Open": 0, "High": 0, "Low": 0, "Close": 0})
     while len(pe_sorted) < 3:
         pe_sorted.append({"Strike": 0, "Open": 0, "High": 0, "Low": 0, "Close": 0})
-
     parts = [f"SYM={sym}", f"BASE={base}"]
     for i, r in enumerate(ce_sorted[:3]):
-        parts.extend([
-            f"CE{i}_S={int(r['Strike'])}",
-            f"CE{i}_C={round(float(r['Close']), 2)}",
-            f"CE{i}_H={round(float(r['High']), 2)}",
-            f"CE{i}_L={round(float(r['Low']), 2)}",
-        ])
+        parts.extend([f"CE{i}_S={int(r['Strike'])}", f"CE{i}_C={round(float(r['Close']), 2)}", f"CE{i}_H={round(float(r['High']), 2)}", f"CE{i}_L={round(float(r['Low']), 2)}"])
     for i, r in enumerate(pe_sorted[:3]):
-        parts.extend([
-            f"PE{i}_S={int(r['Strike'])}",
-            f"PE{i}_C={round(float(r['Close']), 2)}",
-            f"PE{i}_H={round(float(r['High']), 2)}",
-            f"PE{i}_L={round(float(r['Low']), 2)}",
-        ])
+        parts.extend([f"PE{i}_S={int(r['Strike'])}", f"PE{i}_C={round(float(r['Close']), 2)}", f"PE{i}_H={round(float(r['High']), 2)}", f"PE{i}_L={round(float(r['Low']), 2)}"])
     return ",".join(parts)
+
