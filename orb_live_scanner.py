@@ -1,0 +1,263 @@
+import time
+import datetime as dt
+from urllib.parse import urlparse, parse_qs
+import pandas as pd
+import streamlit as st
+
+try:
+    from fyers_apiv3 import fyersModel
+    FYERS_OK = True
+except Exception:
+    FYERS_OK = False
+
+st.set_page_config(page_title="Live 5/15/30-Min ORB Scanner", layout="wide")
+st.title("Live Multi-Timeframe ORB Scanner (5m / 15m / 30m)")
+
+ALL_INDICES_CFG = [
+    ("NSE", "NIFTY", 50),
+    ("NSE", "BANKNIFTY", 100),
+    ("NSE", "FINNIFTY", 50),
+    ("NSE", "MIDCPNIFTY", 25),
+    ("NSE", "NIFTYNXT50", 100),
+    ("BSE", "SENSEX", 100),
+    ("BSE", "BANKEX", 100),
+]
+
+def first_item(seq, default=""):
+    return next(iter(seq), default) if seq is not None else default
+
+def calc_fyers_expiry(seg_name, symbol_name, ref_date):
+    if seg_name == "F&O Stocks" or symbol_name in ["BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "BANKEX"]:
+        return ref_date.strftime("%y%b").upper()
+    target_wd = 3 if symbol_name == "SENSEX" else 1
+    exp_dt = ref_date + dt.timedelta(days=(target_wd - ref_date.weekday()) % 7)
+    if (exp_dt + dt.timedelta(days=7)).month != exp_dt.month:
+        return exp_dt.strftime("%y%b").upper()
+    m_codes = {1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6", 7: "7", 8: "8", 9: "9", 10: "O", 11: "N", 12: "D"}
+    return f"{exp_dt.strftime('%y')}{m_codes[exp_dt.month]}{exp_dt.strftime('%d')}"
+
+def get_spot_ticker(exch, sym):
+    s_map = {
+        "NIFTY": "NSE:NIFTY50-INDEX",
+        "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
+        "FINNIFTY": "NSE:FINNIFTY-INDEX",
+        "MIDCPNIFTY": "NSE:MIDCPNIFTY-INDEX",
+        "NIFTYNXT50": "NSE:NIFTYNXT50-INDEX",
+        "SENSEX": "BSE:SENSEX-INDEX",
+        "BANKEX": "BSE:BANKEX-INDEX",
+    }
+    return s_map.get(sym, f"NSE:{sym}-EQ" if exch == "NSE" else f"BSE:{sym}-A")
+
+def analyze_orb_5m(fyers, ticker, scan_date):
+    d_str = scan_date.strftime("%Y-%m-%d")
+    r = fyers.history(data={
+        "symbol": ticker, "resolution": "5", "date_format": "1",
+        "range_from": d_str, "range_to": d_str, "cont_flag": "1"
+    })
+    if r.get("s") != "ok" or not r.get("candles"):
+        return None
+    ist = dt.timezone(dt.timedelta(hours=5, minutes=30))
+    bars = []
+    for row in r["candles"]:
+        hhmm = dt.datetime.fromtimestamp(row[0], tz=ist).strftime("%H:%M")
+        if "09:15" <= hhmm <= "15:30":
+            bars.append({"time": hhmm, "open": float(row[1]), "high": float(row[2]), "low": float(row[3]), "close": float(row[4])})
+    if not bars:
+        return None
+
+    b5 = bars[:1]
+    b15 = bars[:3] if len(bars) >= 3 else []
+    b30 = bars[:6] if len(bars) >= 6 else []
+
+    orb5_h, orb5_l = max(x["high"] for x in b5), min(x["low"] for x in b5)
+    orb15_h = max(x["high"] for x in b15) if b15 else None
+    orb15_l = min(x["low"] for x in b15) if b15 else None
+    orb30_h = max(x["high"] for x in b30) if b30 else None
+    orb30_l = min(x["low"] for x in b30) if b30 else None
+
+    last_bar = bars[-1]
+    ltp = last_bar["close"]
+
+    def check_status(price, hi, lo, min_bars):
+        if len(bars) <= min_bars or hi is None:
+            return "FORMING"
+        if price > hi:
+            return "ABOVE"
+        if price < lo:
+            return "BELOW"
+        return "INSIDE"
+
+    s5 = check_status(ltp, orb5_h, orb5_l, 1)
+    s15 = check_status(ltp, orb15_h, orb15_l, 3)
+    s30 = check_status(ltp, orb30_h, orb30_l, 6)
+
+    all_up = (s5 == "ABOVE" and s15 == "ABOVE" and s30 == "ABOVE")
+    all_dn = (s5 == "BELOW" and s15 == "BELOW" and s30 == "BELOW")
+    signal = "ALL 3 ORB UP" if all_up else ("ALL 3 ORB DOWN" if all_dn else "-")
+
+    return {
+        "Time": last_bar["time"], "LTP": round(ltp, 2),
+        "5m_H": round(orb5_h, 2), "5m_L": round(orb5_l, 2), "5m_Status": s5,
+        "15m_H": round(orb15_h, 2) if orb15_h else 0.0, "15m_L": round(orb15_l, 2) if orb15_l else 0.0, "15m_Status": s15,
+        "30m_H": round(orb30_h, 2) if orb30_h else 0.0, "30m_L": round(orb30_l, 2) if orb30_l else 0.0, "30m_Status": s30,
+        "Signal": signal
+    }
+
+def scan_single_instrument(fyers, exch, sym, exp_code, scan_date, base_strike, step, num_strikes):
+    pfx = "BSE" if (exch == "BSE" or sym in ["SENSEX", "BANKEX"]) else "NSE"
+    strikes = [base_strike + i * step for i in range(-num_strikes, num_strikes + 1)]
+    rows = []
+    sp_res = analyze_orb_5m(fyers, get_spot_ticker(exch, sym), scan_date)
+    if sp_res:
+        rows.append({"Symbol": sym, "Instrument": f"{sym} SPOT", "Type": "SPOT", "Strike": base_strike, **sp_res})
+    for st_val in strikes:
+        for opt_t in ["CE", "PE"]:
+            o_res = analyze_orb_5m(fyers, f"{pfx}:{sym}{exp_code}{int(st_val)}{opt_t}", scan_date)
+            if o_res:
+                rows.append({"Symbol": sym, "Instrument": f"{int(st_val)} {opt_t}", "Type": opt_t, "Strike": int(st_val), **o_res})
+    return rows
+st.sidebar.header("1. Scan Mode & Instrument")
+scan_date = st.sidebar.date_input("Trading Date", value=dt.date.today())
+scan_mode = st.sidebar.radio("Scan Scope", ["Single Index / Stock", "All 7 Indices (5 NSE + 2 BSE)"])
+
+if scan_mode == "Single Index / Stock":
+    exch = st.sidebar.selectbox("Exchange", ["NSE", "BSE"])
+    seg = st.sidebar.radio("Segment", ["Indices", "F&O Stocks"], horizontal=True)
+    if seg == "Indices":
+        idx_list = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"] if exch == "NSE" else ["SENSEX", "BANKEX"]
+        sym = st.sidebar.selectbox("Select Index", idx_list)
+    else:
+        top_stocks = ["MARUTI", "DIXON", "ULTRACEMCO", "RELIANCE", "HDFCBANK", "Other (Type Manually)"]
+        pick_s = st.sidebar.selectbox("Select F&O Stock", top_stocks)
+        sym = st.sidebar.text_input("Stock Symbol", value="ICICIBANK").upper().strip() if pick_s == "Other (Type Manually)" else pick_s
+    base_strike = int(st.sidebar.number_input("Center Strike", value=25700, step=5))
+    step = int(st.sidebar.number_input("Strike Step", value=100, step=5))
+    num_strikes = int(st.sidebar.slider("Strikes Each Side (±)", min_value=1, max_value=8, value=4))
+else:
+    num_strikes = int(st.sidebar.slider("ATM Strikes Each Side (±)", min_value=1, max_value=5, value=3))
+
+st.sidebar.divider()
+st.sidebar.header("2. Fyers Live Connection")
+cid = st.sidebar.text_input("Fyers App ID", value=st.session_state.get("orb_cid", "D2B1MP5NVR-100"))
+st.session_state["orb_cid"] = cid
+tok_saved = st.session_state.get("orb_tok", "")
+
+with st.sidebar.expander("Generate Fyers Token", expanded=not bool(tok_saved)):
+    sec_key = st.text_input("Secret ID", type="password")
+    redir_uri = st.text_input("Redirect URI", value="https://127.0.0.1")
+    if FYERS_OK and cid and sec_key:
+        sess = fyersModel.SessionModel(client_id=cid, secret_key=sec_key, redirect_uri=redir_uri, response_type="code", grant_type="authorization_code")
+        st.markdown(f"1. [Login to Fyers]({sess.generate_authcode()})")
+    redir_url = st.text_input("2. Paste Redirected URL:")
+    if st.button("Apply Token"):
+        ac = first_item(parse_qs(urlparse(redir_url.strip()).query).get("auth_code"), "")
+        if ac:
+            sess = fyersModel.SessionModel(client_id=cid, secret_key=sec_key, redirect_uri=redir_uri, response_type="code", grant_type="authorization_code")
+            sess.set_token(ac)
+            resp = sess.generate_token()
+            if "access_token" in resp:
+                st.session_state["orb_tok"] = resp["access_token"]
+                st.rerun()
+            else:
+                st.error(str(resp))
+
+tok = st.sidebar.text_input("Active Access Token", value=st.session_state.get("orb_tok", ""), type="password")
+if tok:
+    st.session_state["orb_tok"] = tok
+
+if scan_mode == "Single Index / Stock":
+    exp_code = st.sidebar.text_input("Fyers Expiry Code", value=calc_fyers_expiry(seg, sym, scan_date)).upper().strip()
+
+st.sidebar.divider()
+st.sidebar.header("3. Live Auto-Refresh")
+auto_ref = st.sidebar.toggle("Enable Live Auto-Refresh", value=False)
+ref_sec = st.sidebar.selectbox("Refresh Interval (Seconds)", [30, 60, 120], index=1)
+
+btn_label = "Scan All 7 Indices Now" if scan_mode == "All 7 Indices (5 NSE + 2 BSE)" else "Scan Live ORB Now"
+if st.sidebar.button(btn_label, type="primary"):
+    st.session_state["orb_active"] = True
+
+if st.session_state.get("orb_active") or auto_ref:
+    if not FYERS_OK or not cid or not tok:
+        st.error("Please apply your Fyers Access Token first.")
+    else:
+        fyers = fyersModel.FyersModel(client_id=cid, token=tok, is_async=False, log_path="")
+        ist_now = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30))).strftime("%H:%M:%S IST")
+
+        if scan_mode == "Single Index / Stock":
+            with st.spinner(f"Scanning {sym} Spot + Options ({ist_now})..."):
+                rows = scan_single_instrument(fyers, exch, sym, exp_code, scan_date, base_strike, step, num_strikes)
+            if not rows:
+                st.warning("No intraday 5-min data returned yet (verify market hours or Expiry Code).")
+            else:
+                res_df = pd.DataFrame(rows)
+                st.caption(f"Last Updated: **{ist_now}** | Latest Candle: **{res_df['Time'].iloc[0]}**")
+                st.subheader(f"ORB Breakout Summary — {sym} (Center Strike: {base_strike})")
+
+                summary_grid = pd.DataFrame([
+                    {"Row": "Index / Stock Name", "5 min ORB": sym, "15 min ORB": sym, "30 min ORB": sym},
+                    {"Row": "Center Strike", "5 min ORB": str(base_strike), "15 min ORB": str(base_strike), "30 min ORB": str(base_strike)},
+                    {
+                        "Row": "Broken ABOVE (Bullish)",
+                        "5 min ORB": ", ".join(res_df[res_df["5m_Status"] == "ABOVE"]["Instrument"].tolist()) or "None",
+                        "15 min ORB": ", ".join(res_df[res_df["15m_Status"] == "ABOVE"]["Instrument"].tolist()) or "None",
+                        "30 min ORB": ", ".join(res_df[res_df["30m_Status"] == "ABOVE"]["Instrument"].tolist()) or "None",
+                    },
+                    {
+                        "Row": "Broken BELOW (Bearish)",
+                        "5 min ORB": ", ".join(res_df[res_df["5m_Status"] == "BELOW"]["Instrument"].tolist()) or "None",
+                        "15 min ORB": ", ".join(res_df[res_df["15m_Status"] == "BELOW"]["Instrument"].tolist()) or "None",
+                        "30 min ORB": ", ".join(res_df[res_df["30m_Status"] == "BELOW"]["Instrument"].tolist()) or "None",
+                    },
+                ])
+                st.dataframe(summary_grid, use_container_width=True, hide_index=True)
+
+                all3 = res_df[res_df["Signal"] != "-"]
+                if not all3.empty:
+                    st.success(f"**All 3 ORBs (5m + 15m + 30m) Broken:** {', '.join(all3['Instrument'] + ' (' + all3['Signal'] + ')')}")
+
+                st.divider()
+                st.subheader("Detailed Spot & Option ORB Levels")
+                cols_show = ["Instrument", "Time", "LTP", "Signal", "5m_Status", "5m_H", "5m_L", "15m_Status", "15m_H", "15m_L", "30m_Status", "30m_H", "30m_L"]
+                st.dataframe(res_df[cols_show], use_container_width=True, hide_index=True)
+        else:
+            all_rows, matrix_rows = [], []
+            with st.spinner(f"Scanning All 7 Indices (5 NSE + 2 BSE) at {ist_now}..."):
+                for i_exch, i_sym, i_step in ALL_INDICES_CFG:
+                    sp_chk = analyze_orb_5m(fyers, get_spot_ticker(i_exch, i_sym), scan_date)
+                    if not sp_chk:
+                        continue
+                    atm_k = int(round(sp_chk["LTP"] / i_step) * i_step)
+                    i_exp = calc_fyers_expiry("Indices", i_sym, scan_date)
+                    i_rows = scan_single_instrument(fyers, i_exch, i_sym, i_exp, scan_date, atm_k, i_step, num_strikes)
+                    all_rows.extend(i_rows)
+                    idf = pd.DataFrame(i_rows)
+                    matrix_rows.append({
+                        "Exchange": i_exch,
+                        "Index Name": i_sym,
+                        "ATM Strike": atm_k,
+                        "Spot LTP": sp_chk["LTP"],
+                        "5 min ORB (ABOVE)": ", ".join(idf[idf["5m_Status"] == "ABOVE"]["Instrument"].tolist()) or "-",
+                        "15 min ORB (ABOVE)": ", ".join(idf[idf["15m_Status"] == "ABOVE"]["Instrument"].tolist()) or "-",
+                        "30 min ORB (ABOVE)": ", ".join(idf[idf["30m_Status"] == "ABOVE"]["Instrument"].tolist()) or "-",
+                        "All 3 ORB Signal": ", ".join(idf[idf["Signal"] != "-"]["Instrument"].tolist()) or "-",
+                    })
+
+            if not matrix_rows:
+                st.warning("No intraday 5-min index data available yet.")
+            else:
+                st.caption(f"All-Index Live Scan Updated: **{ist_now}**")
+                st.subheader("Master 7-Index ORB Breakout Matrix (5 NSE + 2 BSE)")
+                st.dataframe(pd.DataFrame(matrix_rows), use_container_width=True, hide_index=True)
+
+                full_df = pd.DataFrame(all_rows)
+                st.divider()
+                st.subheader("All Scanned Spot & Option Strikes Breakdown")
+                cols_show = ["Symbol", "Instrument", "Time", "LTP", "Signal", "5m_Status", "5m_H", "5m_L", "15m_Status", "15m_H", "15m_L", "30m_Status", "30m_H", "30m_L"]
+                st.dataframe(full_df[cols_show], use_container_width=True, hide_index=True)
+
+        if auto_ref:
+            time.sleep(ref_sec)
+            st.rerun()
+else:
+    st.info("Choose **Single Index / Stock** or **All 7 Indices (5 NSE + 2 BSE)** in the sidebar, apply your Fyers Token, and click **Scan** (or turn on **Enable Live Auto-Refresh**).")
