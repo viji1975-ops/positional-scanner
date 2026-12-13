@@ -548,19 +548,18 @@ if st.session_state.get("orb_active") or auto_ref:
                 st.divider()
                 st.subheader("Detailed Spot & Option ORB Levels")
                 render_detailed_tables(res_df, cols_detail)
-def scan_single_instrument(fyers, exch, sym, exp_code, scan_date, base_strike, step, num_strikes):
-    pfx = "BSE" if (exch == "BSE" or sym in ["SENSEX", "BANKEX"]) else "NSE"
-    strikes = [base_strike + i * step for i in range(-num_strikes, num_strikes + 1)]
-    rows = []
-    sp_res = analyze_orb_5m(fyers, get_spot_ticker(exch, sym), scan_date)
-    if sp_res:
-        rows.append({"Symbol": sym, "Expiry": exp_code, "Instrument": f"{sym} SPOT", "Type": "SPOT", "Strike": base_strike, **sp_res})
-    for st_val in strikes:
-        for opt_t in ["CE", "PE"]:
-            o_res = analyze_orb_5m(fyers, f"{pfx}:{sym}{exp_code}{int(st_val)}{opt_t}", scan_date)
-            if o_res:
-                rows.append({"Symbol": sym, "Expiry": exp_code, "Instrument": f"{int(st_val)} {opt_t}", "Type": opt_t, "Strike": int(st_val), **o_res})
-    return rows
+                st.divider()
+                st.subheader(f"TradingView Watchlist & ORB Pine Export ({scan_date})")
+                wl_txt, orb_pine = build_tv_watchlist_and_pine(rows, scan_date)
+                st.caption("Copy this string into the 'ORB Live Levels & Signals' Pine Script indicator on TradingView:")
+                st.code(orb_pine, language="text")
+                st.download_button(
+                    f"Download TV_Options_Watchlist_{scan_date}.txt",
+                    data=wl_txt,
+                    file_name=f"TV_Options_Watchlist_{scan_date}.txt",
+                    mime="text/plain",
+                    type="primary",
+                )
         else:
             all_rows, matrix_rows = [], []
             with st.spinner(f"Scanning All 7 Indices (5 NSE + 2 BSE) at {ist_now}..."):
