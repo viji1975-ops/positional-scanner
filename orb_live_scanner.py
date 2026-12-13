@@ -448,8 +448,12 @@ if st.session_state.get("orb_active") or auto_ref:
                 st.subheader(f"ORB Breakout Summary — {sym} (Center Strike: {base_strike})")
                 render_wrapped_orb_cards(res_df, sym, base_strike)
 
-                all3_df = res_df[res_df["Signal"] != "-"]
-                curr_set = set((all3_df["Instrument"] + " → " + all3_df["Signal"]).tolist())
+                all3_df = res_df[res_df["Signal"] != "-"].copy()
+                all3_df["LogEntry"] = all3_df.apply(
+                    lambda r: f"[{r['30m_Cross'].replace('↑ ', '').replace('↓ ', '')} IST] {r['Instrument']} → {r['Signal']}",
+                    axis=1,
+                )
+                curr_set = set(all3_df["LogEntry"].tolist())
                 prev_set = st.session_state.get("prev_all3", set())
                 new_hits = curr_set - prev_set
 
@@ -458,17 +462,20 @@ if st.session_state.get("orb_active") or auto_ref:
 
                 if new_hits:
                     st.toast(f"NEW BREAKOUT: {', '.join(sorted(new_hits))}", icon="🚨")
-                    for item in sorted(new_hits):
-                        st.session_state["alert_log"].insert(0, f"[{ist_now}] {item}")
+                    for entry in sorted(new_hits):
+                        if entry not in st.session_state["alert_log"]:
+                            st.session_state["alert_log"].insert(0, entry)
 
                 st.session_state["prev_all3"] = curr_set
 
                 if not all3_df.empty:
-                    st.warning(f"**ACTIVE 3-ORB SIGNALS:** {', '.join(sorted(curr_set))}")
+                    st.warning(f"**ACTIVE 3-ORB SIGNALS:** {len(curr_set)} instruments triggered (see timestamped log below)")
+
                 if st.session_state["alert_log"]:
                     with st.expander(f"Live Breakout Alert Log ({len(st.session_state['alert_log'])} alerts recorded)", expanded=True):
                         if st.button("Clear Alert Log"):
                             st.session_state["alert_log"] = []
+                            st.session_state["prev_all3"] = set()
                             st.rerun()
                         st.code("\n".join(st.session_state["alert_log"][:25]), language="text")
 
