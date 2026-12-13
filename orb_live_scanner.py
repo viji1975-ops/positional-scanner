@@ -242,6 +242,50 @@ def scan_single_instrument(fyers, exch, sym, exp_code, scan_date, base_strike, s
             if o_res:
                 rows.append({"Symbol": sym, "Instrument": f"{int(st_val)} {opt_t}", "Type": opt_t, "Strike": int(st_val), **o_res})
     return rows
+def apply_paired_option_signals(rows):
+    """Pairs each Strike's CE and PE to flag CE BUY, PE BUY, and DOUBLE CONFIRM setups."""
+    ce_by_strike = {r["Strike"]: r for r in rows if r["Type"] == "CE"}
+    pe_by_strike = {r["Strike"]: r for r in rows if r["Type"] == "PE"}
+
+    for r in rows:
+        k = r["Strike"]
+        if r["Type"] == "CE":
+            ce_up = (r["5m_Status"] == "ABOVE" and r["15m_Status"] == "ABOVE" and r["30m_Status"] == "ABOVE")
+            ce_gt_ph = (r["Prev_High"] > 0 and r["LTP"] > r["Prev_High"])
+            pe_opp = pe_by_strike.get(k)
+            pe_dn = bool(pe_opp and pe_opp["5m_Status"] == "BELOW" and pe_opp["15m_Status"] == "BELOW" and pe_opp["30m_Status"] == "BELOW")
+            pe_lt_pl = bool(pe_opp and pe_opp["Prev_Low"] > 0 and pe_opp["LTP"] < pe_opp["Prev_Low"])
+
+            if ce_up and ce_gt_ph and pe_dn and pe_lt_pl:
+                r["Signal"] = "DOUBLE CONFIRM CE BUY (CE>ORB+PrevH & PE<ORB+PrevL)"
+            elif ce_up and ce_gt_ph:
+                r["Signal"] = "CE BUY (3-ORB + >Prev_H)"
+            elif ce_up and pe_dn and pe_lt_pl:
+                r["Signal"] = "CE BUY (3-ORB + PE<ORB+PrevL)"
+            elif ce_up:
+                r["Signal"] = "CE 3-ORB UP"
+            elif r["5m_Status"] == "BELOW" and r["15m_Status"] == "BELOW" and r["30m_Status"] == "BELOW" and r["Prev_Low"] > 0 and r["LTP"] < r["Prev_Low"]:
+                r["Signal"] = "CE BREAKDOWN (<3-ORB & <Prev_L)"
+
+        elif r["Type"] == "PE":
+            pe_up = (r["5m_Status"] == "ABOVE" and r["15m_Status"] == "ABOVE" and r["30m_Status"] == "ABOVE")
+            pe_gt_ph = (r["Prev_High"] > 0 and r["LTP"] > r["Prev_High"])
+            ce_opp = ce_by_strike.get(k)
+            ce_dn = bool(ce_opp and ce_opp["5m_Status"] == "BELOW" and ce_opp["15m_Status"] == "BELOW" and ce_opp["30m_Status"] == "BELOW")
+            ce_lt_pl = bool(ce_opp and ce_opp["Prev_Low"] > 0 and ce_opp["LTP"] < ce_opp["Prev_Low"])
+
+            if pe_up and pe_gt_ph and ce_dn and ce_lt_pl:
+                r["Signal"] = "DOUBLE CONFIRM PE BUY (PE>ORB+PrevH & CE<ORB+PrevL)"
+            elif pe_up and pe_gt_ph:
+                r["Signal"] = "PE BUY (3-ORB + >Prev_H)"
+            elif pe_up and ce_dn and ce_lt_pl:
+                r["Signal"] = "PE BUY (3-ORB + CE<ORB+PrevL)"
+            elif pe_up:
+                r["Signal"] = "PE 3-ORB UP"
+            elif r["5m_Status"] == "BELOW" and r["15m_Status"] == "BELOW" and r["30m_Status"] == "BELOW" and r["Prev_Low"] > 0 and r["LTP"] < r["Prev_Low"]:
+                r["Signal"] = "PE BREAKDOWN (<3-ORB & <Prev_L)"
+    return rows
+    
 st.sidebar.header("1. Scan Mode & Instrument")
 scan_date = st.sidebar.date_input("Trading Date", value=dt.date.today())
 scan_mode = st.sidebar.radio("Scan Scope", ["Single Index / Stock", "All 7 Indices (5 NSE + 2 BSE)"])
@@ -395,7 +439,7 @@ if st.session_state.get("orb_active") or auto_ref:
 
         if scan_mode == "Single Index / Stock":
             with st.spinner(f"Scanning {sym} Spot + Options ({ist_now})..."):
-                rows = scan_single_instrument(fyers, exch, sym, exp_code, scan_date, base_strike, step, num_strikes)
+                rows = apply_paired_option_signals(scan_single_instrument(fyers, exch, sym, exp_code, scan_date, base_strike, step, num_strikes))
             if not rows:
                 st.warning("No intraday 5-min data returned yet (verify market hours or Expiry Code).")
             else:
@@ -426,7 +470,7 @@ if st.session_state.get("orb_active") or auto_ref:
                         continue
                     atm_k = int(round(sp_chk["LTP"] / i_step) * i_step)
                     i_exp = calc_fyers_expiry("Indices", i_sym, scan_date)
-                    i_rows = scan_single_instrument(fyers, i_exch, i_sym, i_exp, scan_date, atm_k, i_step, num_strikes)
+                    i_rows = apply_paired_option_signals(scan_single_instrument(fyers, i_exch, i_sym, i_exp, scan_date, atm_k, i_step, num_strikes))
                     all_rows.extend(i_rows)
                     idf = filter_summary_df(pd.DataFrame(i_rows))
                     matrix_rows.append({
