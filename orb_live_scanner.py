@@ -475,13 +475,6 @@ if st.session_state.get("orb_active") or auto_ref:
                 st.divider()
                 st.subheader("Detailed Spot & Option ORB Levels")
                 render_detailed_tables(res_df, cols_detail)
-
-                if st.session_state["alert_log"]:
-                    with st.expander(f"Live Breakout Alert Log ({len(st.session_state['alert_log'])} alerts recorded)", expanded=True):
-                        if st.button("Clear Alert Log"):
-                            st.session_state["alert_log"] = []
-                            st.rerun()
-                        st.code("\n".join(st.session_state["alert_log"][:25]), language="text")
         else:
             all_rows, matrix_rows = [], []
             with st.spinner(f"Scanning All 7 Indices (5 NSE + 2 BSE) at {ist_now}..."):
