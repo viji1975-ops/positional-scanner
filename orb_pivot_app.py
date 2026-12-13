@@ -1,16 +1,17 @@
 import streamlit as st
 import pandas as pd
+import time
 from datetime import datetime, timedelta
 from urllib.parse import urlparse, parse_qs
 from fyers_apiv3 import fyersModel
 
 st.set_page_config(page_title="09:15 5m Cross-Strike Pivot Calculator", layout="wide")
 
-# --- SESSION STATE INITIALIZATION ---
 if "fyers_token" not in st.session_state:
     st.session_state.fyers_token = ""
+if "cross_state" not in st.session_state:
+    st.session_state.cross_state = {}
 
-# --- INDEX MAPPING FOR FYERS API v3 ---
 INDEX_SYMBOLS = {
     "NSE": {
         "NIFTY": ("NSE:NIFTY50-INDEX", "NSE:NIFTY"),
@@ -24,8 +25,10 @@ INDEX_SYMBOLS = {
     }
 }
 
+def get_ist_now():
+    return datetime.utcnow() + timedelta(hours=5, minutes=30)
+
 def get_0915_5m_candle(fyers, symbol, target_date_str):
-    """Fetches the 09:15 AM 5-minute candle (OHLC) for a given symbol and date (YYYY-MM-DD)."""
     data = {
         "symbol": symbol,
         "resolution": "5",
@@ -40,29 +43,41 @@ def get_0915_5m_candle(fyers, symbol, target_date_str):
             dt_ist = datetime.utcfromtimestamp(c[0]) + timedelta(hours=5, minutes=30)
             if dt_ist.hour == 9 and dt_ist.minute == 15:
                 return {"open": c[1], "high": c[2], "low": c[3], "close": c[4]}, None
-        return None, "09:15 candle not found in returned data."
+        return None, "09:15 candle not found."
     return None, res.get("message", "API Error")
 
-# --- SIDEBAR UI ---
+def get_live_ltps(fyers, symbols_list):
+    ltp_map = {}
+    if not symbols_list:
+        return ltp_map
+    res = fyers.quotes(data={"symbols": ",".join(symbols_list)})
+    if res.get("s") == "ok" and res.get("d"):
+        for item in res["d"]:
+            sym = item.get("n")
+            val = item.get("v", {})
+            ltp = val.get("lp")
+            if sym and ltp is not None:
+                ltp_map[sym] = float(ltp)
+    return ltp_map
+
 with st.sidebar:
     st.header("1. Date, Instrument & Strikes")
-    selected_date = st.date_input("Select Trading Date", value=datetime(2026, 12, 10))
+    selected_date = st.date_input("Select Trading Date", value=datetime(2026, 12, 11))
     date_str = selected_date.strftime("%Y-%m-%d")
 
     exchange = st.selectbox("Exchange", ["NSE", "BSE"])
     index_name = st.selectbox("Select Index", list(INDEX_SYMBOLS[exchange].keys()))
 
+    spot_box_placeholder = st.empty()
+    strikes_container = st.container()
+
     st.divider()
     st.header("2. Data Feed")
     client_id = st.text_input("Fyers App ID (Client ID)", value="D2B1MP5NVR-100")
 
-    # --- GENERATE TODAY'S FYERS ACCESS TOKEN EXPANDER (MATCHING 2ND IMAGE) ---
     with st.expander("Generate Today's Fyers Access Token"):
         secret_key = st.text_input("Fyers Secret Key", type="password", key="fyers_secret")
-        redirect_uri = st.text_input(
-            "Redirect URI (Must match Fyers Dashboard)",
-            value="https://fyers.in"
-        )
+        redirect_uri = st.text_input("Redirect URI (Must match Fyers Dashboard)", value="https://fyers.in")
 
         if client_id and secret_key and redirect_uri:
             session = fyersModel.SessionModel(
@@ -94,19 +109,14 @@ with st.sidebar:
                 except Exception as e:
                     st.error(f"Failed to parse URL/Code: {e}")
 
-    # Active Access Token Field (Auto-filled when generated above, or paste manually)
-    access_token = st.text_input(
-        "Active Fyers Access Token",
-        value=st.session_state.fyers_token,
-        type="password"
-    )
+    access_token = st.text_input("Active Fyers Access Token", value=st.session_state.fyers_token, type="password")
     if access_token != st.session_state.fyers_token:
         st.session_state.fyers_token = access_token
 
-    expiry_code = st.text_input("Fyers Expiry Code (e.g. 26D15 / 26DEC)", value="26D15")
+    expiry_code = st.text_input("Fyers Expiry Code (e.g. 26D15 / 26DEC)", value="26D17")
     load_btn = st.button("Load Data for Selected Date", type="primary", use_container_width=True)
+    auto_refresh = st.checkbox("Auto-Refresh Live LTP & Alerts (Every 10s)", value=False)
 
-    # --- FETCH SPOT 09:15 CANDLE ---
     fyers = None
     spot_candle = None
     api_err = None
@@ -116,32 +126,39 @@ with st.sidebar:
         fyers = fyersModel.FyersModel(client_id=client_id, token=access_token, is_async=False, log_path="")
         spot_candle, api_err = get_0915_5m_candle(fyers, spot_sym, date_str)
 
-    if spot_candle:
-        spot_close = spot_candle["close"]
-        st.info(f"**{index_name} 09:15 (5m) Close ({selected_date.strftime('%d-%b-%y')}):**\n### {spot_close:,.2f}")
-    else:
-        spot_close = 25945.35
-        if api_err:
-            st.error(f"Fyers API Message: {api_err}")
-        st.warning(f"Showing sample 09:15 close: **{spot_close}**")
+    with spot_box_placeholder.container():
+        if spot_candle:
+            spot_close = spot_candle["close"]
+            st.info(f"**{index_name} 09:15 (5m) Close ({selected_date.strftime('%d-%b-%y')}):**\n### {spot_close:,.2f}")
+        else:
+            spot_close = 83589.96 if index_name == "SENSEX" else 25945.35
+            if api_err:
+                st.error(f"Fyers API Message: {api_err}")
+            st.warning(f"Sample 09:15 close: **{spot_close:,.2f}**")
 
-    st.divider()
-    st.subheader("Enter 4 Strikes")
-    step = 100 if index_name in ["BANKNIFTY", "SENSEX", "BANKEX"] else 50
-    base_atm = int(round(spot_close / step) * step)
+    with strikes_container:
+        st.subheader("Enter 4 Strikes")
+        step = 100 if index_name in ["BANKNIFTY", "SENSEX", "BANKEX"] else 50
+        base_atm = int(round(spot_close / step) * step)
 
-    col_s1, col_s2 = st.columns(2)
-    with col_s1:
-        strike_1 = st.number_input("Strike 1", value=base_atm, step=step)
-        strike_3 = st.number_input("Strike 3", value=base_atm + (step * 2), step=step)
-    with col_s2:
-        strike_2 = st.number_input("Strike 2", value=base_atm + step, step=step)
-        strike_4 = st.number_input("Strike 4", value=base_atm + (step * 3), step=step)
+        col_s1, col_s2 = st.columns(2)
+        with col_s1:
+            strike_1 = st.number_input("Strike 1", value=base_atm, step=step)
+            strike_3 = st.number_input("Strike 3", value=base_atm + (step * 2), step=step)
+        with col_s2:
+            strike_2 = st.number_input("Strike 2", value=base_atm + step, step=step)
+            strike_4 = st.number_input("Strike 4", value=base_atm + (step * 3), step=step)
 
-    strikes = [int(strike_1), int(strike_2), int(strike_3), int(strike_4)]
-
-# --- MAIN DASHBOARD ---
+        strikes = [int(strike_1), int(strike_2), int(strike_3), int(strike_4)]
 st.title(f"{index_name} — 09:15 AM (5m) Cross-Strike Pivot Calculator")
+
+all_opt_symbols = []
+for strike in strikes:
+    all_opt_symbols.append(f"{opt_prefix}{expiry_code}{strike}CE")
+    all_opt_symbols.append(f"{opt_prefix}{expiry_code}{strike}PE")
+
+live_ltps = get_live_ltps(fyers, all_opt_symbols) if (fyers and spot_candle) else {}
+now_str = get_ist_now().strftime("%H:%M:%S")
 
 results = []
 export_parts = [f"SYM={index_name}", f"DATE={date_str}", f"SPOT_0915_C={spot_close}"]
@@ -154,11 +171,7 @@ for idx, strike in enumerate(strikes, start=1):
         ce_c, _ = get_0915_5m_candle(fyers, ce_sym, date_str)
         pe_c, _ = get_0915_5m_candle(fyers, pe_sym, date_str)
     else:
-        if strike == 25950:
-            ce_c = {"high": 219.95, "low": 133.90}
-            pe_c = {"high": 219.40, "low": 138.95}
-        else:
-            ce_c, pe_c = None, None
+        ce_c, pe_c = None, None
 
     if ce_c and pe_c:
         ce_h, ce_l = ce_c["high"], ce_c["low"]
@@ -167,24 +180,86 @@ for idx, strike in enumerate(strikes, start=1):
     else:
         ce_h = ce_l = pe_h = pe_l = avg_val = 0.0
 
+    ce_ltp = live_ltps.get(ce_sym, 0.0)
+    pe_ltp = live_ltps.get(pe_sym, 0.0)
+
+    state_key = f"{date_str}_{ce_sym}_{pe_sym}"
+    if state_key not in st.session_state.cross_state:
+        st.session_state.cross_state[state_key] = {
+            "ce_side": None,
+            "pe_side": None,
+            "last_alert": "Waiting for LTP..."
+        }
+
+    tracker = st.session_state.cross_state[state_key]
+    signal_status = "Awaiting Crossover"
+
+    if avg_val > 0 and ce_ltp > 0 and pe_ltp > 0:
+        curr_ce_side = "ABOVE" if ce_ltp > avg_val else "BELOW"
+        curr_pe_side = "ABOVE" if pe_ltp > avg_val else "BELOW"
+
+        alerts_triggered = []
+        if tracker["ce_side"] is not None and curr_ce_side != tracker["ce_side"]:
+            direction = "Above" if curr_ce_side == "ABOVE" else "Below"
+            alerts_triggered.append(f"CE Crossed {direction} ({now_str})")
+        elif tracker["ce_side"] is None:
+            direction = "Above" if curr_ce_side == "ABOVE" else "Below"
+            alerts_triggered.append(f"CE {direction} ({now_str})")
+
+        if tracker["pe_side"] is not None and curr_pe_side != tracker["pe_side"]:
+            direction = "Above" if curr_pe_side == "ABOVE" else "Below"
+            alerts_triggered.append(f"PE Crossed {direction} ({now_str})")
+        elif tracker["pe_side"] is None:
+            direction = "Above" if curr_pe_side == "ABOVE" else "Below"
+            alerts_triggered.append(f"PE {direction} ({now_str})")
+
+        if alerts_triggered:
+            tracker["last_alert"] = " | ".join(alerts_triggered)
+
+        tracker["ce_side"] = curr_ce_side
+        tracker["pe_side"] = curr_pe_side
+
+        if ce_ltp > avg_val and pe_ltp < avg_val:
+            signal_status = "Crossover Done - Bullish"
+        elif pe_ltp > avg_val and ce_ltp < avg_val:
+            signal_status = "Crossover Done - Bearish"
+        else:
+            signal_status = "No Crossover (Both Same Side)"
+
     results.append({
-        "Slot": f"Strike {idx}",
         "Strike": strike,
-        "CE Symbol": ce_sym,
-        "CE 09:15 High": ce_h,
-        "CE 09:15 Low": ce_l,
-        "PE Symbol": pe_sym,
-        "PE 09:15 High": pe_h,
-        "PE 09:15 Low": pe_l,
-        "Calculated Pivot ((CE_H+CE_L+PE_H+PE_L)/4)": avg_val
+        "CE H / L": f"{ce_h:.2f} / {ce_l:.2f}",
+        "PE H / L": f"{pe_h:.2f} / {pe_l:.2f}",
+        "Calc Pivot": avg_val,
+        "CE LTP": ce_ltp,
+        "PE LTP": pe_ltp,
+        "Pivot Alert (Time)": tracker["last_alert"],
+        "Crossover Signal": signal_status
     })
 
     export_parts.append(f"S{idx}={strike},P{idx}={avg_val}")
 
 df = pd.DataFrame(results)
-st.dataframe(df, use_container_width=True, hide_index=True)
 
-# --- TRADINGVIEW EXPORT BOX ---
+def style_signals(val):
+    if val == "Crossover Done - Bullish":
+        return "background-color: rgba(0, 200, 83, 0.25); color: #00E676; font-weight: bold;"
+    elif val == "Crossover Done - Bearish":
+        return "background-color: rgba(255, 82, 82, 0.25); color: #FF5252; font-weight: bold;"
+    return ""
+
+styled_df = df.style.map(style_signals, subset=["Crossover Signal"]).format({
+    "Calc Pivot": "{:.2f}",
+    "CE LTP": "{:.2f}",
+    "PE LTP": "{:.2f}"
+})
+
+st.dataframe(styled_df, use_container_width=True, hide_index=True)
+
 st.subheader("TradingView Multi-Chart Pine Script Export (CE + PE)")
 export_string = ",".join(export_parts)
 st.code(export_string, language="text")
+
+if auto_refresh:
+    time.sleep(10)
+    st.rerun()
