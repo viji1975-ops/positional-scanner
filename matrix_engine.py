@@ -185,19 +185,47 @@ def build_pine_data_string(sym, base, ce_df, pe_df, c5_spot=None, c5_ce=None, c5
     cr_ce, cr_pe = round(base + cc, 2), round(base - pc, 2)
     cr_mid = round((cr_ce + cr_pe) / 2, 2)
     bep_ce, bep_pe = round(base + ss, 2), round(base - ss, 2)
+
     def get_derived_4(cd):
         if not cd:
-            return [0.0, 0.0, 0.0, 0.0]
+            return 0.0, 0.0, 0.0, 0.0
         df66 = build_sqrt_66_table(cd)
-        lv = df66[df66["Item"] == "Level"].to_dict("records")[0]
-        return [round(float(lv["Open"]), 2), round(float(lv["High"]), 2), round(float(lv["Low"]), 2), round(float(lv["Close"]), 2)]
-    sp_66, ce_66, pe_66 = get_derived_4(c5_spot), get_derived_4(c5_ce), get_derived_4(c5_pe)
-    pe_c = [round(float(x), 2) for x in pe_df["Close"].tolist()] + [0.0, 0.0, 0.0]
-    ce_c = [round(float(x), 2) for x in ce_df["Close"].tolist()] + [0.0, 0.0, 0.0]
+        lv = first_item(df66[df66["Item"] == "Level"].to_dict("records"))
+        return round(float(lv["Open"]), 2), round(float(lv["High"]), 2), round(float(lv["Low"]), 2), round(float(lv["Close"]), 2)
+
+    sp_o, sp_h, sp_l, sp_c = get_derived_4(c5_spot)
+    ce_o, ce_h, ce_l, ce_c = get_derived_4(c5_ce)
+    pe_o, pe_h, pe_l, pe_c = get_derived_4(c5_pe)
+
+    pe_list = [round(float(x), 2) for x in pe_df["Close"].tolist()] + [0.0, 0.0, 0.0]
+    ce_list = [round(float(x), 2) for x in ce_df["Close"].tolist()] + [0.0, 0.0, 0.0]
+    pe_c1, pe_c2, pe_c3 = pe_list[0], pe_list[1], pe_list[2]
+    ce_c1, ce_c2, ce_c3 = ce_list[0], ce_list[1], ce_list[2]
+
     return ",".join([
-        f"SYM={sym}", f"STRIKE={base}", f"CR_MID={cr_mid}", f"CR_CE={cr_ce}", f"CR_PE={cr_pe}",
-        f"BEP_CE={bep_ce}", f"BEP_PE={bep_pe}", f"SP_O={sp_66[0]}", f"SP_H={sp_66[1]}", f"SP_L={sp_66[2]}", f"SP_C={sp_66[3]}",
-        f"SS_MID={ss_mid}", f"PE_C1={pe_c[0]}", f"PE_C2={pe_c[1]}", f"PE_C3={pe_c[2]}",
+        f"SYM={sym}", f"STRIKE={base}",
+        f"CR_MID={cr_mid}", f"CR_CE={cr_ce}", f"CR_PE={cr_pe}",
+        f"BEP_CE={bep_ce}", f"BEP_PE={bep_pe}",
+        f"SP_O={sp_o}", f"SP_H={sp_h}", f"SP_L={sp_l}", f"SP_C={sp_c}",
+        f"SS_MID={ss_mid}",
+        f"PE_C1={pe_c1}", f"PE_C2={pe_c2}", f"PE_C3={pe_c3}",
         f"PE_HI={round(float(ape['High']), 2)}", f"PE_LO={round(float(ape['Low']), 2)}",
-        f"CE_O={ce_66[0]}", f"CE_H={ce_66[1]}", f"CE_L={ce_66[2]}", f"CE_C={ce_66[3]}",
-        f"CE_C1={ce_c[0]}", f"CE_C2={ce_c[1]}", f"CE_C3={ce_c[2]}",
+        f"CE_O={ce_o}", f"CE_H={ce_h}", f"CE_L={ce_l}", f"CE_C={ce_c}",
+        f"CE_C1={ce_c1}", f"CE_C2={ce_c2}", f"CE_C3={ce_c3}",
+        f"CE_HI={round(float(ace['High']), 2)}", f"CE_LO={round(float(ace['Low']), 2)}",
+        f"PE_O={pe_o}", f"PE_H={pe_h}", f"PE_L={pe_l}", f"PE_C={pe_c}",
+    ])
+
+def build_coupled_pine_string(sym, base, ce_df, pe_df):
+    ce_sorted = ce_df.sort_values("Strike", ascending=False).to_dict("records")
+    pe_sorted = pe_df.sort_values("Strike", ascending=True).to_dict("records")
+    while len(ce_sorted) < 3:
+        ce_sorted.append({"Strike": 0, "Open": 0, "High": 0, "Low": 0, "Close": 0})
+    while len(pe_sorted) < 3:
+        pe_sorted.append({"Strike": 0, "Open": 0, "High": 0, "Low": 0, "Close": 0})
+    parts = [f"SYM={sym}", f"BASE={base}"]
+    for i, r in enumerate(ce_sorted[:3]):
+        parts.extend([f"CE{i}_S={int(r['Strike'])}", f"CE{i}_C={round(float(r['Close']), 2)}", f"CE{i}_H={round(float(r['High']), 2)}", f"CE{i}_L={round(float(r['Low']), 2)}"])
+    for i, r in enumerate(pe_sorted[:3]):
+        parts.extend([f"PE{i}_S={int(r['Strike'])}", f"PE{i}_C={round(float(r['Close']), 2)}", f"PE{i}_H={round(float(r['High']), 2)}", f"PE{i}_L={round(float(r['Low']), 2)}"])
+    return ",".join(parts)
