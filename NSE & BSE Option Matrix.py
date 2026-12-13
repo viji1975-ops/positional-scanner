@@ -3,10 +3,23 @@ from urllib.parse import urlparse, parse_qs
 import pandas as pd
 import streamlit as st
 from fyers_apiv3 import fyersModel
-from matrix_engine import FYERS_OK, first_item, load_bhavcopy, get_fyers_spot_candle, fetch_fyers_date, build_excel
+from matrix_engine import (
+    FYERS_OK, first_item, load_bhavcopy, get_fyers_spot_candle,
+    fetch_fyers_date, fetch_fyers_5min_candle, build_sqrt_66_table, build_excel
+)
 
 st.set_page_config(page_title="NSE & BSE Option Matrix", layout="wide")
 st.title("NSE & BSE EOD Option Matrix")
+
+def calc_fyers_expiry(seg_name, symbol_name, ref_date):
+    if seg_name == "F&O Stocks" or symbol_name in ["BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "BANKEX"]:
+        return ref_date.strftime("%y%b").upper()
+    target_wd = 3 if symbol_name == "SENSEX" else 1
+    exp_dt = ref_date + dt.timedelta(days=(target_wd - ref_date.weekday()) % 7)
+    if (exp_dt + dt.timedelta(days=7)).month != exp_dt.month:
+        return exp_dt.strftime("%y%b").upper()
+    m_codes = {1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6", 7: "7", 8: "8", 9: "9", 10: "O", 11: "N", 12: "D"}
+    return f"{exp_dt.strftime('%y')}{m_codes[exp_dt.month]}{exp_dt.strftime('%d')}"
 
 st.sidebar.header("1. Date, Instrument & Strike")
 s_date = st.sidebar.date_input("Select Trading Date", value=dt.date(2026, 12, 11))
@@ -29,8 +42,7 @@ step = int(st.sidebar.number_input("Strike Distance (Step)", value=100 if seg ==
 
 st.sidebar.divider()
 mode = st.sidebar.radio("2. Data Feed", ["Fyers API v3 (Auto by Date)", "EOD Bhavcopy CSV / ZIP"])
-spot, opt_df, exp_sel = None, None, ""
-
+spot, opt_df, exp_sel, cid, tok = None, None, "", cid_active, tok_active
 if mode == "Fyers API v3 (Auto by Date)":
     cid = st.sidebar.text_input("Fyers App ID (Client ID)", value=cid_active)
     st.session_state["saved_cid"] = cid
@@ -58,24 +70,10 @@ if mode == "Fyers API v3 (Auto by Date)":
                         st.error(f"Token Error: {resp}")
             except Exception as ex:
                 st.error(str(ex))
-
     tok = st.sidebar.text_input("Active Fyers Access Token", value=st.session_state.get("fyers_tok", ""), type="password")
     if tok:
         st.session_state["fyers_tok"] = tok
-    def calc_fyers_expiry(seg_name, symbol_name, ref_date):
-        if seg_name == "F&O Stocks" or symbol_name in ["BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "BANKEX"]:
-            return ref_date.strftime("%y%b").upper()
-        target_wd = 3 if symbol_name == "SENSEX" else 1
-        days_ahead = (target_wd - ref_date.weekday()) % 7
-        exp_dt = ref_date + dt.timedelta(days=days_ahead)
-        if (exp_dt + dt.timedelta(days=7)).month != exp_dt.month:
-            return exp_dt.strftime("%y%b").upper()
-        m_codes = {1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6", 7: "7", 8: "8", 9: "9", 10: "O", 11: "N", 12: "D"}
-        return f"{exp_dt.strftime('%y')}{m_codes[exp_dt.month]}{exp_dt.strftime('%d')}"
-
-    auto_exp = calc_fyers_expiry(seg, sym, s_date)
-    
-    exp_sel = st.sidebar.text_input("Fyers Expiry Code (e.g. 26D15 / 26DEC)", value=auto_exp, key=f"exp_{seg}_{sym}_{s_date}").upper().strip()
+    exp_sel = st.sidebar.text_input("Fyers Expiry Code (e.g. 26D15 / 26DEC)", value=calc_fyers_expiry(seg, sym, s_date), key=f"exp_{seg}_{sym}_{s_date}").upper().strip()
     if st.sidebar.button("Load Data for Selected Date", type="primary"):
         if not cid or not tok:
             st.error("Generate or paste Fyers Access Token first.")
@@ -116,7 +114,8 @@ if spot is not None and opt_df is not None and not opt_df.empty:
     if ce_df[ce_df["Strike"] == base].empty or pe_df[pe_df["Strike"] == base].empty:
         st.warning(f"Base Strike {base} not found for expiry {exp_sel}.")
     else:
-        ace, ape = first_item(ce_df[ce_df["Strike"] == base].to_dict("records")), first_item(pe_df[pe_df["Strike"] == base].to_dict("records"))
+        ace = first_item(ce_df[ce_df["Strike"] == base].to_dict("records"))
+        ape = first_item(pe_df[pe_df["Strike"] == base].to_dict("records"))
         st.divider()
         c1, c2, c3 = st.columns([1.0, 1.85, 1.35])
         with c1:
@@ -130,6 +129,35 @@ if spot is not None and opt_df is not None and not opt_df.empty:
         with c3:
             st.markdown("**Spot OHLC Midpoints**")
             st.dataframe(pd.DataFrame({"Row": ["Val 1", "Val 2", "Sum", "Mid"], "OH": [o, h, round(o+h, 2), round((o+h)/2, 2)], "OL": [o, l, round(o+l, 2), round((o+l)/2, 2)], "OC": [o, c, round(o+c, 2), round((o+c)/2, 2)], "HL": [h, l, round(h+l, 2), round((h+l)/2, 2)]}), use_container_width=True, hide_index=True)
-        st.download_button("Download Formatted Excel (.xlsx)", data=build_excel(sym, d_str, spot, ce_df, pe_df, base), file_name=f"{sym}_{base}_{d_str}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
+        c5_spot, c5_ce, c5_pe = None, None, None
+        if mode == "Fyers API v3 (Auto by Date)" and cid and tok:
+            st.divider()
+            st.subheader("5-Minute Candle Square-Root (66.66) Levels")
+            s_map = {"NIFTY": "NSE:NIFTY50-INDEX", "BANKNIFTY": "NSE:NIFTYBANK-INDEX", "FINNIFTY": "NSE:FINNIFTY-INDEX", "MIDCPNIFTY": "NSE:MIDCPNIFTY-INDEX"}
+            spot_tkr = "BSE:SENSEX-INDEX" if (exch == "BSE" or sym == "SENSEX") else s_map.get(sym, f"NSE:{sym}-EQ")
+            pfx = "BSE" if (exch == "BSE" or sym == "SENSEX") else "NSE"
+            c5_spot = fetch_fyers_5min_candle(cid, tok, spot_tkr, s_date, ["15:25"])
+            c5_ce = fetch_fyers_5min_candle(cid, tok, f"{pfx}:{sym}{exp_sel}{base}CE", s_date, ["15:40", "15:25"])
+            c5_pe = fetch_fyers_5min_candle(cid, tok, f"{pfx}:{sym}{exp_sel}{base}PE", s_date, ["15:40", "15:25"])
+            m1, m2, m3 = st.columns(3)
+            with m1:
+                st.markdown(f"**{sym} Spot ({c5_spot['Time'] if c5_spot else '15:25'} 5-Min)**")
+                if c5_spot:
+                    st.dataframe(build_sqrt_66_table(c5_spot), use_container_width=True, hide_index=True)
+                else:
+                    st.warning("15:25 5-min Spot candle not found.")
+            with m2:
+                st.markdown(f"**{base} CE ({c5_ce['Time'] if c5_ce else '15:40'} 5-Min)**")
+                if c5_ce:
+                    st.dataframe(build_sqrt_66_table(c5_ce), use_container_width=True, hide_index=True)
+                else:
+                    st.warning("15:40 / 15:25 5-min CE candle not found.")
+            with m3:
+                st.markdown(f"**{base} PE ({c5_pe['Time'] if c5_pe else '15:40'} 5-Min)**")
+                if c5_pe:
+                    st.dataframe(build_sqrt_66_table(c5_pe), use_container_width=True, hide_index=True)
+                else:
+                    st.warning("15:40 / 15:25 5-min PE candle not found.")
+        st.download_button("Download Formatted Excel (.xlsx)", data=build_excel(sym, d_str, spot, ce_df, pe_df, base, c5_spot, c5_ce, c5_pe), file_name=f"{sym}_{base}_{d_str}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
 else:
     st.info("Select Date, Index/Stock, and Base Strike in the sidebar to load data.")
