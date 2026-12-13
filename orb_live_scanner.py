@@ -229,6 +229,7 @@ buy_filter = st.sidebar.selectbox(
     ],
 )
 table_layout = st.sidebar.radio("Detailed Table Layout", ["Grouped: Spot → CE → PE (Strike-Wise)", "Single Combined Table"])
+color_hl = st.sidebar.toggle("Highlight High (Green) / Low (Red)", value=True)
 auto_ref = st.sidebar.toggle("Enable Live Auto-Refresh", value=False)
 ref_sec = st.sidebar.selectbox("Refresh Interval (Seconds)", [30, 60, 120], index=1)
 
@@ -264,6 +265,20 @@ def render_wrapped_orb_cards(df, title_label, strike_label):
                 st.success(f"**Broken ABOVE:** {', '.join(abv) if abv else 'None'}")
                 st.error(f"**Broken BELOW:** {', '.join(blw) if blw else 'None'}")
 
+def style_orb_table(sub_df, cols):
+    view_df = sub_df[cols].copy()
+    if not color_hl:
+        return view_df
+    num_cols = [c for c in ["Prev_Close", "LTP", "5m_H", "5m_L", "15m_H", "15m_L", "30m_H", "30m_L"] if c in view_df.columns]
+    hi_cols = [c for c in ["5m_H", "15m_H", "30m_H"] if c in view_df.columns]
+    lo_cols = [c for c in ["5m_L", "15m_L", "30m_L"] if c in view_df.columns]
+    styler = view_df.style.format({c: "{:.2f}" for c in num_cols})
+    if hi_cols:
+        styler = styler.set_properties(subset=hi_cols, **{"color": "#2ecc71", "font-weight": "bold"})
+    if lo_cols:
+        styler = styler.set_properties(subset=lo_cols, **{"color": "#ff4b4b", "font-weight": "bold"})
+    return styler
+
 def render_detailed_tables(df, cols_show):
     if table_layout == "Grouped: Spot → CE → PE (Strike-Wise)":
         sp_df = df[df["Type"] == "SPOT"]
@@ -271,15 +286,15 @@ def render_detailed_tables(df, cols_show):
         pe_df = df[df["Type"] == "PE"].sort_values(["Symbol", "Strike"])
         if not sp_df.empty:
             st.markdown("#### 1. Spot ORB Levels")
-            st.dataframe(sp_df[cols_show], use_container_width=True, hide_index=True)
+            st.dataframe(style_orb_table(sp_df, cols_show), use_container_width=True, hide_index=True)
         if not ce_df.empty:
             st.markdown("#### 2. Call (CE) Strikes — Strike-Wise ORB Levels")
-            st.dataframe(ce_df[cols_show], use_container_width=True, hide_index=True)
+            st.dataframe(style_orb_table(ce_df, cols_show), use_container_width=True, hide_index=True)
         if not pe_df.empty:
             st.markdown("#### 3. Put (PE) Strikes — Strike-Wise ORB Levels")
-            st.dataframe(pe_df[cols_show], use_container_width=True, hide_index=True)
+            st.dataframe(style_orb_table(pe_df, cols_show), use_container_width=True, hide_index=True)
     else:
-        st.dataframe(df[cols_show], use_container_width=True, hide_index=True)
+        st.dataframe(style_orb_table(df, cols_show), use_container_width=True, hide_index=True)
 
 cols_detail = [
     "Instrument", "Prev_Close", "Time", "LTP", "Signal",
