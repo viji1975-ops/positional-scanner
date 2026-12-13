@@ -1,4 +1,5 @@
 import io
+import math
 import zipfile
 import datetime as dt
 import pandas as pd
@@ -55,15 +56,10 @@ def get_fyers_spot_candle(cid, tok, exch, sym, t_date):
         if r.get("s") != "ok" or not r.get("candles"):
             return None
         cs = r["candles"]
-        ch = cs[-1]
-        for row in cs:
-            if dt.datetime.fromtimestamp(row[0], tz=dt.timezone(dt.timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d") == d_to:
-                ch = row
-                break
+        ch = next((row for row in cs if dt.datetime.fromtimestamp(row[0], tz=dt.timezone(dt.timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d") == d_to), cs[-1])
         return {"Open": float(ch[1]), "High": float(ch[2]), "Low": float(ch[3]), "Close": float(ch[4])}
     except Exception:
         return None
-
 def fetch_fyers_date(cid, tok, exch, sym, exp_code, t_date, base, step):
     sc = get_fyers_spot_candle(cid, tok, exch, sym, t_date)
     if not sc:
@@ -83,20 +79,45 @@ def fetch_fyers_date(cid, tok, exch, sym, exp_code, t_date, base, step):
                         ch, pc = row, (cs[i - 1][4] if i > 0 else row[1])
                         break
                 chg = round(float(ch[4]) - float(pc), 2)
-                pct = round((chg / float(pc)) * 100, 2) if pc else 0.0
-                rows.append({"Symbol": sym, "Expiry": exp_code, "OptionType": otype, "Strike": sv, "Open": float(ch[1]), "High": float(ch[2]), "Low": float(ch[3]), "Close": float(ch[4]), "PrevClose": float(pc), "LTP": float(ch[4]), "Change": chg, "PctChange": pct, "Volume": float(ch[5]), "Value": round((float(ch[4])*float(ch[5]))/1e5, 2)})
+                rows.append({"Symbol": sym, "Expiry": exp_code, "OptionType": otype, "Strike": sv, "Open": float(ch[1]), "High": float(ch[2]), "Low": float(ch[3]), "Close": float(ch[4]), "PrevClose": float(pc), "LTP": float(ch[4]), "Change": chg, "PctChange": round((chg / float(pc)) * 100, 2) if pc else 0.0, "Volume": float(ch[5]), "Value": round((float(ch[4])*float(ch[5]))/1e5, 2)})
     if not rows:
         raise ValueError(f"No option candles found for expiry {exp_code} around strike {base}.")
     return sc, pd.DataFrame(rows)
 
-def build_excel(sym, d_str, spot, ce_df, pe_df, base):
+def fetch_fyers_5min_candle(cid, tok, ticker, t_date, candidate_times):
+    if not FYERS_OK or not cid or not tok:
+        return None
+    try:
+        fyers = fyersModel.FyersModel(client_id=cid, token=tok, is_async=False, log_path="")
+        d_str = t_date.strftime("%Y-%m-%d")
+        r = fyers.history(data={"symbol": ticker, "resolution": "5", "date_format": "1", "range_from": d_str, "range_to": d_str, "cont_flag": "1"})
+        if r.get("s") != "ok" or not r.get("candles"):
+            return None
+        ist = dt.timezone(dt.timedelta(hours=5, minutes=30))
+        by_time = {}
+        for row in r["candles"]:
+            c_t = dt.datetime.fromtimestamp(row[0], tz=ist).strftime("%H:%M")
+            by_time[c_t] = {"Open": float(row[1]), "High": float(row[2]), "Low": float(row[3]), "Close": float(row[4]), "Time": c_t}
+        return next((by_time[t] for t in candidate_times if t in by_time), None)
+    except Exception:
+        return None
+
+def build_sqrt_66_table(candle_dict):
+    r_ohlc, r_sqrt, r_66, r_final = {"Metric": "OHLC"}, {"Metric": "Square Root"}, {"Metric": "66.66 (x0.6666)"}, {"Metric": "Derived Level"}
+    for col in ["Open", "High", "Low", "Close"]:
+        val = float(candle_dict[col])
+        sq = math.sqrt(val) if val > 0 else 0.0
+        f66 = sq * 0.6666
+        r_ohlc[col], r_sqrt[col], r_66[col], r_final[col] = round(val, 2), round(sq, 5), round(f66, 6), round((val - f66) if col == "Low" else (val + f66), 4)
+    return pd.DataFrame([r_ohlc, r_sqrt, r_66, r_final])
+
+def build_excel(sym, d_str, spot, ce_df, pe_df, base, c5_spot=None, c5_ce=None, c5_pe=None):
     wb = Workbook()
     ws = wb.active
     ws.title = f"{sym}_Matrix"
     bf, ct = Font(bold=True, size=10), Alignment(horizontal="center", vertical="center")
-    hf = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
-    gf = PatternFill(start_color="A9D08E", end_color="A9D08E", fill_type="solid")
-    bd = Border(left=Side(style="thin"), right=Side(style="thin"), top=Side(style="thin"), bottom=Side(style="thin"))
+    hf, gf = PatternFill("solid", fgColor="D9E1F2"), PatternFill("solid", fgColor="A9D08E")
+    bd = Border(left=Side("thin"), right=Side("thin"), top=Side("thin"), bottom=Side("thin"))
     ws["A1"], ws["C1"], ws["D1"] = sym, "DATE", d_str
     for i, h in enumerate(["Date", "Open", "High", "Low", "Close"], 1):
         ws.cell(3, i, h).font = bf
@@ -114,7 +135,8 @@ def build_excel(sym, d_str, spot, ce_df, pe_df, base):
             for ci, ck in enumerate(cols, 1):
                 c = ws.cell(sr + ro, ci, r.get(ck, 0))
                 c.border, c.alignment = bd, ct
-    ace, ape = first_item(ce_df[ce_df["Strike"] == base].to_dict("records")), first_item(pe_df[pe_df["Strike"] == base].to_dict("records"))
+    ace = first_item(ce_df[ce_df["Strike"] == base].to_dict("records"))
+    ape = first_item(pe_df[pe_df["Strike"] == base].to_dict("records"))
     ce_o, ce_h, ce_l, ce_c = float(ace["Open"]), float(ace["High"]), float(ace["Low"]), float(ace["Close"])
     pe_o, pe_h, pe_l, pe_c = float(ape["Open"]), float(ape["High"]), float(ape["Low"]), float(ape["Close"])
     ssum = round(ce_c + pe_c, 2)
@@ -138,6 +160,18 @@ def build_excel(sym, d_str, spot, ce_df, pe_df, base):
     ws.cell(24, 10, "RES").font = bf; ws.cell(24, 12, "SUP").font = bf
     for idx_r, (r_lbl, s_lbl, c_v, p_v) in enumerate([("O-R", "O-S", round(base+ce_o, 2), round(base-pe_o, 2)), ("H-R", "H-S", round(base+ce_h, 2), round(base-pe_h, 2)), ("L-R", "L-S", round(base+ce_l, 2), round(base-pe_l, 2)), ("C-R", "C-S", round(base+ce_c, 2), round(base-pe_c, 2))], 25):
         ws.cell(idx_r, 10, r_lbl).font = bf; ws.cell(idx_r, 11, c_v); ws.cell(idx_r, 12, s_lbl).font = bf; ws.cell(idx_r, 13, p_v)
+    for sc, title_txt, cd in [(1, f"{sym} SPOT ({c5_spot['Time'] if c5_spot else '15:25'})", c5_spot), (6, f"{base} CE ({c5_ce['Time'] if c5_ce else '15:40'})", c5_ce), (11, f"{base} PE ({c5_pe['Time'] if c5_pe else '15:40'})", c5_pe)]:
+        if cd:
+            ws.cell(36, sc, title_txt).font = bf
+            for ci, ht in enumerate(["Metric", "Open", "High", "Low", "Close"], sc):
+                cell = ws.cell(37, ci, ht)
+                cell.font, cell.fill, cell.border, cell.alignment = bf, hf, bd, ct
+            for ri, (_, rd) in enumerate(build_sqrt_66_table(cd).iterrows(), 38):
+                for ci, ck in enumerate(["Metric", "Open", "High", "Low", "Close"], sc):
+                    cell = ws.cell(ri, ci, rd[ck])
+                    cell.border, cell.alignment = bd, ct
+                    if ri in (38, 41):
+                        cell.font = bf
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
