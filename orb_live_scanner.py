@@ -465,6 +465,16 @@ if st.session_state.get("orb_active") or auto_ref:
 
                 if not all3_df.empty:
                     st.warning(f"**ACTIVE 3-ORB SIGNALS:** {', '.join(sorted(curr_set))}")
+                if st.session_state["alert_log"]:
+                    with st.expander(f"Live Breakout Alert Log ({len(st.session_state['alert_log'])} alerts recorded)", expanded=True):
+                        if st.button("Clear Alert Log"):
+                            st.session_state["alert_log"] = []
+                            st.rerun()
+                        st.code("\n".join(st.session_state["alert_log"][:25]), language="text")
+
+                st.divider()
+                st.subheader("Detailed Spot & Option ORB Levels")
+                render_detailed_tables(res_df, cols_detail)
 
                 if st.session_state["alert_log"]:
                     with st.expander(f"Live Breakout Alert Log ({len(st.session_state['alert_log'])} alerts recorded)", expanded=True):
