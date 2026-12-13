@@ -176,3 +176,50 @@ def build_excel(sym, d_str, spot, ce_df, pe_df, base, c5_spot=None, c5_ce=None, 
     wb.save(buf)
     return buf.getvalue()
 
+def build_pine_data_string(sym, base, ce_df, pe_df, c5_spot=None, c5_ce=None, c5_pe=None):
+    """Packs all Spot, CE, and PE derived levels into a single copy-pasteable Pine Script string."""
+    ace = first_item(ce_df[ce_df["Strike"] == base].to_dict("records"))
+    ape = first_item(pe_df[pe_df["Strike"] == base].to_dict("records"))
+    cc, pc = float(ace["Close"]), float(ape["Close"])
+    ss = round(cc + pc, 2)
+    ss_mid = round(ss / 2, 3)
+
+    # Spot chart levels (Image 2 & Image 3)
+    cr_ce = round(base + cc, 2)
+    cr_pe = round(base - pc, 2)
+    cr_mid = round((cr_ce + cr_pe) / 2, 2)
+    bep_ce = round(base + ss, 2)
+    bep_pe = round(base - ss, 2)
+
+    def get_derived_4(cd):
+        if not cd:
+            return [0.0, 0.0, 0.0, 0.0]
+        df66 = build_sqrt_66_table(cd)
+        lv = df66[df66["Item"] == "Level"].to_dict("records")[0]
+        return [round(float(lv["Open"]), 2), round(float(lv["High"]), 2), round(float(lv["Low"]), 2), round(float(lv["Close"]), 2)]
+
+    sp_66 = get_derived_4(c5_spot)
+    ce_66 = get_derived_4(c5_ce)
+    pe_66 = get_derived_4(c5_pe)
+
+    # All 3 PE closes (for CE chart) & All 3 CE closes (for PE chart)
+    pe_closes = [round(float(x), 2) for x in pe_df["Close"].tolist()]
+    ce_closes = [round(float(x), 2) for x in ce_df["Close"].tolist()]
+    while len(pe_closes) < 3: pe_closes.append(0.0)
+    while len(ce_closes) < 3: ce_closes.append(0.0)
+
+    parts = [
+        f"SYM={sym}", f"STRIKE={base}",
+        f"CR_MID={cr_mid}", f"CR_CE={cr_ce}", f"CR_PE={cr_pe}",
+        f"BEP_CE={bep_ce}", f"BEP_PE={bep_pe}",
+        f"SP_O={sp_66[0]}", f"SP_H={sp_66[1]}", f"SP_L={sp_66[2]}", f"SP_C={sp_66[3]}",
+        f"SS_MID={ss_mid}",
+        f"PE_C1={pe_closes[0]}", f"PE_C2={pe_closes[1]}", f"PE_C3={pe_closes[2]}",
+        f"PE_HI={round(float(ape['High']), 2)}", f"PE_LO={round(float(ape['Low']), 2)}",
+        f"CE_O={ce_66[0]}", f"CE_H={ce_66[1]}", f"CE_L={ce_66[2]}", f"CE_C={ce_66[3]}",
+        f"CE_C1={ce_closes[0]}", f"CE_C2={ce_closes[1]}", f"CE_C3={ce_closes[2]}",
+        f"CE_HI={round(float(ace['High']), 2)}", f"CE_LO={round(float(ace['Low']), 2)}",
+        f"PE_O={pe_66[0]}", f"PE_H={pe_66[1]}", f"PE_L={pe_66[2]}", f"PE_C={pe_66[3]}",
+    ]
+    return ",".join(parts)
+
