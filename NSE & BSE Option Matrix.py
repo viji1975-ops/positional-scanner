@@ -149,15 +149,24 @@ if spot is not None and opt_df is not None and not opt_df.empty:
                 c5_ce = fetch_fyers_5min_candle(cid, tok, f"{pfx}:{sym}{exp_sel}{base}CE", s_date, ["15:40", "15:25"])
                 c5_pe = fetch_fyers_5min_candle(cid, tok, f"{pfx}:{sym}{exp_sel}{base}PE", s_date, ["15:40", "15:25"])
                 m1, m2, m3 = st.columns(3)
-                with m1:
-                    st.markdown(f"**{sym} Spot ({c5_spot['Time'] if c5_spot else '15:25'} 5-Min)**")
-                    st.dataframe(build_sqrt_66_table(c5_spot), use_container_width=True, hide_index=True) if c5_spot else st.warning("15:25 5-min Spot candle not found.")
-                with m2:
-                    st.markdown(f"**{base} CE ({c5_ce['Time'] if c5_ce else '15:40'} 5-Min)**")
-                    st.dataframe(build_sqrt_66_table(c5_ce), use_container_width=True, hide_index=True) if c5_ce else st.warning("15:40 / 15:25 5-min CE candle not found.")
-                with m3:
-                    st.markdown(f"**{base} PE ({c5_pe['Time'] if c5_pe else '15:40'} 5-Min)**")
-                    st.dataframe(build_sqrt_66_table(c5_pe), use_container_width=True, hide_index=True) if c5_pe else st.warning("15:40 / 15:25 5-min PE candle not found.")
+            with m1:
+                st.markdown(f"**{sym} Spot ({c5_spot['Time'] if c5_spot else '15:25'} 5-Min)**")
+                if c5_spot:
+                    st.dataframe(build_sqrt_66_table(c5_spot), use_container_width=True, hide_index=True)
+                else:
+                    st.warning("15:25 5-min Spot candle not found.")
+            with m2:
+                st.markdown(f"**{base} CE ({c5_ce['Time'] if c5_ce else '15:40'} 5-Min)**")
+                if c5_ce:
+                    st.dataframe(build_sqrt_66_table(c5_ce), use_container_width=True, hide_index=True)
+                else:
+                    st.warning("15:40 / 15:25 5-min CE candle not found.")
+            with m3:
+                st.markdown(f"**{base} PE ({c5_pe['Time'] if c5_pe else '15:40'} 5-Min)**")
+                if c5_pe:
+                    st.dataframe(build_sqrt_66_table(c5_pe), use_container_width=True, hide_index=True)
+                else:
+                    st.warning("15:40 / 15:25 5-min PE candle not found.")
             st.divider()
             st.subheader("TradingView Multi-Chart Pine Script Export (Spot + CE + PE)")
             st.code(build_pine_data_string(sym, base, ce_df, pe_df, c5_spot, c5_ce, c5_pe), language="text")
