@@ -5,11 +5,12 @@ import streamlit as st
 from fyers_apiv3 import fyersModel
 from matrix_engine import (
     FYERS_OK, first_item, load_bhavcopy, get_fyers_spot_candle,
-    fetch_fyers_date, fetch_fyers_5min_candle, build_sqrt_66_table, build_excel, build_pine_data_string
+    fetch_fyers_date, fetch_fyers_5min_candle, build_sqrt_66_table,
+    build_excel, build_pine_data_string, build_coupled_pine_string
 )
 
 st.set_page_config(page_title="NSE & BSE Option Matrix", layout="wide")
-st.title("NSE & BSE EOD Option Matrix")
+st.title("NSE & BSE Option Matrix & Coupled Plotter")
 
 def calc_fyers_expiry(seg_name, symbol_name, ref_date):
     if seg_name == "F&O Stocks" or symbol_name in ["BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "BANKEX"]:
@@ -26,10 +27,14 @@ s_date = st.sidebar.date_input("Select Trading Date", value=dt.date(2026, 12, 11
 d_str = s_date.strftime("%d-%b-%y")
 exch = st.sidebar.selectbox("Exchange", ["NSE", "BSE"])
 seg = st.sidebar.radio("Segment", ["Indices", "F&O Stocks"], horizontal=True)
+
 if seg == "Indices":
-    sym = st.sidebar.selectbox("Select Index", ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"] if exch == "NSE" else ["SENSEX", "BANKEX"])
+    idx_opts = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"] if exch == "NSE" else ["SENSEX", "BANKEX"]
+    sym = st.sidebar.selectbox("Select Index", idx_opts)
 else:
-    sym = st.sidebar.text_input("F&O Stock Symbol (e.g., RELIANCE, HDFCBANK)", value="RELIANCE").upper().strip()
+    top_stocks = ["MARUTI", "DIXON", "ULTRACEMCO", "RELIANCE", "HDFCBANK", "Other (Type Manually)"]
+    pick_s = st.sidebar.selectbox("Select F&O Stock", top_stocks)
+    sym = st.sidebar.text_input("Enter Stock Symbol", value="ICICIBANK").upper().strip() if pick_s == "Other (Type Manually)" else pick_s
 
 cid_active = st.session_state.get("saved_cid", "D2B1MP5NVR-100")
 tok_active = st.session_state.get("fyers_tok", "")
@@ -37,8 +42,8 @@ sc_prev = get_fyers_spot_candle(cid_active, tok_active, exch, sym, s_date)
 if sc_prev:
     st.sidebar.info(f"**{sym} Close ({d_str}):** `{sc_prev['Close']:,.2f}`")
 
-base = int(st.sidebar.number_input("Base Strike (Manual)", value=25900, step=5))
-step = int(st.sidebar.number_input("Strike Distance (Step)", value=100 if seg == "Indices" else 20, step=5))
+base = int(st.sidebar.number_input("Base Strike (Manual)", value=25700, step=5))
+step = int(st.sidebar.number_input("Strike Distance (Step)", value=100, step=5))
 
 st.sidebar.divider()
 mode = st.sidebar.radio("2. Data Feed", ["Fyers API v3 (Auto by Date)", "EOD Bhavcopy CSV / ZIP"])
@@ -101,68 +106,91 @@ else:
 
 if spot is not None and opt_df is not None and not opt_df.empty:
     o, h, l, c = spot["Open"], spot["High"], spot["Low"], spot["Close"]
-    st.subheader(f"{sym} | DATE: {d_str} | BASE STRIKE: {base} (Step: {step})")
-    st.dataframe(pd.DataFrame([{"Date": d_str, "Open": o, "High": h, "Low": l, "Close": c, "Base Strike": base, "Step": step}]), use_container_width=True, hide_index=True)
     edf = opt_df[opt_df["Expiry"] == exp_sel].copy()
     ce_df = edf[(edf["OptionType"] == "CE") & (edf["Strike"].isin([base - 2*step, base - step, base]))].sort_values("Strike")
     pe_df = edf[(edf["OptionType"] == "PE") & (edf["Strike"].isin([base, base + step, base + 2*step]))].sort_values("Strike")
-    dcols = [col for col in ["Expiry", "OptionType", "Strike", "Open", "High", "Low", "Close", "PrevClose", "LTP", "Change", "PctChange", "Volume", "Value"] if col in ce_df.columns]
-    st.markdown("#### Call Option Chain")
-    st.dataframe(ce_df[dcols], use_container_width=True, hide_index=True)
-    st.markdown("#### Put Option Chain")
-    st.dataframe(pe_df[dcols], use_container_width=True, hide_index=True)
-    if ce_df[ce_df["Strike"] == base].empty or pe_df[pe_df["Strike"] == base].empty:
-        st.warning(f"Base Strike {base} not found for expiry {exp_sel}.")
-    else:
-        ace = first_item(ce_df[ce_df["Strike"] == base].to_dict("records"))
-        ape = first_item(pe_df[pe_df["Strike"] == base].to_dict("records"))
-        st.divider()
-        c1, c2, c3 = st.columns([1.0, 1.85, 1.35])
-        with c1:
-            st.markdown(f"**{base} CE & PE H/L Midpoints**")
-            st.dataframe(pd.DataFrame({"Metric": ["HIGH", "LOW", "SUM", "MID"], f"{base} CE": [ace["High"], ace["Low"], round(ace["High"]+ace["Low"], 2), round((ace["High"]+ace["Low"])/2, 3)], f"{base} PE": [ape["High"], ape["Low"], round(ape["High"]+ape["Low"], 2), round((ape["High"]+ape["Low"])/2, 3)]}), use_container_width=True, hide_index=True)
-        with c2:
-            st.markdown("**Straddle Close & BEP**")
-            cc, pc = ace["Close"], ape["Close"]
-            ss = round(cc + pc, 2)
-            st.dataframe(pd.DataFrame([{"Type": "Straddle Sum", "CE": cc, "PE": pc, "Sum": ss, "Mid": round(ss/2, 3)}, {"Type": "Close Range", "CE": round(base+cc, 2), "PE": round(base-pc, 2), "Sum": round(2*base+cc-pc, 2), "Mid": round(base+(cc-pc)/2, 2)}, {"Type": "Straddle BEP", "CE": round(base+ss, 2), "PE": round(base-ss, 2), "Sum": 2*base, "Mid": float(base)}]), use_container_width=True, hide_index=True)
-        with c3:
-            st.markdown("**Spot OHLC Midpoints**")
-            st.dataframe(pd.DataFrame({"Row": ["Val 1", "Val 2", "Sum", "Mid"], "OH": [o, h, round(o+h, 2), round((o+h)/2, 2)], "OL": [o, l, round(o+l, 2), round((o+l)/2, 2)], "OC": [o, c, round(o+c, 2), round((o+c)/2, 2)], "HL": [h, l, round(h+l, 2), round((h+l)/2, 2)]}), use_container_width=True, hide_index=True)
-        c5_spot, c5_ce, c5_pe = None, None, None
-        if mode == "Fyers API v3 (Auto by Date)" and cid and tok:
+
+    tab1, tab2 = st.tabs(["1. EOD Option Matrix & 66.66 Levels", "2. Multi-Strike Coupled Option Plotter"])
+
+    with tab1:
+        st.subheader(f"{sym} | DATE: {d_str} | BASE STRIKE: {base} (Step: {step})")
+        st.dataframe(pd.DataFrame([{"Date": d_str, "Open": o, "High": h, "Low": l, "Close": c, "Base Strike": base, "Step": step}]), use_container_width=True, hide_index=True)
+        dcols = [col for col in ["Expiry", "OptionType", "Strike", "Open", "High", "Low", "Close", "PrevClose", "LTP", "Change", "PctChange", "Volume", "Value"] if col in ce_df.columns]
+        st.markdown("#### Call Option Chain")
+        st.dataframe(ce_df[dcols], use_container_width=True, hide_index=True)
+        st.markdown("#### Put Option Chain")
+        st.dataframe(pe_df[dcols], use_container_width=True, hide_index=True)
+        if ce_df[ce_df["Strike"] == base].empty or pe_df[pe_df["Strike"] == base].empty:
+            st.warning(f"Base Strike {base} not found for expiry {exp_sel}.")
+        else:
+            ace = first_item(ce_df[ce_df["Strike"] == base].to_dict("records"))
+            ape = first_item(pe_df[pe_df["Strike"] == base].to_dict("records"))
             st.divider()
-            st.subheader("5-Minute Candle Square-Root (66.66) Levels")
-            s_map = {"NIFTY": "NSE:NIFTY50-INDEX", "BANKNIFTY": "NSE:NIFTYBANK-INDEX", "FINNIFTY": "NSE:FINNIFTY-INDEX", "MIDCPNIFTY": "NSE:MIDCPNIFTY-INDEX"}
-            spot_tkr = "BSE:SENSEX-INDEX" if (exch == "BSE" or sym == "SENSEX") else s_map.get(sym, f"NSE:{sym}-EQ")
-            pfx = "BSE" if (exch == "BSE" or sym == "SENSEX") else "NSE"
-            c5_spot = fetch_fyers_5min_candle(cid, tok, spot_tkr, s_date, ["15:25"])
-            c5_ce = fetch_fyers_5min_candle(cid, tok, f"{pfx}:{sym}{exp_sel}{base}CE", s_date, ["15:40", "15:25"])
-            c5_pe = fetch_fyers_5min_candle(cid, tok, f"{pfx}:{sym}{exp_sel}{base}PE", s_date, ["15:40", "15:25"])
-            m1, m2, m3 = st.columns(3)
-            with m1:
-                st.markdown(f"**{sym} Spot ({c5_spot['Time'] if c5_spot else '15:25'} 5-Min)**")
-                if c5_spot:
-                    st.dataframe(build_sqrt_66_table(c5_spot), use_container_width=True, hide_index=True)
-                else:
-                    st.warning("15:25 5-min Spot candle not found.")
-            with m2:
-                st.markdown(f"**{base} CE ({c5_ce['Time'] if c5_ce else '15:40'} 5-Min)**")
-                if c5_ce:
-                    st.dataframe(build_sqrt_66_table(c5_ce), use_container_width=True, hide_index=True)
-                else:
-                    st.warning("15:40 / 15:25 5-min CE candle not found.")
-            with m3:
-                st.markdown(f"**{base} PE ({c5_pe['Time'] if c5_pe else '15:40'} 5-Min)**")
-                if c5_pe:
-                    st.dataframe(build_sqrt_66_table(c5_pe), use_container_width=True, hide_index=True)
-                else:
-                    st.warning("15:40 / 15:25 5-min PE candle not found.")
-        st.divider()
-        st.subheader("TradingView Multi-Chart Pine Script Export (Spot + CE + PE)")
-        pine_str = build_pine_data_string(sym, base, ce_df, pe_df, c5_spot, c5_ce, c5_pe)
-        st.caption("Click the Copy icon on the right and paste into your TradingView Indicator Settings:")
-        st.code(pine_str, language="text")
-        st.download_button("Download Formatted Excel (.xlsx)", data=build_excel(sym, d_str, spot, ce_df, pe_df, base, c5_spot, c5_ce, c5_pe), file_name=f"{sym}_{base}_{d_str}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
+            c1, c2, c3 = st.columns([1.0, 1.85, 1.35])
+            with c1:
+                st.markdown(f"**{base} CE & PE H/L Midpoints**")
+                st.dataframe(pd.DataFrame({"Metric": ["HIGH", "LOW", "SUM", "MID"], f"{base} CE": [ace["High"], ace["Low"], round(ace["High"]+ace["Low"], 2), round((ace["High"]+ace["Low"])/2, 3)], f"{base} PE": [ape["High"], ape["Low"], round(ape["High"]+ape["Low"], 2), round((ape["High"]+ape["Low"])/2, 3)]}), use_container_width=True, hide_index=True)
+            with c2:
+                st.markdown("**Straddle Close & BEP**")
+                cc, pc = ace["Close"], ape["Close"]
+                ss = round(cc + pc, 2)
+                st.dataframe(pd.DataFrame([{"Type": "Straddle Sum", "CE": cc, "PE": pc, "Sum": ss, "Mid": round(ss/2, 3)}, {"Type": "Close Range", "CE": round(base+cc, 2), "PE": round(base-pc, 2), "Sum": round(2*base+cc-pc, 2), "Mid": round(base+(cc-pc)/2, 2)}, {"Type": "Straddle BEP", "CE": round(base+ss, 2), "PE": round(base-ss, 2), "Sum": 2*base, "Mid": float(base)}]), use_container_width=True, hide_index=True)
+            with c3:
+                st.markdown("**Spot OHLC Midpoints**")
+                st.dataframe(pd.DataFrame({"Row": ["Val 1", "Val 2", "Sum", "Mid"], "OH": [o, h, round(o+h, 2), round((o+h)/2, 2)], "OL": [o, l, round(o+l, 2), round((o+l)/2, 2)], "OC": [o, c, round(o+c, 2), round((o+c)/2, 2)], "HL": [h, l, round(h+l, 2), round((h+l)/2, 2)]}), use_container_width=True, hide_index=True)
+            c5_spot, c5_ce, c5_pe = None, None, None
+            if mode == "Fyers API v3 (Auto by Date)" and cid and tok:
+                st.divider()
+                st.subheader("5-Minute Candle Square-Root (66.66) Levels")
+                s_map = {"NIFTY": "NSE:NIFTY50-INDEX", "BANKNIFTY": "NSE:NIFTYBANK-INDEX", "FINNIFTY": "NSE:FINNIFTY-INDEX", "MIDCPNIFTY": "NSE:MIDCPNIFTY-INDEX"}
+                spot_tkr = "BSE:SENSEX-INDEX" if (exch == "BSE" or sym == "SENSEX") else s_map.get(sym, f"NSE:{sym}-EQ")
+                pfx = "BSE" if (exch == "BSE" or sym == "SENSEX") else "NSE"
+                c5_spot = fetch_fyers_5min_candle(cid, tok, spot_tkr, s_date, ["15:25"])
+                c5_ce = fetch_fyers_5min_candle(cid, tok, f"{pfx}:{sym}{exp_sel}{base}CE", s_date, ["15:40", "15:25"])
+                c5_pe = fetch_fyers_5min_candle(cid, tok, f"{pfx}:{sym}{exp_sel}{base}PE", s_date, ["15:40", "15:25"])
+                m1, m2, m3 = st.columns(3)
+                with m1:
+                    st.markdown(f"**{sym} Spot ({c5_spot['Time'] if c5_spot else '15:25'} 5-Min)**")
+                    st.dataframe(build_sqrt_66_table(c5_spot), use_container_width=True, hide_index=True) if c5_spot else st.warning("15:25 5-min Spot candle not found.")
+                with m2:
+                    st.markdown(f"**{base} CE ({c5_ce['Time'] if c5_ce else '15:40'} 5-Min)**")
+                    st.dataframe(build_sqrt_66_table(c5_ce), use_container_width=True, hide_index=True) if c5_ce else st.warning("15:40 / 15:25 5-min CE candle not found.")
+                with m3:
+                    st.markdown(f"**{base} PE ({c5_pe['Time'] if c5_pe else '15:40'} 5-Min)**")
+                    st.dataframe(build_sqrt_66_table(c5_pe), use_container_width=True, hide_index=True) if c5_pe else st.warning("15:40 / 15:25 5-min PE candle not found.")
+            st.divider()
+            st.subheader("TradingView Multi-Chart Pine Script Export (Spot + CE + PE)")
+            st.code(build_pine_data_string(sym, base, ce_df, pe_df, c5_spot, c5_ce, c5_pe), language="text")
+            st.download_button("Download Formatted Excel (.xlsx)", data=build_excel(sym, d_str, spot, ce_df, pe_df, base, c5_spot, c5_ce, c5_pe), file_name=f"{sym}_{base}_{d_str}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
+
+    with tab2:
+        st.subheader(f"{sym} Multi-Strike Coupled Levels (Base: {base}, Step: {step})")
+        if ce_df[ce_df["Strike"] == base].empty or pe_df[pe_df["Strike"] == base].empty:
+            st.warning(f"Base Strike {base} not found for expiry {exp_sel}.")
+        else:
+            ace = first_item(ce_df[ce_df["Strike"] == base].to_dict("records"))
+            ape = first_item(pe_df[pe_df["Strike"] == base].to_dict("records"))
+            pe_3 = pe_df.sort_values("Strike", ascending=True).to_dict("records")
+            ce_3 = ce_df.sort_values("Strike", ascending=False).to_dict("records")
+
+            col_a, col_b = st.columns(2)
+            with col_a:
+                st.markdown(f"#### For `{base} CE` Chart (Base CE + 3 Coupled PE Strikes)")
+                ce_view = [{"Leg": f"Base {base} CE", "Close": ace["Close"], "High": ace["High"], "Low": ace["Low"]}]
+                for idx_p, pr in enumerate(pe_3, 1):
+                    ce_view.append({"Leg": f"Coupled PE {idx_p} ({int(pr['Strike'])} PE)", "Close": pr["Close"], "High": pr["High"], "Low": pr["Low"]})
+                st.dataframe(pd.DataFrame(ce_view), use_container_width=True, hide_index=True)
+
+            with col_b:
+                st.markdown(f"#### For `{base} PE` Chart (Base PE + 3 Coupled CE Strikes)")
+                pe_view = [{"Leg": f"Base {base} PE", "Close": ape["Close"], "High": ape["High"], "Low": ape["Low"]}]
+                for idx_c, cr in enumerate(ce_3, 1):
+                    pe_view.append({"Leg": f"Coupled CE {idx_c} ({int(cr['Strike'])} CE)", "Close": cr["Close"], "High": cr["High"], "Low": cr["Low"]})
+                st.dataframe(pd.DataFrame(pe_view), use_container_width=True, hide_index=True)
+
+            st.divider()
+            st.subheader("TradingView Coupled Multi-Strike Data String (09:15 - 15:40)")
+            st.caption("Copy this string and paste it into the 'Coupled Multi-Strike Plotter' indicator on TradingView:")
+            st.code(build_coupled_pine_string(sym, base, ce_df, pe_df), language="text")
 else:
     st.info("Select Date, Index/Stock, and Base Strike in the sidebar to load data.")
