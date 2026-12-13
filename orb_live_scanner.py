@@ -169,13 +169,70 @@ if scan_mode == "Single Index / Stock":
     exp_code = st.sidebar.text_input("Fyers Expiry Code", value=calc_fyers_expiry(seg, sym, scan_date)).upper().strip()
 
 st.sidebar.divider()
-st.sidebar.header("3. Live Auto-Refresh")
+st.sidebar.header("3. Filters, Alerts & Auto-Refresh")
+buy_filter = st.sidebar.selectbox(
+    "Summary Filter",
+    [
+        "All Breakouts (Spot + CE + PE)",
+        "Option Buying Only (CE ABOVE & PE ABOVE)",
+        "Directional Pair (CE ABOVE / PE BELOW)",
+    ],
+)
+table_layout = st.sidebar.radio("Detailed Table Layout", ["Grouped: Spot → CE → PE (Strike-Wise)", "Single Combined Table"])
 auto_ref = st.sidebar.toggle("Enable Live Auto-Refresh", value=False)
 ref_sec = st.sidebar.selectbox("Refresh Interval (Seconds)", [30, 60, 120], index=1)
 
 btn_label = "Scan All 7 Indices Now" if scan_mode == "All 7 Indices (5 NSE + 2 BSE)" else "Scan Live ORB Now"
 if st.sidebar.button(btn_label, type="primary"):
     st.session_state["orb_active"] = True
+
+def filter_summary_df(df):
+    if buy_filter == "Option Buying Only (CE ABOVE & PE ABOVE)":
+        return df[df["Type"].isin(["CE", "PE"])].copy()
+    if buy_filter == "Directional Pair (CE ABOVE / PE BELOW)":
+        return df[(df["Type"] == "SPOT") | (df["Type"] == "CE") | (df["Type"] == "PE")].copy()
+    return df
+
+def render_wrapped_orb_cards(df, title_label, strike_label):
+    """Renders 5m, 15m, and 30m ORB breakouts in 3 full-width wrapped columns with zero horizontal clipping."""
+    f_df = filter_summary_df(df)
+    c5, c15, c30 = st.columns(3)
+    for col_box, tf_name, st_col in [(c5, "5 min ORB", "5m_Status"), (c15, "15 min ORB", "15m_Status"), (c30, "30 min ORB", "30m_Status")]:
+        with col_box:
+            st.markdown(f"#### {tf_name}")
+            st.caption(f"Index/Stock: **{title_label}** | Center Strike: **{strike_label}**")
+            if buy_filter == "Option Buying Only (CE ABOVE & PE ABOVE)":
+                ce_up = f_df[(f_df["Type"] == "CE") & (f_df[st_col] == "ABOVE")]["Instrument"].tolist()
+                pe_up = f_df[(f_df["Type"] == "PE") & (f_df[st_col] == "ABOVE")]["Instrument"].tolist()
+                st.success(f"**CE Buy (ABOVE):** {', '.join(ce_up) if ce_up else 'None'}")
+                st.info(f"**PE Buy (ABOVE):** {', '.join(pe_up) if pe_up else 'None'}")
+            elif buy_filter == "Directional Pair (CE ABOVE / PE BELOW)":
+                bull_list = f_df[((f_df["Type"].isin(["SPOT", "CE"])) & (f_df[st_col] == "ABOVE"))]["Instrument"].tolist()
+                bear_list = f_df[(f_df["Type"] == "PE") & (f_df[st_col] == "BELOW")]["Instrument"].tolist()
+                st.success(f"**Bullish (Spot/CE ABOVE):** {', '.join(bull_list) if bull_list else 'None'}")
+                st.error(f"**Bearish (PE BELOW):** {', '.join(bear_list) if bear_list else 'None'}")
+            else:
+                abv = f_df[f_df[st_col] == "ABOVE"]["Instrument"].tolist()
+                blw = f_df[f_df[st_col] == "BELOW"]["Instrument"].tolist()
+                st.success(f"**Broken ABOVE:** {', '.join(abv) if abv else 'None'}")
+                st.error(f"**Broken BELOW:** {', '.join(blw) if blw else 'None'}")
+
+def render_detailed_tables(df, cols_show):
+    if table_layout == "Grouped: Spot → CE → PE (Strike-Wise)":
+        sp_df = df[df["Type"] == "SPOT"]
+        ce_df = df[df["Type"] == "CE"].sort_values(["Symbol", "Strike"])
+        pe_df = df[df["Type"] == "PE"].sort_values(["Symbol", "Strike"])
+        if not sp_df.empty:
+            st.markdown("#### 1. Spot ORB Levels")
+            st.dataframe(sp_df[cols_show], use_container_width=True, hide_index=True)
+        if not ce_df.empty:
+            st.markdown("#### 2. Call (CE) Strikes — Strike-Wise ORB Levels")
+            st.dataframe(ce_df[cols_show], use_container_width=True, hide_index=True)
+        if not pe_df.empty:
+            st.markdown("#### 3. Put (PE) Strikes — Strike-Wise ORB Levels")
+            st.dataframe(pe_df[cols_show], use_container_width=True, hide_index=True)
+    else:
+        st.dataframe(df[cols_show], use_container_width=True, hide_index=True)
 
 if st.session_state.get("orb_active") or auto_ref:
     if not FYERS_OK or not cid or not tok:
@@ -193,33 +250,24 @@ if st.session_state.get("orb_active") or auto_ref:
                 res_df = pd.DataFrame(rows)
                 st.caption(f"Last Updated: **{ist_now}** | Latest Candle: **{res_df['Time'].iloc[0]}**")
                 st.subheader(f"ORB Breakout Summary — {sym} (Center Strike: {base_strike})")
+                render_wrapped_orb_cards(res_df, sym, base_strike)
 
-                summary_grid = pd.DataFrame([
-                    {"Row": "Index / Stock Name", "5 min ORB": sym, "15 min ORB": sym, "30 min ORB": sym},
-                    {"Row": "Center Strike", "5 min ORB": str(base_strike), "15 min ORB": str(base_strike), "30 min ORB": str(base_strike)},
-                    {
-                        "Row": "Broken ABOVE (Bullish)",
-                        "5 min ORB": ", ".join(res_df[res_df["5m_Status"] == "ABOVE"]["Instrument"].tolist()) or "None",
-                        "15 min ORB": ", ".join(res_df[res_df["15m_Status"] == "ABOVE"]["Instrument"].tolist()) or "None",
-                        "30 min ORB": ", ".join(res_df[res_df["30m_Status"] == "ABOVE"]["Instrument"].tolist()) or "None",
-                    },
-                    {
-                        "Row": "Broken BELOW (Bearish)",
-                        "5 min ORB": ", ".join(res_df[res_df["5m_Status"] == "BELOW"]["Instrument"].tolist()) or "None",
-                        "15 min ORB": ", ".join(res_df[res_df["15m_Status"] == "BELOW"]["Instrument"].tolist()) or "None",
-                        "30 min ORB": ", ".join(res_df[res_df["30m_Status"] == "BELOW"]["Instrument"].tolist()) or "None",
-                    },
-                ])
-                st.dataframe(summary_grid, use_container_width=True, hide_index=True)
+                # Live Visual Alert Banner for All 3 ORBs Broken (and Toast on New Breakouts)
+                all3_df = res_df[res_df["Signal"] != "-"]
+                curr_set = set((all3_df["Instrument"] + " (" + all3_df["Signal"] + ")").tolist())
+                prev_set = st.session_state.get("prev_all3", set())
+                new_hits = curr_set - prev_set
+                if new_hits and prev_set:
+                    st.toast(f"NEW 3-ORB BREAKOUT: {', '.join(sorted(new_hits))}", icon="🚨")
+                st.session_state["prev_all3"] = curr_set
 
-                all3 = res_df[res_df["Signal"] != "-"]
-                if not all3.empty:
-                    st.success(f"**All 3 ORBs (5m + 15m + 30m) Broken:** {', '.join(all3['Instrument'] + ' (' + all3['Signal'] + ')')}")
+                if not all3_df.empty:
+                    st.warning(f"**LIVE ALERT — All 3 ORBs (5m + 15m + 30m) Broken:** {', '.join(sorted(curr_set))}")
 
                 st.divider()
                 st.subheader("Detailed Spot & Option ORB Levels")
                 cols_show = ["Instrument", "Time", "LTP", "Signal", "5m_Status", "5m_H", "5m_L", "15m_Status", "15m_H", "15m_L", "30m_Status", "30m_H", "30m_L"]
-                st.dataframe(res_df[cols_show], use_container_width=True, hide_index=True)
+                render_detailed_tables(res_df, cols_show)
         else:
             all_rows, matrix_rows = [], []
             with st.spinner(f"Scanning All 7 Indices (5 NSE + 2 BSE) at {ist_now}..."):
@@ -231,15 +279,15 @@ if st.session_state.get("orb_active") or auto_ref:
                     i_exp = calc_fyers_expiry("Indices", i_sym, scan_date)
                     i_rows = scan_single_instrument(fyers, i_exch, i_sym, i_exp, scan_date, atm_k, i_step, num_strikes)
                     all_rows.extend(i_rows)
-                    idf = pd.DataFrame(i_rows)
+                    idf = filter_summary_df(pd.DataFrame(i_rows))
                     matrix_rows.append({
                         "Exchange": i_exch,
-                        "Index Name": i_sym,
-                        "ATM Strike": atm_k,
+                        "Index": i_sym,
+                        "ATM": atm_k,
                         "Spot LTP": sp_chk["LTP"],
-                        "5 min ORB (ABOVE)": ", ".join(idf[idf["5m_Status"] == "ABOVE"]["Instrument"].tolist()) or "-",
-                        "15 min ORB (ABOVE)": ", ".join(idf[idf["15m_Status"] == "ABOVE"]["Instrument"].tolist()) or "-",
-                        "30 min ORB (ABOVE)": ", ".join(idf[idf["30m_Status"] == "ABOVE"]["Instrument"].tolist()) or "-",
+                        "5m ABOVE": ", ".join(idf[idf["5m_Status"] == "ABOVE"]["Instrument"].tolist()) or "-",
+                        "15m ABOVE": ", ".join(idf[idf["15m_Status"] == "ABOVE"]["Instrument"].tolist()) or "-",
+                        "30m ABOVE": ", ".join(idf[idf["30m_Status"] == "ABOVE"]["Instrument"].tolist()) or "-",
                         "All 3 ORB Signal": ", ".join(idf[idf["Signal"] != "-"]["Instrument"].tolist()) or "-",
                     })
 
@@ -252,12 +300,12 @@ if st.session_state.get("orb_active") or auto_ref:
 
                 full_df = pd.DataFrame(all_rows)
                 st.divider()
-                st.subheader("All Scanned Spot & Option Strikes Breakdown")
+                st.subheader("Detailed Spot & Option ORB Levels (Strike-Wise)")
                 cols_show = ["Symbol", "Instrument", "Time", "LTP", "Signal", "5m_Status", "5m_H", "5m_L", "15m_Status", "15m_H", "15m_L", "30m_Status", "30m_H", "30m_L"]
-                st.dataframe(full_df[cols_show], use_container_width=True, hide_index=True)
+                render_detailed_tables(full_df, cols_show)
 
         if auto_ref:
             time.sleep(ref_sec)
             st.rerun()
 else:
-    st.info("Choose **Single Index / Stock** or **All 7 Indices (5 NSE + 2 BSE)** in the sidebar, apply your Fyers Token, and click **Scan** (or turn on **Enable Live Auto-Refresh**).")
+    st.info("Choose **Single Index / Stock** or **All 7 Indices (5 NSE + 2 BSE)** in the sidebar, apply your Fyers Token, and click **Scan**.")
