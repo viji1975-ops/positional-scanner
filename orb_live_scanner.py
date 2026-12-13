@@ -77,6 +77,21 @@ def analyze_orb_5m(fyers, ticker, scan_date):
     })
     if r.get("s") != "ok" or not r.get("candles"):
         return None
+
+    # Fetch Previous Trading Day's Close for this exact Spot or Option ticker
+    prev_close = 0.0
+    try:
+        d_prev_to = (scan_date - dt.timedelta(days=1)).strftime("%Y-%m-%d")
+        d_prev_from = (scan_date - dt.timedelta(days=10)).strftime("%Y-%m-%d")
+        rd = fyers.history(data={
+            "symbol": ticker, "resolution": "D", "date_format": "1",
+            "range_from": d_prev_from, "range_to": d_prev_to, "cont_flag": "1"
+        })
+        if rd.get("s") == "ok" and rd.get("candles"):
+            prev_close = round(float(rd["candles"][-1][4]), 2)
+    except Exception:
+        prev_close = 0.0
+
     ist = dt.timezone(dt.timedelta(hours=5, minutes=30))
     bars = []
     for row in r["candles"]:
@@ -102,7 +117,6 @@ def analyze_orb_5m(fyers, ticker, scan_date):
     def check_status_and_cross(price, hi, lo, min_bars):
         if len(bars) <= min_bars or hi is None:
             return "FORMING", "-"
-        # Find exact timestamp when price first crossed above ORB High or below ORB Low
         first_up, first_dn = None, None
         for b in bars[min_bars:]:
             if first_up is None and (b["high"] > hi or b["close"] > hi):
@@ -126,7 +140,7 @@ def analyze_orb_5m(fyers, ticker, scan_date):
     signal = "ALL 3 ORB UP" if all_up else ("ALL 3 ORB DOWN" if all_dn else "-")
 
     return {
-        "Time": last_bar["time"], "LTP": round(ltp, 2), "Signal": signal,
+        "Prev_Close": prev_close, "Time": last_bar["time"], "LTP": round(ltp, 2), "Signal": signal,
         "5m_Status": s5, "5m_Cross": t5, "5m_H": round(orb5_h, 2), "5m_L": round(orb5_l, 2),
         "15m_Status": s15, "15m_Cross": t15, "15m_H": round(orb15_h, 2) if orb15_h else 0.0, "15m_L": round(orb15_l, 2) if orb15_l else 0.0,
         "30m_Status": s30, "30m_Cross": t30, "30m_H": round(orb30_h, 2) if orb30_h else 0.0, "30m_L": round(orb30_l, 2) if orb30_l else 0.0,
@@ -268,7 +282,7 @@ def render_detailed_tables(df, cols_show):
         st.dataframe(df[cols_show], use_container_width=True, hide_index=True)
 
 cols_detail = [
-    "Instrument", "Time", "LTP", "Signal",
+    "Instrument", "Prev_Close", "Time", "LTP", "Signal",
     "5m_Status", "5m_Cross", "5m_H", "5m_L",
     "15m_Status", "15m_Cross", "15m_H", "15m_L",
     "30m_Status", "30m_Cross", "30m_H", "30m_L",
