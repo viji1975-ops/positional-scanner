@@ -566,6 +566,18 @@ if st.session_state.get("orb_active") or auto_ref:
                 st.divider()
                 st.subheader("Detailed Spot & Option ORB Levels (Strike-Wise)")
                 render_detailed_tables(full_df, ["Symbol"] + cols_detail)
+                st.divider()
+                st.subheader(f"TradingView Watchlist & ORB Pine Export — All 7 Indices ({scan_date})")
+                wl_txt_all, orb_pine_all = build_tv_watchlist_and_pine(all_rows, scan_date)
+                st.caption("Copy this string into the 'ORB Live Levels & Signals' Pine Script indicator on TradingView:")
+                st.code(orb_pine_all, language="text")
+                st.download_button(
+                    f"Download TV_All7Indices_Watchlist_{scan_date}.txt",
+                    data=wl_txt_all,
+                    file_name=f"TV_All7Indices_Watchlist_{scan_date}.txt",
+                    mime="text/plain",
+                    type="primary",
+                )
                 
         if auto_ref:
             time.sleep(ref_sec)
