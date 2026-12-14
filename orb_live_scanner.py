@@ -505,6 +505,8 @@ if st.session_state.get("orb_active") or auto_ref:
                     atm_k = int(round(sp_chk["LTP"] / i_step) * i_step)
                     i_exp = calc_fyers_expiry("Indices", i_sym, scan_date)
                     i_rows = apply_paired_option_signals(scan_single_instrument(fyers, i_exch, i_sym, i_exp, scan_date, atm_k, i_step, num_strikes))
+                    if not i_rows:
+                        continue
                     all_rows.extend(i_rows)
                     idf = filter_summary_df(pd.DataFrame(i_rows))
                     matrix_rows.append({
@@ -526,10 +528,45 @@ if st.session_state.get("orb_active") or auto_ref:
                 st.dataframe(pd.DataFrame(matrix_rows), use_container_width=True, hide_index=True)
 
                 full_df = pd.DataFrame(all_rows)
+                all3_multi = full_df[full_df["Signal"] != "-"].copy()
+                if not all3_multi.empty:
+                    all3_multi["LogEntry"] = all3_multi.apply(
+                        lambda r: f"[{str(r['30m_Cross']).replace('↑ ', '').replace('↓ ', '')} IST] {r['Symbol']} {r['Instrument']} → {r['Signal']}",
+                        axis=1,
+                    )
+                    curr_set_m = set(all3_multi["LogEntry"].tolist())
+                else:
+                    curr_set_m = set()
+
+                prev_set_m = st.session_state.get("prev_all3_multi", set())
+                new_hits_m = curr_set_m - prev_set_m
+
+                if "alert_log_multi" not in st.session_state:
+                    st.session_state["alert_log_multi"] = []
+
+                if new_hits_m:
+                    st.toast(f"NEW INDEX BREAKOUT: {', '.join(sorted(new_hits_m))}", icon="🚨")
+                    for entry in sorted(new_hits_m):
+                        if entry not in st.session_state["alert_log_multi"]:
+                            st.session_state["alert_log_multi"].insert(0, entry)
+
+                st.session_state["prev_all3_multi"] = curr_set_m
+
+                if not all3_multi.empty:
+                    st.warning(f"**ACTIVE 3-ORB SIGNALS (ALL INDICES):** {len(curr_set_m)} instruments triggered (see timestamped log below)")
+
+                if st.session_state["alert_log_multi"]:
+                    with st.expander(f"Live All-Index Breakout Alert Log ({len(st.session_state['alert_log_multi'])} alerts recorded)", expanded=True):
+                        if st.button("Clear All-Index Alert Log"):
+                            st.session_state["alert_log_multi"] = []
+                            st.session_state["prev_all3_multi"] = set()
+                            st.rerun()
+                        st.code("\n".join(st.session_state["alert_log_multi"][:30]), language="text")
+
                 st.divider()
                 st.subheader("Detailed Spot & Option ORB Levels (Strike-Wise)")
                 render_detailed_tables(full_df, ["Symbol"] + cols_detail)
-
+                
         if auto_ref:
             time.sleep(ref_sec)
             st.rerun()
