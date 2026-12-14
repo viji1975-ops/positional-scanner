@@ -515,11 +515,14 @@ if st.session_state.get("orb_active") or auto_ref:
                 render_wrapped_orb_cards(res_df, sym, base_strike)
 
                 all3_df = res_df[res_df["Signal"] != "-"].copy()
-                all3_df["LogEntry"] = all3_df.apply(
-                    lambda r: f"[{r['30m_Cross'].replace('↑ ', '').replace('↓ ', '')} IST] {r['Instrument']} → {r['Signal']}",
-                    axis=1,
-                )
-                curr_set = set(all3_df["LogEntry"].tolist())
+                if not all3_df.empty:
+                    all3_df["LogEntry"] = all3_df.apply(
+                        lambda r: f"[{str(r['30m_Cross']).replace('↑ ', '').replace('↓ ', '')} IST] {r['Instrument']} → {r['Signal']}",
+                        axis=1,
+                    )
+                    curr_set = set(all3_df["LogEntry"].tolist())
+                else:
+                    curr_set = set()
                 prev_set = st.session_state.get("prev_all3", set())
                 new_hits = curr_set - prev_set
 
