@@ -1,5 +1,4 @@
 import glob
-import traceback
 import zipfile
 import numpy as np
 import pandas as pd
@@ -144,7 +143,11 @@ def evaluate_next_day_setup(fut_row, sym_opts):
     if sym_opts.empty or pd.isna(price_chg):
         return "NO SETUP", "-", 0.0, 0, "Upload 2+ days for Next-Day signal"
 
-    near_opts = sym_opts[(sym_opts["STRIKE"] >= spot * 0.94) & (sym_opts["STRIKE"] <= spot * 1.06) & (sym_opts["VOLUME"] > 0)].copy()
+    near_opts = sym_opts[
+        (sym_opts["STRIKE"] >= spot * 0.94)
+        & (sym_opts["STRIKE"] <= spot * 1.06)
+        & (sym_opts["VOLUME"] > 0)
+    ].copy()
     if near_opts.empty:
         return "NO SETUP", "-", 0.0, 0, "Illiquid Strikes"
 
