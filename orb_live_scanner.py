@@ -264,13 +264,13 @@ def build_tv_watchlist_and_pine(rows, scan_date):
             tv_sym = f"{exch_pfx}:{tv_opt_sym}{tv_dt}C{st_int}"
             if tv_sym not in ce_tkrs:
                 ce_tkrs.append(tv_sym)
+            key = f"{tv_opt_sym}_{st_int}_CE"
+        elif r["Type"] == "PE":
             tv_opt_sym = {"SENSEX": "BSX", "BANKEX": "BKX"}.get(sym, sym)
             tv_sym = f"{exch_pfx}:{tv_opt_sym}{tv_dt}P{st_int}"
-        else:
-            tv_sym = f"{exch_pfx}:{sym}{tv_dt}P{st_int}"
             if tv_sym not in pe_tkrs:
                 pe_tkrs.append(tv_sym)
-            key = f"{sym}_{st_int}_PE"
+            key = f"{tv_opt_sym}_{st_int}_PE"
 
         sig_clean = r["Signal"].replace(":", "-").replace(",", ";")
         pine_entries.append(
