@@ -260,10 +260,12 @@ def build_tv_watchlist_and_pine(rows, scan_date):
                 spot_tkrs.append(tv_sym)
             key = f"{sym}_0_SPOT"
         elif r["Type"] == "CE":
-            tv_sym = f"{exch_pfx}:{sym}{tv_dt}C{st_int}"
+            tv_opt_sym = {"SENSEX": "BSX", "BANKEX": "BKX"}.get(sym, sym)
+            tv_sym = f"{exch_pfx}:{tv_opt_sym}{tv_dt}C{st_int}"
             if tv_sym not in ce_tkrs:
                 ce_tkrs.append(tv_sym)
-            key = f"{sym}_{st_int}_CE"
+            tv_opt_sym = {"SENSEX": "BSX", "BANKEX": "BKX"}.get(sym, sym)
+            tv_sym = f"{exch_pfx}:{tv_opt_sym}{tv_dt}P{st_int}"
         else:
             tv_sym = f"{exch_pfx}:{sym}{tv_dt}P{st_int}"
             if tv_sym not in pe_tkrs:
