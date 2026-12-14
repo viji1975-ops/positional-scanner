@@ -218,20 +218,21 @@ def apply_paired_option_signals(rows):
             elif r["5m_Status"] == "BELOW" and r["15m_Status"] == "BELOW" and r["30m_Status"] == "BELOW" and r["Prev_Low"] > 0 and r["LTP"] < r["Prev_Low"]:
                 r["Signal"] = "PE BREAKDOWN (<3-ORB & <Prev_L)"
     return rows
-def fyers_exp_to_tv_yymmdd(exp_code, scan_date):
+def fyers_exp_to_tv_yymmdd(exp_code, scan_date, is_bse=False):
     """Converts Fyers expiry (26D15 or 26DEC) into TradingView YYMMDD format (261215 or 261231)."""
     code = exp_code.upper().strip()
     yy = code[:2]
     m_rev = {"1": "01", "2": "02", "3": "03", "4": "04", "5": "05", "6": "06", "7": "07", "8": "08", "9": "09", "O": "10", "N": "11", "D": "12"}
     if len(code) == 5 and code[2] in m_rev and code[3:].isdigit():
         return f"{yy}{m_rev[code[2]]}{code[3:]}"
-    # Monthly expiry (e.g., 26DEC): find last Tuesday (NSE) / Thursday (BSE) of that month
+    # Monthly expiry (e.g., 26DEC): find last Tuesday (NSE = 1) / last Thursday (BSE = 3)
     try:
+        target_wd = 3 if is_bse else 1
         m_num = dt.datetime.strptime(code[2:5], "%b").month
         yr_num = 2000 + int(yy)
         nxt_m = dt.date(yr_num + (1 if m_num == 12 else 0), 1 if m_num == 12 else m_num + 1, 1)
         last_day = nxt_m - dt.timedelta(days=1)
-        while last_day.weekday() != 1:
+        while last_day.weekday() != target_wd:
             last_day -= dt.timedelta(days=1)
         return last_day.strftime("%y%m%d")
     except Exception:
@@ -250,7 +251,7 @@ def build_tv_watchlist_and_pine(rows, scan_date):
         sym = r["Symbol"]
         exch_pfx = "BSE" if sym in ["SENSEX", "BANKEX"] else "NSE"
         exp_fyers = r.get("Expiry", calc_fyers_expiry("Indices" if sym in tv_spot_map else "F&O Stocks", sym, scan_date))
-        tv_dt = fyers_exp_to_tv_yymmdd(exp_fyers, scan_date)
+        tv_dt = fyers_exp_to_tv_yymmdd(exp_fyers, scan_date, is_bse=(exch_pfx == "BSE"))
         st_int = int(r["Strike"])
 
         if r["Type"] == "SPOT":
