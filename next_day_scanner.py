@@ -160,7 +160,7 @@ def evaluate_next_day_setup(fut_row, sym_opts):
     ce_add = ce_near[ce_near["CHG_IN_OI"] > 0]["CHG_IN_OI"].sum()
 
     score = 0
-    reasons = []
+    reasons = list()
 
     if 0.4 <= price_chg <= 5.5:
         score += 2
