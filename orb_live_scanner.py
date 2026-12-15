@@ -565,7 +565,11 @@ if st.session_state.get("orb_active") or auto_ref:
                         })
 
                 if not matrix_rows:
-                    st.warning("No intraday 5-min index data available yet.")
+                    test_resp = fyers.history(data={
+                        "symbol": "NSE:NIFTY50-INDEX", "resolution": "5", "date_format": "1",
+                        "range_from": scan_date.strftime("%Y-%m-%d"), "range_to": scan_date.strftime("%Y-%m-%d"), "cont_flag": "1"
+                    })
+                    st.warning(f"No intraday 5-min index data available yet. Fyers API status: `{test_resp.get('message', test_resp)}` | Date: `{scan_date}`")
                 else:
                     st.caption(f"Multi-Index Live Scan Updated: **{ist_now}** | SL: **{sl_col_choice}** | R:R: **{rr_opt}** | Vol Filter: **{vol_opt}**")
                     full_df = pd.DataFrame(all_rows)
