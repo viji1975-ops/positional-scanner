@@ -467,7 +467,11 @@ if st.session_state.get("orb_active") or auto_ref:
                 raw_rows = scan_single_instrument(fyers, exch, sym, exp_code, scan_date, base_strike, step, num_strikes)
                 rows = apply_paired_option_signals_and_levels(raw_rows, sl_col_choice, rr_mult, min_vol_mult)
             if not rows:
-                st.warning("No intraday 5-min data returned yet (verify market hours or Expiry Code).")
+                dbg_sp = fyers.history(data={
+                    "symbol": get_spot_ticker(exch, sym), "resolution": "5", "date_format": "1",
+                    "range_from": scan_date.strftime("%Y-%m-%d"), "range_to": scan_date.strftime("%Y-%m-%d"), "cont_flag": "1"
+                })
+                st.warning(f"No intraday 5-min data returned yet. Fyers Spot Response: `{dbg_sp}`")
             else:
                 res_df = pd.DataFrame(rows)
                 st.caption(f"Last Updated: **{ist_now}** | Latest Candle: **{res_df['Time'].iloc[0]}** | SL: **{sl_col_choice}** | R:R: **{rr_opt}** | Vol Filter: **{vol_opt}**")
