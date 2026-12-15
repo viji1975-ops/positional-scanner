@@ -612,17 +612,41 @@ if st.session_state.get("orb_active") or auto_ref:
                     st.caption(f"Multi-Index Live Scan Updated: **{ist_now}**")
                     full_df = pd.DataFrame(all_rows)
 
-                    # Maintain the exact selection order from the sidebar
+                    # 1. Update Master Alert Log BEFORE rendering tabs so every tab shows live alerts
+                    all3_multi = full_df[full_df["Signal"] != "-"].copy()
+                    if not all3_multi.empty:
+                        all3_multi["LogEntry"] = all3_multi.apply(
+                            lambda r: f"[{str(r['30m_Cross']).replace('↑ ', '').replace('↓ ', '')} IST] {r['Symbol']} {r['Instrument']} → {r['Signal']}",
+                            axis=1,
+                        )
+                        curr_set_m = set(all3_multi["LogEntry"].tolist())
+                    else:
+                        curr_set_m = set()
+
+                    prev_set_m = st.session_state.get("prev_all3_multi", set())
+                    new_hits_m = curr_set_m - prev_set_m
+
+                    if "alert_log_multi" not in st.session_state:
+                        st.session_state["alert_log_multi"] = []
+
+                    if new_hits_m:
+                        st.toast(f"NEW INDEX BREAKOUT: {', '.join(sorted(new_hits_m))}", icon="🚨")
+                        for entry in sorted(new_hits_m):
+                            if entry not in st.session_state["alert_log_multi"]:
+                                st.session_state["alert_log_multi"].insert(0, entry)
+
+                    st.session_state["prev_all3_multi"] = curr_set_m
+
+                    # 2. Maintain exact selection order from sidebar
                     ordered_m_rows = sorted(
                         matrix_rows,
                         key=lambda x: selected_indices.index(x["Index"]) if x["Index"] in selected_indices else 99,
                     )
 
-                    # Create tabs: one per selected index (e.g., NIFTY | SENSEX | BANKNIFTY) + Master Summary tab
                     tab_labels = [f"{r['Index']} ({r['Exchange']})" for r in ordered_m_rows] + ["All Indices (Master View)"]
                     tabs = st.tabs(tab_labels)
 
-                    # 1. Individual Index Tabs (NIFTY, SENSEX, BANKNIFTY, etc.)
+                    # 3. Individual Index Tabs (with index-filtered Alert Log)
                     for tab_obj, m_row in zip(tabs[:-1], ordered_m_rows):
                         with tab_obj:
                             idx_name = m_row["Index"]
@@ -636,7 +660,21 @@ if st.session_state.get("orb_active") or auto_ref:
 
                             idx_all3 = idx_df[idx_df["Signal"] != "-"]
                             if not idx_all3.empty:
-                                st.warning(f"**ACTIVE 3-ORB SIGNALS ({idx_name}):** {len(idx_all3)} instruments triggered")
+                                st.warning(f"**ACTIVE 3-ORB SIGNALS ({idx_name}):** {len(idx_all3)} instruments triggered (see timestamped log below)")
+
+                            # Filter alert log strictly for this index
+                            idx_logs = [entry for entry in st.session_state["alert_log_multi"] if f"] {idx_name} " in entry]
+                            if idx_logs:
+                                with st.expander(f"Live {idx_name} Breakout Alert Log ({len(idx_logs)} alerts recorded)", expanded=True):
+                                    if st.button(f"Clear {idx_name} Alert Log", key=f"clr_log_{idx_name}"):
+                                        st.session_state["alert_log_multi"] = [
+                                            e for e in st.session_state["alert_log_multi"] if f"] {idx_name} " not in e
+                                        ]
+                                        st.session_state["prev_all3_multi"] = {
+                                            e for e in st.session_state["prev_all3_multi"] if f"] {idx_name} " not in e
+                                        }
+                                        st.rerun()
+                                    st.code("\n".join(idx_logs[:25]), language="text")
 
                             st.divider()
                             st.subheader(f"Detailed {idx_name} Spot & Option ORB Levels")
@@ -654,38 +692,14 @@ if st.session_state.get("orb_active") or auto_ref:
                                 key=f"dl_tv_{idx_name}",
                             )
 
-                    # 2. Combined Master Tab
+                    # 4. Combined Master Tab
                     with tabs[-1]:
                         st.subheader(f"Master ORB Breakout Matrix ({' + '.join([r['Index'] for r in ordered_m_rows])})")
                         st.dataframe(pd.DataFrame(ordered_m_rows), use_container_width=True, hide_index=True)
 
-                        all3_multi = full_df[full_df["Signal"] != "-"].copy()
-                        if not all3_multi.empty:
-                            all3_multi["LogEntry"] = all3_multi.apply(
-                                lambda r: f"[{str(r['30m_Cross']).replace('↑ ', '').replace('↓ ', '')} IST] {r['Symbol']} {r['Instrument']} → {r['Signal']}",
-                                axis=1,
-                            )
-                            curr_set_m = set(all3_multi["LogEntry"].tolist())
-                        else:
-                            curr_set_m = set()
-
-                        prev_set_m = st.session_state.get("prev_all3_multi", set())
-                        new_hits_m = curr_set_m - prev_set_m
-
-                        if "alert_log_multi" not in st.session_state:
-                            st.session_state["alert_log_multi"] = []
-
-                        if new_hits_m:
-                            st.toast(f"NEW INDEX BREAKOUT: {', '.join(sorted(new_hits_m))}", icon="🚨")
-                            for entry in sorted(new_hits_m):
-                                if entry not in st.session_state["alert_log_multi"]:
-                                    st.session_state["alert_log_multi"].insert(0, entry)
-
-                        st.session_state["prev_all3_multi"] = curr_set_m
-
                         if st.session_state["alert_log_multi"]:
                             with st.expander(f"Live Multi-Index Breakout Alert Log ({len(st.session_state['alert_log_multi'])} alerts recorded)", expanded=True):
-                                if st.button("Clear Multi-Index Alert Log"):
+                                if st.button("Clear All Multi-Index Alert Logs", key="clr_log_all_multi"):
                                     st.session_state["alert_log_multi"] = []
                                     st.session_state["prev_all3_multi"] = set()
                                     st.rerun()
