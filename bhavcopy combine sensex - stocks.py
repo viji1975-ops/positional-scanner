@@ -1552,17 +1552,19 @@ def build_drilldown_verdict(sr, st_df_all, step_override=None, window_steps=5):
         "bullets": bullets
     }
 
-
 def build_verdict_comparison_table(verdict, next_ohlc, next_dt_label):
     """Generates Section 2 (Verdict Comparison Table) against Next-Day Open, High, Low, Close."""
-    o, h, l, c = float(next_ohlc["open"]), float(next_ohlc["high"]), float(next_ohlc["low"]), float(next_ohlc["close"])
-    prev_c = verdict["spot_close"]
+    o = float(next_ohlc.get("open", 0))
+    h = float(next_ohlc.get("high", 0))
+    l = float(next_ohlc.get("low", 0))
+    c = float(next_ohlc.get("close", 0))
+    prev_c = float(verdict["spot_close"])
     mp = float(verdict["max_pain"])
     cw = float(verdict["call_wall"])
     pf = float(verdict["put_floor"])
     sz_lo, sz_hi = verdict["supply_zone"]
 
-    rows = []
+    rows = list()
 
     if verdict["bias"] == "BEARISH":
         implied = "Rallies will be sold into; net downside bias."
@@ -1633,6 +1635,23 @@ def build_verdict_comparison_table(verdict, next_ohlc, next_dt_label):
         f"Market Reality ({next_dt_label})": mp_real,
         "Alignment": "Exact Hit" if dist_pct <= 0.25 else ("Directional Pull" if abs(c - mp) < abs(prev_c - mp) else "Missed")
     })
+
+    if verdict["bias"] == "BEARISH":
+        rows.append({
+            "Scanner Metric / Signal": f"Strongest Call Wall: {int(cw)} CE",
+            "Implied Verdict": "Hard upper ceiling capping any breakout attempt.",
+            f"Market Reality ({next_dt_label})": f"Index peaked at {h:,.2f} — {cw - h:,.2f} points below {int(cw)}." if h < cw else f"Breached {int(cw)} (High: {h:,.2f}).",
+            "Alignment": "Held Easily" if h < cw else "Breached"
+        })
+    else:
+        rows.append({
+            "Scanner Metric / Signal": f"Strongest Put Floor: {int(pf)} PE",
+            "Implied Verdict": "Hard lower floor cushioning any selloff.",
+            f"Market Reality ({next_dt_label})": f"Index bottomed at {l:,.2f} — {l - pf:,.2f} points above {int(pf)}." if l > pf else f"Breached {int(pf)} (Low: {l:,.2f}).",
+            "Alignment": "Held Easily" if l > pf else "Breached"
+        })
+
+    return pd.DataFrame(rows)
 
 def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
     """Renders the 4-Tab Positional & Option Buying UI cleanly inside index1 or stocks1."""
