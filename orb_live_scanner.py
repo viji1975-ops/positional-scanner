@@ -232,8 +232,8 @@ def apply_paired_option_signals_and_levels(rows, sl_col_choice, rr_mult, min_vol
         rebound_ok = (
             r["5m_Status"] == "ABOVE"
             or r["15m_Status"] == "ABOVE"
-            or (r["30m_L"] > 0 and r["LTP"] > r["30m_L"] * 1.15 and r["30m_Status"] != "BELOW")
-            or (r["Prev_Close"] > 0 and r["LTP"] > r["Prev_Close"] and r["30m_Status"] != "BELOW")
+            or (r["Prev_Close"] > 0 and r["LTP"] > r["Prev_Close"])
+            or (r["30m_L"] > 0 and r["LTP"] > r["30m_L"] * 1.15)
         )
 
         if r["Type"] == "CE":
@@ -299,10 +299,12 @@ def apply_paired_option_signals_and_levels(rows, sl_col_choice, rr_mult, min_vol
             r["SL"] = round(sl_px, 2)
             r["Target"] = round(entry_px + (risk * rr_mult), 2)
         elif is_rev_buy:
-            # For deep-dip reversals, Entry is 30m_L reclaim (or 15m_H if already above), SL is 30m_L * 0.85
             if r["15m_Status"] == "ABOVE" and r["15m_H"] > 0:
                 entry_px = r["15m_H"]
                 sl_px = r["15m_L"] if 0 < r["15m_L"] < entry_px else round(entry_px * 0.85, 2)
+            elif r["Prev_Close"] > 0 and r["LTP"] > r["Prev_Close"]:
+                entry_px = r["Prev_Close"]
+                sl_px = round(entry_px * 0.85, 2)
             else:
                 entry_px = round(r["30m_L"] * 1.15, 2)
                 sl_px = round(r["30m_L"] * 0.90, 2)
