@@ -184,12 +184,16 @@ def analyze_orb_5m(fyers, ticker, scan_date):
         signal = "ALL 3 ORB DOWN"
     else:
         signal = "-"
+    touched_30h = bool(orb30_h and len(bars) > 6 and any(b["high"] > orb30_h for b in bars[6:]))
+    fail_time = next((b["time"] for b in bars[6:] if orb30_h and b["close"] < orb30_h and touched_30h), "-")
+    failed_30m_bull = touched_30h and (ltp < orb30_h) and (s15 == "BELOW" or s30 == "BELOW")
 
     return {
         "Prev_High": prev_high, "Prev_Low": prev_low, "Prev_Close": prev_close,
         "Time": last_bar["time"], "LTP": round(ltp, 2),
         "Vol_Ratio_Num": vol_ratio_num,
         "Vol_Ratio": f"{vol_ratio_num:.1f}x" if vol_ratio_num > 0 else "-",
+        "Failed_30m_Bull": failed_30m_bull, "Fail_Time": fail_time,
         "Signal": signal,
         "5m_Status": s5, "5m_Cross": t5, "5m_H": round(orb5_h, 2), "5m_L": round(orb5_l, 2),
         "15m_Status": s15, "15m_Cross": t15, "15m_H": round(orb15_h, 2) if orb15_h else 0.0, "15m_L": round(orb15_l, 2) if orb15_l else 0.0,
@@ -217,8 +221,13 @@ def apply_paired_option_signals_and_levels(rows, sl_col_choice, rr_mult, min_vol
     ce_by_strike = {r["Strike"]: r for r in rows if r["Type"] == "CE"}
     pe_by_strike = {r["Strike"]: r for r in rows if r["Type"] == "PE"}
 
+    any_pe_failed = any(r.get("Failed_30m_Bull") for r in rows if r["Type"] == "PE")
+    any_ce_failed = any(r.get("Failed_30m_Bull") for r in rows if r["Type"] == "CE")
+
     for r in rows:
         k = r["Strike"]
+        r["Reversal_Role"] = "-"
+
         if r["Type"] == "CE":
             ce_up = (r["5m_Status"] == "ABOVE" and r["15m_Status"] == "ABOVE" and r["30m_Status"] == "ABOVE")
             ce_gt_ph = (r["Prev_High"] > 0 and r["LTP"] > r["Prev_High"])
@@ -236,6 +245,11 @@ def apply_paired_option_signals_and_levels(rows, sl_col_choice, rr_mult, min_vol
                 r["Signal"] = "CE 3-ORB UP"
             elif r["5m_Status"] == "BELOW" and r["15m_Status"] == "BELOW" and r["30m_Status"] == "BELOW" and r["Prev_Low"] > 0 and r["LTP"] < r["Prev_Low"]:
                 r["Signal"] = "CE BREAKDOWN (<3-ORB & <Prev_L)"
+
+            if r.get("Failed_30m_Bull"):
+                r["Reversal_Role"] = f"TRAPPED CE (Failed 30m_H @ {r.get('Fail_Time', '-')})"
+            elif any_pe_failed and (r["5m_Status"] == "ABOVE" or r["15m_Status"] == "ABOVE"):
+                r["Reversal_Role"] = "REVERSAL CE BUY (PE Failed 30m ORB)"
 
         elif r["Type"] == "PE":
             pe_up = (r["5m_Status"] == "ABOVE" and r["15m_Status"] == "ABOVE" and r["30m_Status"] == "ABOVE")
@@ -255,21 +269,34 @@ def apply_paired_option_signals_and_levels(rows, sl_col_choice, rr_mult, min_vol
             elif r["5m_Status"] == "BELOW" and r["15m_Status"] == "BELOW" and r["30m_Status"] == "BELOW" and r["Prev_Low"] > 0 and r["LTP"] < r["Prev_Low"]:
                 r["Signal"] = "PE BREAKDOWN (<3-ORB & <Prev_L)"
 
+            if r.get("Failed_30m_Bull"):
+                r["Reversal_Role"] = f"TRAPPED PE (Failed 30m_H @ {r.get('Fail_Time', '-')})"
+            elif any_ce_failed and (r["5m_Status"] == "ABOVE" or r["15m_Status"] == "ABOVE"):
+                r["Reversal_Role"] = "REVERSAL PE BUY (CE Failed 30m ORB)"
+
         if r["Type"] in ["CE", "PE"] and min_vol_mult > 0 and r["Signal"] != "-":
             if r["Vol_Ratio_Num"] >= min_vol_mult:
                 r["Signal"] = f"{r['Signal']} [VOL {r['Vol_Ratio']}]"
 
         is_bull_breakout = (r["30m_Status"] == "ABOVE" and r["30m_H"] > 0)
+        is_rev_buy = ("REVERSAL" in r["Reversal_Role"] and r["5m_H"] > 0)
+
         if is_bull_breakout:
             entry_px = r["30m_H"]
             sl_px = r.get(sl_col_choice, 0.0)
             if sl_px <= 0 or sl_px >= entry_px:
                 sl_px = r["15m_L"] if 0 < r["15m_L"] < entry_px else r["5m_L"]
             risk = max(entry_px - sl_px, 0.05)
-            tgt_px = round(entry_px + (risk * rr_mult), 2)
             r["Entry"] = round(entry_px, 2)
             r["SL"] = round(sl_px, 2)
-            r["Target"] = tgt_px
+            r["Target"] = round(entry_px + (risk * rr_mult), 2)
+        elif is_rev_buy:
+            entry_px = r["15m_H"] if (r["15m_Status"] == "ABOVE" and r["15m_H"] > 0) else r["5m_H"]
+            sl_px = r["5m_L"] if 0 < r["5m_L"] < entry_px else round(entry_px * 0.85, 2)
+            risk = max(entry_px - sl_px, 0.05)
+            r["Entry"] = round(entry_px, 2)
+            r["SL"] = round(sl_px, 2)
+            r["Target"] = round(entry_px + (risk * rr_mult), 2)
         else:
             r["Entry"] = 0.0
             r["SL"] = 0.0
@@ -728,7 +755,10 @@ if st.session_state.get("orb_active") or auto_ref:
                         key=lambda x: selected_indices.index(x["Index"]) if x["Index"] in selected_indices else 99,
                     )
 
-                    tab_labels = [f"{r['Index']} ({r['Exchange']})" for r in ordered_m_rows] + ["All Indices (Master View)"]
+                    tab_labels = (
+                        [f"{r['Index']} ({r['Exchange']})" for r in ordered_m_rows]
+                        + ["All Indices (Master View)", "Failed ORB Reversals"]
+                    )
                     tabs = st.tabs(tab_labels)
 
                     for tab_obj, m_row in zip(tabs[:-1], ordered_m_rows):
@@ -775,7 +805,7 @@ if st.session_state.get("orb_active") or auto_ref:
                                 key=f"dl_tv_{idx_name}",
                             )
 
-                    with tabs[-1]:
+                    with tabs[-2]:
                         st.subheader(f"Master ORB Breakout Matrix ({' + '.join([r['Index'] for r in ordered_m_rows])})")
                         st.dataframe(pd.DataFrame(ordered_m_rows), use_container_width=True, hide_index=True)
 
@@ -803,6 +833,26 @@ if st.session_state.get("orb_active") or auto_ref:
                             type="primary",
                             key="dl_tv_all_multi",
                         )
+                    with tabs[-1]:
+                        st.subheader("Failed 30m ORB Traps & Opposite-Side Squeeze Reversals")
+                        st.caption("Tracks strikes that broke above 30m_H and failed back below it, paired with opposite-side strikes bouncing above 5m/15m ORB.")
+
+                        rev_cols = ["Symbol", "Instrument", "Reversal_Role", "LTP", "Vol_Ratio", "Entry", "SL", "Target", "5m_Status", "15m_Status", "30m_H", "30m_L"]
+                        trapped_df = full_df[full_df["Reversal_Role"].str.startswith("TRAPPED")].copy()
+                        squeeze_df = full_df[full_df["Reversal_Role"].str.startswith("REVERSAL")].copy()
+
+                        st.markdown("#### 1. Opposite-Side Squeeze Reversal Candidates (Buy Side)")
+                        if squeeze_df.empty:
+                            st.info("No opposite-side bounce setups triggered right now.")
+                        else:
+                            st.dataframe(style_orb_table(squeeze_df, rev_cols), use_container_width=True, hide_index=True)
+
+                        st.divider()
+                        st.markdown("#### 2. Trapped Strikes (Broke Above 30m_H Then Failed Below)")
+                        if trapped_df.empty:
+                            st.info("No failed 30m ORB bull traps detected right now.")
+                        else:
+                            st.dataframe(style_orb_table(trapped_df, rev_cols), use_container_width=True, hide_index=True)
 
         if auto_ref and (is_market_open or not pause_closed):
             time.sleep(ref_sec)
