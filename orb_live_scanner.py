@@ -184,10 +184,13 @@ def analyze_orb_5m(fyers, ticker, scan_date):
         signal = "ALL 3 ORB DOWN"
     else:
         signal = "-"
-    touched_30h = bool(orb30_h and len(bars) > 6 and any(b["high"] > orb30_h for b in bars[6:]))
-    fail_time = next((b["time"] for b in bars[6:] if orb30_h and b["close"] < orb30_h and touched_30h), "-")
+    first_touch_idx = next((idx for idx, b in enumerate(bars[6:], start=6) if orb30_h and b["high"] > orb30_h), None)
+    touched_30h = first_touch_idx is not None
+    fail_time = (
+        next((b["time"] for b in bars[first_touch_idx + 1:] if orb30_h and b["close"] < orb30_h), "-")
+        if touched_30h else "-"
+    )
     failed_30m_bull = touched_30h and (orb30_h is not None) and (ltp < orb30_h)
-    
 
     return {
         "Prev_High": prev_high, "Prev_Low": prev_low, "Prev_Close": prev_close,
@@ -224,6 +227,10 @@ def apply_paired_option_signals_and_levels(rows, sl_col_choice, rr_mult, min_vol
 
     any_pe_failed = any(r.get("Failed_30m_Bull") for r in rows if r["Type"] == "PE")
     any_ce_failed = any(r.get("Failed_30m_Bull") for r in rows if r["Type"] == "CE")
+    failed_pe_list = [f"{r['Instrument']} @ {r.get('Fail_Time', '-')}" for r in rows if r["Type"] == "PE" and r.get("Failed_30m_Bull")]
+    failed_ce_list = [f"{r['Instrument']} @ {r.get('Fail_Time', '-')}" for r in rows if r["Type"] == "CE" and r.get("Failed_30m_Bull")]
+    failed_pe_str = ", ".join(failed_pe_list[:3]) + ("..." if len(failed_pe_list) > 3 else "") if failed_pe_list else "-"
+    failed_ce_str = ", ".join(failed_ce_list[:3]) + ("..." if len(failed_ce_list) > 3 else "") if failed_ce_list else "-"
 
     for r in rows:
         k = r["Strike"]
@@ -256,10 +263,13 @@ def apply_paired_option_signals_and_levels(rows, sl_col_choice, rr_mult, min_vol
                 r["Signal"] = "CE BREAKDOWN (<3-ORB & <Prev_L)"
 
             if r.get("Failed_30m_Bull"):
+                r["Failed_30m_Strike"] = f"{r['Instrument']} @ {r.get('Fail_Time', '-')}"
                 r["Reversal_Role"] = f"TRAPPED CE (Failed 30m_H @ {r.get('Fail_Time', '-')})"
             elif any_pe_failed and rebound_ok and not r.get("Failed_30m_Bull"):
+                r["Failed_30m_Strike"] = failed_pe_str
                 r["Reversal_Role"] = "REVERSAL CE BUY (PE Failed 30m ORB)"
 
+        
         elif r["Type"] == "PE":
             pe_up = (r["5m_Status"] == "ABOVE" and r["15m_Status"] == "ABOVE" and r["30m_Status"] == "ABOVE")
             pe_gt_ph = (r["Prev_High"] > 0 and r["LTP"] > r["Prev_High"])
@@ -279,8 +289,10 @@ def apply_paired_option_signals_and_levels(rows, sl_col_choice, rr_mult, min_vol
                 r["Signal"] = "PE BREAKDOWN (<3-ORB & <Prev_L)"
 
             if r.get("Failed_30m_Bull"):
+                r["Failed_30m_Strike"] = f"{r['Instrument']} @ {r.get('Fail_Time', '-')}"
                 r["Reversal_Role"] = f"TRAPPED PE (Failed 30m_H @ {r.get('Fail_Time', '-')})"
             elif any_ce_failed and rebound_ok and not r.get("Failed_30m_Bull"):
+                r["Failed_30m_Strike"] = failed_ce_str
                 r["Reversal_Role"] = "REVERSAL PE BUY (CE Failed 30m ORB)"
 
         if r["Type"] in ["CE", "PE"] and min_vol_mult > 0 and r["Signal"] != "-":
@@ -853,7 +865,7 @@ if st.session_state.get("orb_active") or auto_ref:
                         st.subheader("Failed 30m ORB Traps & Opposite-Side Squeeze Reversals")
                         st.caption("Tracks strikes that broke above 30m_H and failed back below it, paired with opposite-side strikes bouncing above 5m/15m ORB.")
 
-                        rev_cols = ["Symbol", "Instrument", "Reversal_Role", "LTP", "Vol_Ratio", "Entry", "SL", "Target", "5m_Status", "15m_Status", "30m_H", "30m_L"]
+                        rev_cols = ["Symbol", "Instrument",  "Failed_30m_Strike", "Reversal_Role", "LTP", "Vol_Ratio", "Entry", "SL", "Target", "5m_Status", "15m_Status", "30m_H", "30m_L"]
                         trapped_df = full_df[full_df["Reversal_Role"].str.startswith("TRAPPED")].copy()
                         squeeze_df = full_df[full_df["Reversal_Role"].str.startswith("REVERSAL")].copy()
 
