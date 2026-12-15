@@ -606,73 +606,106 @@ if st.session_state.get("orb_active") or auto_ref:
                             "30m ABOVE": ", ".join(idf[idf["30m_Status"] == "ABOVE"]["Instrument"].tolist()) or "-",
                             "All 3 ORB Signal": ", ".join(idf[idf["Signal"] != "-"]["Instrument"].tolist()) or "-",
                         })
-
                 if not matrix_rows:
                     st.warning("No intraday 5-min index data available yet.")
                 else:
                     st.caption(f"Multi-Index Live Scan Updated: **{ist_now}**")
-                    st.subheader(f"Master ORB Breakout Matrix ({' + '.join(selected_indices)})")
-                    st.dataframe(pd.DataFrame(matrix_rows), use_container_width=True, hide_index=True)
-
                     full_df = pd.DataFrame(all_rows)
-                    for m_row in matrix_rows:
-                        idx_name = m_row["Index"]
-                        st.markdown(f"### {idx_name} ({m_row['Exchange']}) — Spot: `{m_row['Spot LTP']:,.2f}` | Center Strike: `{m_row['Center Strike']}`")
-                        render_wrapped_orb_cards(full_df[full_df["Symbol"] == idx_name], idx_name, m_row["Center Strike"])
 
-                    all3_multi = full_df[full_df["Signal"] != "-"].copy()
-                    if not all3_multi.empty:
-                        all3_multi["LogEntry"] = all3_multi.apply(
-                            lambda r: f"[{str(r['30m_Cross']).replace('↑ ', '').replace('↓ ', '')} IST] {r['Symbol']} {r['Instrument']} → {r['Signal']}",
-                            axis=1,
-                        )
-                        curr_set_m = set(all3_multi["LogEntry"].tolist())
-                    else:
-                        curr_set_m = set()
-
-                    prev_set_m = st.session_state.get("prev_all3_multi", set())
-                    new_hits_m = curr_set_m - prev_set_m
-
-                    if "alert_log_multi" not in st.session_state:
-                        st.session_state["alert_log_multi"] = []
-
-                    if new_hits_m:
-                        st.toast(f"NEW INDEX BREAKOUT: {', '.join(sorted(new_hits_m))}", icon="🚨")
-                        for entry in sorted(new_hits_m):
-                            if entry not in st.session_state["alert_log_multi"]:
-                                st.session_state["alert_log_multi"].insert(0, entry)
-
-                    st.session_state["prev_all3_multi"] = curr_set_m
-
-                    if not all3_multi.empty:
-                        st.warning(f"**ACTIVE 3-ORB SIGNALS:** {len(curr_set_m)} instruments triggered (see timestamped log below)")
-
-                    if st.session_state["alert_log_multi"]:
-                        with st.expander(f"Live Multi-Index Breakout Alert Log ({len(st.session_state['alert_log_multi'])} alerts recorded)", expanded=True):
-                            if st.button("Clear Multi-Index Alert Log"):
-                                st.session_state["alert_log_multi"] = []
-                                st.session_state["prev_all3_multi"] = set()
-                                st.rerun()
-                            st.code("\n".join(st.session_state["alert_log_multi"][:30]), language="text")
-
-                    st.divider()
-                    st.subheader("Detailed Spot & Option ORB Levels (Strike-Wise)")
-                    render_detailed_tables(full_df, ["Symbol"] + cols_detail)
-                    st.divider()
-                    st.subheader(f"TradingView Watchlist & ORB Pine Export ({scan_date})")
-                    wl_txt_all, orb_pine_all = build_tv_watchlist_and_pine(all_rows, scan_date)
-                    st.caption("Copy this string into the 'ORB Live Levels & Signals' Pine Script indicator on TradingView:")
-                    st.code(orb_pine_all, language="text")
-                    st.download_button(
-                        f"Download TV_MultiIndex_Watchlist_{scan_date}.txt",
-                        data=wl_txt_all,
-                        file_name=f"TV_MultiIndex_Watchlist_{scan_date}.txt",
-                        mime="text/plain",
-                        type="primary",
+                    # Maintain the exact selection order from the sidebar
+                    ordered_m_rows = sorted(
+                        matrix_rows,
+                        key=lambda x: selected_indices.index(x["Index"]) if x["Index"] in selected_indices else 99,
                     )
-                
-        if auto_ref:
-            time.sleep(ref_sec)
-            st.rerun()
+
+                    # Create tabs: one per selected index (e.g., NIFTY | SENSEX | BANKNIFTY) + Master Summary tab
+                    tab_labels = [f"{r['Index']} ({r['Exchange']})" for r in ordered_m_rows] + ["All Indices (Master View)"]
+                    tabs = st.tabs(tab_labels)
+
+                    # 1. Individual Index Tabs (NIFTY, SENSEX, BANKNIFTY, etc.)
+                    for tab_obj, m_row in zip(tabs[:-1], ordered_m_rows):
+                        with tab_obj:
+                            idx_name = m_row["Index"]
+                            idx_df = full_df[full_df["Symbol"] == idx_name].copy()
+                            idx_rows = [r for r in all_rows if r["Symbol"] == idx_name]
+
+                            st.subheader(
+                                f"{idx_name} ({m_row['Exchange']}) — Spot: {m_row['Spot LTP']:,.2f} | Center Strike: {m_row['Center Strike']}"
+                            )
+                            render_wrapped_orb_cards(idx_df, idx_name, m_row["Center Strike"])
+
+                            idx_all3 = idx_df[idx_df["Signal"] != "-"]
+                            if not idx_all3.empty:
+                                st.warning(f"**ACTIVE 3-ORB SIGNALS ({idx_name}):** {len(idx_all3)} instruments triggered")
+
+                            st.divider()
+                            st.subheader(f"Detailed {idx_name} Spot & Option ORB Levels")
+                            render_detailed_tables(idx_df, cols_detail)
+
+                            st.divider()
+                            wl_idx, pine_idx = build_tv_watchlist_and_pine(idx_rows, scan_date)
+                            st.caption(f"TradingView Pine String ({idx_name}):")
+                            st.code(pine_idx, language="text")
+                            st.download_button(
+                                f"Download TV_{idx_name}_Watchlist_{scan_date}.txt",
+                                data=wl_idx,
+                                file_name=f"TV_{idx_name}_Watchlist_{scan_date}.txt",
+                                mime="text/plain",
+                                key=f"dl_tv_{idx_name}",
+                            )
+
+                    # 2. Combined Master Tab
+                    with tabs[-1]:
+                        st.subheader(f"Master ORB Breakout Matrix ({' + '.join([r['Index'] for r in ordered_m_rows])})")
+                        st.dataframe(pd.DataFrame(ordered_m_rows), use_container_width=True, hide_index=True)
+
+                        all3_multi = full_df[full_df["Signal"] != "-"].copy()
+                        if not all3_multi.empty:
+                            all3_multi["LogEntry"] = all3_multi.apply(
+                                lambda r: f"[{str(r['30m_Cross']).replace('↑ ', '').replace('↓ ', '')} IST] {r['Symbol']} {r['Instrument']} → {r['Signal']}",
+                                axis=1,
+                            )
+                            curr_set_m = set(all3_multi["LogEntry"].tolist())
+                        else:
+                            curr_set_m = set()
+
+                        prev_set_m = st.session_state.get("prev_all3_multi", set())
+                        new_hits_m = curr_set_m - prev_set_m
+
+                        if "alert_log_multi" not in st.session_state:
+                            st.session_state["alert_log_multi"] = []
+
+                        if new_hits_m:
+                            st.toast(f"NEW INDEX BREAKOUT: {', '.join(sorted(new_hits_m))}", icon="🚨")
+                            for entry in sorted(new_hits_m):
+                                if entry not in st.session_state["alert_log_multi"]:
+                                    st.session_state["alert_log_multi"].insert(0, entry)
+
+                        st.session_state["prev_all3_multi"] = curr_set_m
+
+                        if st.session_state["alert_log_multi"]:
+                            with st.expander(f"Live Multi-Index Breakout Alert Log ({len(st.session_state['alert_log_multi'])} alerts recorded)", expanded=True):
+                                if st.button("Clear Multi-Index Alert Log"):
+                                    st.session_state["alert_log_multi"] = []
+                                    st.session_state["prev_all3_multi"] = set()
+                                    st.rerun()
+                                st.code("\n".join(st.session_state["alert_log_multi"][:30]), language="text")
+
+                        st.divider()
+                        st.subheader("All Selected Indices — Combined Strike-Wise Levels")
+                        render_detailed_tables(full_df, ["Symbol"] + cols_detail)
+
+                        st.divider()
+                        wl_txt_all, orb_pine_all = build_tv_watchlist_and_pine(all_rows, scan_date)
+                        st.caption("Combined TradingView Pine String (All Selected Indices):")
+                        st.code(orb_pine_all, language="text")
+                        st.download_button(
+                            f"Download TV_MultiIndex_Watchlist_{scan_date}.txt",
+                            data=wl_txt_all,
+                            file_name=f"TV_MultiIndex_Watchlist_{scan_date}.txt",
+                            mime="text/plain",
+                            type="primary",
+                            key="dl_tv_all_multi",
+                        )
 else:
     st.info("Choose **Single Index / Stock** or **All 7 Indices (5 NSE + 2 BSE)** in the sidebar, apply your Fyers Token, and click **Scan**.")
