@@ -1791,7 +1791,7 @@ def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
 
     if next_ohlc_auto and next_ohlc_auto["close"] > 0:
         cmp_df = build_verdict_comparison_table(verdict_obj, next_ohlc_auto, next_dt_lbl)
-        t3.markdown(cmp_df.to_markdown(index=False))
+        t3.table(cmp_df)
     else:
         t3.info("Upload the next day's Bhavcopy (to auto-compare historical dates) or click Fetch Live/Today OHLC from Fyers / enter today's OHLC above.")
     t4.markdown("### 🚀 Advance Breakout & Multi-Day (3D) Institutional Accumulation Radar")
