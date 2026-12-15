@@ -1700,6 +1700,27 @@ def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
         use_container_width=True, hide_index=True
     )
     t3.divider()
+    if key_prefix.startswith("index1"):
+        with t3.expander("🌐 Multi-Index EOD Verdict Summary (NIFTY | BANKNIFTY | SENSEX)", expanded=True):
+            target_indices = ["NIFTY", "BANKNIFTY", "SENSEX"]
+            m_cols = st.columns(3)
+            for idx_pos, idx_name in enumerate(target_indices):
+                with m_cols[idx_pos]:
+                    sub_sr = fut_df[fut_df["SYMBOL"] == idx_name]
+                    sub_opt = opt_df[opt_df["SYMBOL"] == idx_name].copy()
+                    if not sub_sr.empty and not sub_opt.empty:
+                        v_m = build_drilldown_verdict(sub_sr.iloc[0], sub_opt)
+                        bias_icon = "🔴" if v_m["bias"] == "BEARISH" else ("🟢" if v_m["bias"] == "BULLISH" else "🟡")
+                        st.markdown(f"#### {bias_icon} {idx_name} — `{v_m['bias']}`")
+                        st.caption(
+                            f"Spot: **{v_m['spot_close']:,.2f}** | PCR: **{v_m['pcr']}** | "
+                            f"Max Pain: **{v_m['max_pain']}** | Wall: **{v_m['call_wall']} CE**"
+                        )
+                        for b_line in v_m["bullets"]:
+                            st.markdown(f"* {b_line}")
+                    else:
+                        st.info(f"{idx_name} data not present in selected Bhavcopy.")
+        t3.divider()
     sel = t3.selectbox("🔍 Drill Down Into Strike-Level Option Chain", sorted(fut_df["SYMBOL"].unique()), key=f"{key_prefix}_sel")
     sr = fut_df[fut_df["SYMBOL"] == sel].iloc[0]
     m1, m2, m3, m4 = t3.columns(4)
