@@ -212,6 +212,8 @@ def scan_single_instrument(fyers, exch, sym, exp_code, scan_date, base_strike, s
 
 def apply_paired_option_signals_and_levels(rows, sl_col_choice, rr_mult, min_vol_mult):
     """Pairs each Strike's CE and PE, applies Volume filter, and computes Entry / SL / Target."""
+    if not rows:
+        return []
     ce_by_strike = {r["Strike"]: r for r in rows if r["Type"] == "CE"}
     pe_by_strike = {r["Strike"]: r for r in rows if r["Type"] == "PE"}
 
@@ -237,6 +239,109 @@ def apply_paired_option_signals_and_levels(rows, sl_col_choice, rr_mult, min_vol
 
         elif r["Type"] == "PE":
             pe_up = (r["5m_Status"] == "ABOVE" and r["15m_Status"] == "ABOVE" and r["30m_Status"] == "ABOVE")
+            pe_gt_ph = (r["Prev_High"] > 0 and r["LTP"] > r["Prev_High"])
+            ce_opp = ce_by_strike.get(k)
+            ce_dn = bool(ce_opp and ce_opp["5m_Status"] == "BELOW" and ce_opp["15m_Status"] == "BELOW" and ce_opp["30m_Status"] == "BELOW")
+            ce_lt_pl = bool(ce_opp and ce_opp["Prev_Low"] > 0 and ce_opp["LTP"] < ce_opp["Prev_Low"])
+
+            if pe_up and pe_gt_ph and ce_dn and ce_lt_pl:
+                r["Signal"] = "DOUBLE CONFIRM PE BUY (PE>ORB+PrevH & CE<ORB+PrevL)"
+            elif pe_up and pe_gt_ph:
+                r["Signal"] = "PE BUY (3-ORB + >Prev_H)"
+            elif pe_up and ce_dn and ce_lt_pl:
+                r["Signal"] = "PE BUY (3-ORB + CE<ORB+PrevL)"
+            elif pe_up:
+                r["Signal"] = "PE 3-ORB UP"
+            elif r["5m_Status"] == "BELOW" and r["15m_Status"] == "BELOW" and r["30m_Status"] == "BELOW" and r["Prev_Low"] > 0 and r["LTP"] < r["Prev_Low"]:
+                r["Signal"] = "PE BREAKDOWN (<3-ORB & <Prev_L)"
+
+        if r["Type"] in ["CE", "PE"] and min_vol_mult > 0 and r["Signal"] != "-":
+            if r["Vol_Ratio_Num"] >= min_vol_mult:
+                r["Signal"] = f"{r['Signal']} [VOL {r['Vol_Ratio']}]"
+
+        is_bull_breakout = (r["30m_Status"] == "ABOVE" and r["30m_H"] > 0)
+        if is_bull_breakout:
+            entry_px = r["30m_H"]
+            sl_px = r.get(sl_col_choice, 0.0)
+            if sl_px <= 0 or sl_px >= entry_px:
+                sl_px = r["15m_L"] if 0 < r["15m_L"] < entry_px else r["5m_L"]
+            risk = max(entry_px - sl_px, 0.05)
+            tgt_px = round(entry_px + (risk * rr_mult), 2)
+            r["Entry"] = round(entry_px, 2)
+            r["SL"] = round(sl_px, 2)
+            r["Target"] = tgt_px
+        else:
+            r["Entry"] = 0.0
+            r["SL"] = 0.0
+            r["Target"] = 0.0
+
+    return rows
+
+def fyers_exp_to_tv_yymmdd(exp_code, scan_date, is_bse=False):
+    code = exp_code.upper().strip()
+    yy = code[:2]
+    m_rev = {"1": "01", "2": "02", "3": "03", "4": "04", "5": "05", "6": "06", "7": "07", "8": "08", "9": "09", "O": "10", "N": "11", "D": "12"}
+    if len(code) == 5 and code[2] in m_rev and code[3:].isdigit():
+        return f"{yy}{m_rev[code[2]]}{code[3:]}"
+    try:
+        target_wd = 3 if is_bse else 1
+        m_num = dt.datetime.strptime(code[2:5], "%b").month
+        yr_num = 2000 + int(yy)
+        nxt_m = dt.date(yr_num + (1 if m_num == 12 else 0), 1 if m_num == 12 else m_num + 1, 1)
+        last_day = nxt_m - dt.timedelta(days=1)
+        while last_day.weekday() != target_wd:
+            last_day -= dt.timedelta(days=1)
+        return last_day.strftime("%y%m%d")
+    except Exception:
+        return scan_date.strftime("%y%m%d")
+
+def build_tv_watchlist_and_pine(rows, scan_date):
+    tv_spot_map = {
+        "NIFTY": "NSE:NIFTY", "BANKNIFTY": "NSE:BANKNIFTY", "FINNIFTY": "NSE:FINNIFTY",
+        "MIDCPNIFTY": "NSE:MIDCPNIFTY", "NIFTYNXT50": "NSE:NIFTYNXT50",
+        "SENSEX": "BSE:SENSEX", "BANKEX": "BSE:BANKEX",
+    }
+    spot_tkrs, ce_tkrs, pe_tkrs, pine_entries = [], [], [], []
+
+    for r in rows:
+        sym = r["Symbol"]
+        exch_pfx = "BSE" if sym in ["SENSEX", "BANKEX"] else "NSE"
+        exp_fyers = r.get("Expiry", calc_fyers_expiry("Indices" if sym in tv_spot_map else "F&O Stocks", sym, scan_date))
+        tv_dt = fyers_exp_to_tv_yymmdd(exp_fyers, scan_date, is_bse=(exch_pfx == "BSE"))
+        st_int = int(r["Strike"])
+
+        if r["Type"] == "SPOT":
+            tv_sym = tv_spot_map.get(sym, f"{exch_pfx}:{sym}")
+            if tv_sym not in spot_tkrs:
+                spot_tkrs.append(tv_sym)
+            key = f"{sym}_0_SPOT"
+        elif r["Type"] == "CE":
+            tv_opt_sym = {"SENSEX": "BSX", "BANKEX": "BKX"}.get(sym, sym)
+            tv_sym = f"{exch_pfx}:{tv_opt_sym}{tv_dt}C{st_int}"
+            if tv_sym not in ce_tkrs:
+                ce_tkrs.append(tv_sym)
+            key = f"{tv_opt_sym}_{st_int}_CE"
+        elif r["Type"] == "PE":
+            tv_opt_sym = {"SENSEX": "BSX", "BANKEX": "BKX"}.get(sym, sym)
+            tv_sym = f"{exch_pfx}:{tv_opt_sym}{tv_dt}P{st_int}"
+            if tv_sym not in pe_tkrs:
+                pe_tkrs.append(tv_sym)
+            key = f"{tv_opt_sym}_{st_int}_PE"
+
+        sig_clean = r["Signal"].replace(":", "-").replace(",", ";")
+        pine_entries.append(
+            f"{key}:{r['Prev_Close']}:{r['5m_H']}:{r['5m_L']}:{r['15m_H']}:{r['15m_L']}:{r['30m_H']}:{r['30m_L']}:{sig_clean}"
+        )
+
+    wl_lines = []
+    if spot_tkrs:
+        wl_lines.extend(["###SPOT"] + spot_tkrs)
+    if ce_tkrs:
+        wl_lines.extend(["###CE_STRIKES"] + ce_tkrs)
+    if pe_tkrs:
+        wl_lines.extend(["###PE_STRIKES"] + pe_tkrs)
+
+    return "\n".join(wl_lines), ",".join(pine_entries)
 st.sidebar.header("1. Scan Mode & Instrument")
 scan_date = st.sidebar.date_input("Trading Date", value=dt.date.today())
 scan_mode = st.sidebar.radio(
