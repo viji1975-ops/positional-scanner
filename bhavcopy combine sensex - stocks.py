@@ -1590,15 +1590,15 @@ def build_verdict_comparison_table(verdict, next_ohlc, next_dt_label):
 
     if verdict["bias"] == "BEARISH":
         imp_z = f"{sz_lo}–{sz_hi} acts as a supply zone once initial morning liquidity fades."
-     if o >= sz_lo and c <= sz_hi:
-         real_z = f"Morning buyers briefly trapped {sz_lo}–{sz_hi} CE writers up to {h:,.2f}, then faded back inside the zone to {c:,.2f}."
-         al_z = "Confirmed (after morning bull trap)"
-     elif c < sz_lo:
-         real_z = f"Rejected below {sz_hi} and closed beneath {sz_lo} at {c:,.2f}."
-         al_z = "Confirmed"
-     else:
-         real_z = f"Sustained above {sz_hi} and closed at {c:,.2f}."
-         al_z = "Breached"
+    if o >= sz_lo and c <= sz_hi:
+        real_z = f"Morning buyers briefly trapped {sz_lo}–{sz_hi} CE writers up to {h:,.2f}, then faded back inside the zone to {c:,.2f}."
+        al_z = "Confirmed (after morning bull trap)"
+    elif c < sz_lo:
+        real_z = f"Rejected below {sz_hi} and closed beneath {sz_lo} at {c:,.2f}."
+        al_z = "Confirmed"
+    else:
+        real_z = f"Sustained above {sz_hi} and closed at {c:,.2f}."
+        al_z = "Breached"
         rows.append({
             "Scanner Metric / Signal": f"ITM/ATM Call Writing ({sz_lo} – {sz_hi} CE)",
             "Implied Verdict": imp_z,
