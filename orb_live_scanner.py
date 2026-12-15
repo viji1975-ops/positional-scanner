@@ -76,7 +76,7 @@ def analyze_orb_5m(fyers, ticker, scan_date):
         "symbol": ticker, "resolution": "5", "date_format": "1",
         "range_from": d_str, "range_to": d_str, "cont_flag": "1"
     })
-    if r.get("s") != "ok" or not r.get("candles"):
+    if not isinstance(r, dict) or r.get("s") != "ok" or not r.get("candles"):
         return None
 
     prev_high, prev_low, prev_close = 0.0, 0.0, 0.0
@@ -87,18 +87,19 @@ def analyze_orb_5m(fyers, ticker, scan_date):
             "symbol": ticker, "resolution": "D", "date_format": "1",
             "range_from": d_prev_from, "range_to": d_prev_to, "cont_flag": "1"
         })
-        if rd.get("s") == "ok" and rd.get("candles"):
+        if isinstance(rd, dict) and rd.get("s") == "ok" and rd.get("candles"):
             lc = rd["candles"][-1]
             prev_high = round(float(lc[2]), 2)
             prev_low = round(float(lc[3]), 2)
             prev_close = round(float(lc[4]), 2)
     except Exception:
-        prev_high, prev_low, prev_close = 0.0, 0.0, 0.0
+        pass
 
     ist = dt.timezone(dt.timedelta(hours=5, minutes=30))
     bars = []
     for row in r["candles"]:
-        hhmm = dt.datetime.fromtimestamp(row[0], tz=ist).strftime("%H:%M")
+        ts_val = int(row[0])
+        hhmm = dt.datetime.fromtimestamp(ts_val, tz=ist).strftime("%H:%M")
         if "09:15" <= hhmm <= "15:30":
             vol_val = float(row[5]) if len(row) > 5 and row[5] is not None else 0.0
             bars.append({
@@ -109,6 +110,21 @@ def analyze_orb_5m(fyers, ticker, scan_date):
                 "close": float(row[4]),
                 "vol": vol_val,
             })
+
+    if not bars:
+        for row in r["candles"]:
+            ts_val = int(row[0])
+            hhmm = dt.datetime.fromtimestamp(ts_val, tz=ist).strftime("%H:%M")
+            vol_val = float(row[5]) if len(row) > 5 and row[5] is not None else 0.0
+            bars.append({
+                "time": hhmm,
+                "open": float(row[1]),
+                "high": float(row[2]),
+                "low": float(row[3]),
+                "close": float(row[4]),
+                "vol": vol_val,
+            })
+
     if not bars:
         return None
 
