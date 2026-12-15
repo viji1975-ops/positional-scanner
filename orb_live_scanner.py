@@ -228,6 +228,14 @@ def apply_paired_option_signals_and_levels(rows, sl_col_choice, rr_mult, min_vol
         k = r["Strike"]
         r["Reversal_Role"] = "-"
 
+        # Deep-dip rebound condition: reclaimed 30m_L by +15% or crossed above Prev_Close
+        rebound_ok = (
+            r["5m_Status"] == "ABOVE"
+            or r["15m_Status"] == "ABOVE"
+            or (r["30m_L"] > 0 and r["LTP"] > r["30m_L"] * 1.15 and r["30m_Status"] != "BELOW")
+            or (r["Prev_Close"] > 0 and r["LTP"] > r["Prev_Close"] and r["30m_Status"] != "BELOW")
+        )
+
         if r["Type"] == "CE":
             ce_up = (r["5m_Status"] == "ABOVE" and r["15m_Status"] == "ABOVE" and r["30m_Status"] == "ABOVE")
             ce_gt_ph = (r["Prev_High"] > 0 and r["LTP"] > r["Prev_High"])
@@ -248,7 +256,7 @@ def apply_paired_option_signals_and_levels(rows, sl_col_choice, rr_mult, min_vol
 
             if r.get("Failed_30m_Bull"):
                 r["Reversal_Role"] = f"TRAPPED CE (Failed 30m_H @ {r.get('Fail_Time', '-')})"
-            elif any_pe_failed and (r["5m_Status"] == "ABOVE" or r["15m_Status"] == "ABOVE"):
+            elif any_pe_failed and rebound_ok and not r.get("Failed_30m_Bull"):
                 r["Reversal_Role"] = "REVERSAL CE BUY (PE Failed 30m ORB)"
 
         elif r["Type"] == "PE":
@@ -271,7 +279,7 @@ def apply_paired_option_signals_and_levels(rows, sl_col_choice, rr_mult, min_vol
 
             if r.get("Failed_30m_Bull"):
                 r["Reversal_Role"] = f"TRAPPED PE (Failed 30m_H @ {r.get('Fail_Time', '-')})"
-            elif any_ce_failed and (r["5m_Status"] == "ABOVE" or r["15m_Status"] == "ABOVE"):
+            elif any_ce_failed and rebound_ok and not r.get("Failed_30m_Bull"):
                 r["Reversal_Role"] = "REVERSAL PE BUY (CE Failed 30m ORB)"
 
         if r["Type"] in ["CE", "PE"] and min_vol_mult > 0 and r["Signal"] != "-":
@@ -279,7 +287,7 @@ def apply_paired_option_signals_and_levels(rows, sl_col_choice, rr_mult, min_vol
                 r["Signal"] = f"{r['Signal']} [VOL {r['Vol_Ratio']}]"
 
         is_bull_breakout = (r["30m_Status"] == "ABOVE" and r["30m_H"] > 0)
-        is_rev_buy = ("REVERSAL" in r["Reversal_Role"] and r["5m_H"] > 0)
+        is_rev_buy = ("REVERSAL" in r["Reversal_Role"] and r["30m_L"] > 0)
 
         if is_bull_breakout:
             entry_px = r["30m_H"]
@@ -291,8 +299,13 @@ def apply_paired_option_signals_and_levels(rows, sl_col_choice, rr_mult, min_vol
             r["SL"] = round(sl_px, 2)
             r["Target"] = round(entry_px + (risk * rr_mult), 2)
         elif is_rev_buy:
-            entry_px = r["15m_H"] if (r["15m_Status"] == "ABOVE" and r["15m_H"] > 0) else r["5m_H"]
-            sl_px = r["5m_L"] if 0 < r["5m_L"] < entry_px else round(entry_px * 0.85, 2)
+            # For deep-dip reversals, Entry is 30m_L reclaim (or 15m_H if already above), SL is 30m_L * 0.85
+            if r["15m_Status"] == "ABOVE" and r["15m_H"] > 0:
+                entry_px = r["15m_H"]
+                sl_px = r["15m_L"] if 0 < r["15m_L"] < entry_px else round(entry_px * 0.85, 2)
+            else:
+                entry_px = round(r["30m_L"] * 1.15, 2)
+                sl_px = round(r["30m_L"] * 0.90, 2)
             risk = max(entry_px - sl_px, 0.05)
             r["Entry"] = round(entry_px, 2)
             r["SL"] = round(sl_px, 2)
