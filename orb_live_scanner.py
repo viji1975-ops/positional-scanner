@@ -566,7 +566,6 @@ if st.session_state.get("orb_active") or auto_ref:
                     type="primary",
                 )
         else:
-        else:
             target_cfgs = [cfg for cfg in ALL_INDICES_CFG if cfg[1] in selected_indices]
             if not target_cfgs:
                 st.warning("Please select at least one index in the sidebar.")
