@@ -1599,12 +1599,12 @@ def build_verdict_comparison_table(verdict, next_ohlc, next_dt_label):
         else:
             real_z = f"Sustained above {sz_hi} and closed at {c:,.2f}."
             al_z = "Breached"
-            rows.append({
-                "Scanner Metric / Signal": f"ITM/ATM Call Writing ({sz_lo} – {sz_hi} CE)",
-                "Implied Verdict": imp_z,
-                f"Market Reality ({next_dt_label})": real_z,
-                "Alignment": al_z
-            })
+        rows.append({
+            "Scanner Metric / Signal": f"ITM/ATM Call Writing ({sz_lo} – {sz_hi} CE)",
+            "Implied Verdict": imp_z,
+            f"Market Reality ({next_dt_label})": real_z,
+            "Alignment": al_z
+        })
     elif verdict["bias"] == "BULLISH":
         imp_z = f"{sz_lo}–{sz_hi} acts as a demand zone on morning dips."
         if o <= sz_hi and c > sz_hi:
