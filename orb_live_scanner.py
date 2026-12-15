@@ -186,7 +186,8 @@ def analyze_orb_5m(fyers, ticker, scan_date):
         signal = "-"
     touched_30h = bool(orb30_h and len(bars) > 6 and any(b["high"] > orb30_h for b in bars[6:]))
     fail_time = next((b["time"] for b in bars[6:] if orb30_h and b["close"] < orb30_h and touched_30h), "-")
-    failed_30m_bull = touched_30h and (ltp < orb30_h) and (s15 == "BELOW" or s30 == "BELOW")
+    failed_30m_bull = touched_30h and (orb30_h is not None) and (ltp < orb30_h)
+    
 
     return {
         "Prev_High": prev_high, "Prev_Low": prev_low, "Prev_Close": prev_close,
