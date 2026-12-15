@@ -1432,6 +1432,207 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
     out["Conviction_Score"] = (out["_base_score"] + sec_pts).round(1)
     out = out.sort_values(by=["Conviction_Score", "Proj_Vol_Spike"], ascending=[False, False]).reset_index(drop=True)
     return out.drop(columns=["Direction", "_base_score"])
+def build_drilldown_verdict(sr, st_df_all, step_override=None, window_steps=5):
+    """Generates Section 1 (Automated EOD Verdict) for any selected Index or Stock around its EOD Close."""
+    sym = str(sr["SYMBOL"]).strip()
+    spot_close = float(sr["CLOSE"])
+    pcr = float(sr["PCR"])
+    max_pain = float(sr["MAX_PAIN"])
+    net_ce_chg = float(sr["NET_CE_CHG"])
+    net_pe_chg = float(sr["NET_PE_CHG"])
+    call_wall_k = int(float(str(sr["CALL_WALL"]).split()[0]))
+    put_floor_k = int(float(str(sr["PUT_FLOOR"]).split()[0]))
+    inst_bias_raw = str(sr["INST_BIAS"])
+
+    strikes_sorted = sorted(st_df_all["STRIKE"].unique())
+    if step_override:
+        step = step_override
+    elif len(strikes_sorted) >= 2:
+        diffs = np.diff(strikes_sorted)
+        positive_diffs = diffs[diffs > 0]
+        step = float(np.median(positive_diffs)) if len(positive_diffs) > 0 else 100.0
+    else:
+        step = 50.0 if sym in ("NIFTY", "FINNIFTY") else 100.0
+
+    atm_strike = round(spot_close / step) * step
+    min_k = atm_strike - (window_steps * step)
+    max_k = atm_strike + (window_steps * step)
+
+    focus_df = st_df_all[(st_df_all["STRIKE"] >= min_k) & (st_df_all["STRIKE"] <= max_k)].copy()
+    fmt_k = lambda v: int(v) if float(v).is_integer() else round(float(v), 2)
+
+    if "BEARISH" in inst_bias_raw or (pcr <= 0.90 and net_ce_chg > 0):
+        bias = "BEARISH"
+    elif "BULLISH" in inst_bias_raw or (pcr >= 1.15 and net_pe_chg > 0):
+        bias = "BULLISH"
+    else:
+        bias = "NEUTRAL / RANGE-BOUND"
+
+    bullets = []
+
+    if bias == "BEARISH":
+        itm_ce = focus_df[
+            (focus_df["OPTION_TYP"] == "CE") &
+            (focus_df["STRIKE"] <= atm_strike + step) &
+            (focus_df["OI_ACTION"].isin(["Addition", "Massive Addition"]))
+        ].sort_values("STRIKE")
+        if not itm_ce.empty:
+            s_lo, s_hi = fmt_k(itm_ce["STRIKE"].min()), fmt_k(itm_ce["STRIKE"].max())
+            details = ", ".join([f"`{fmt_k(r['STRIKE'])} CE ({r['OI_CHG_%']:+.2f}%)`" for _, r in itm_ce.head(5).iterrows()])
+            bullets.append(
+                f"**Aggressive ITM & ATM Call Writing (`{s_lo} CE` – `{s_hi} CE`):** Even with Spot at `{spot_close:,.2f}`, "
+                f"institutions wrote Calls at {details}. Writing ITM calls below spot signals institutional conviction for a breakdown below `{s_lo}`."
+            )
+            supply_zone = (s_lo, s_hi)
+        else:
+            supply_zone = (fmt_k(atm_strike), fmt_k(atm_strike + step))
+    elif bias == "BULLISH":
+        itm_pe = focus_df[
+            (focus_df["OPTION_TYP"] == "PE") &
+            (focus_df["STRIKE"] >= atm_strike - step) &
+            (focus_df["OI_ACTION"].isin(["Addition", "Massive Addition"]))
+        ].sort_values("STRIKE")
+        if not itm_pe.empty:
+            s_lo, s_hi = fmt_k(itm_pe["STRIKE"].min()), fmt_k(itm_pe["STRIKE"].max())
+            details = ", ".join([f"`{fmt_k(r['STRIKE'])} PE ({r['OI_CHG_%']:+.2f}%)`" for _, r in itm_pe.head(5).iterrows()])
+            bullets.append(
+                f"**Aggressive ITM & ATM Put Writing (`{s_lo} PE` – `{s_hi} PE`):** With Spot at `{spot_close:,.2f}`, "
+                f"institutions wrote Puts at {details}. Writing ITM puts above spot signals conviction for a rally above `{s_hi}`."
+            )
+            supply_zone = (s_lo, s_hi)
+        else:
+            supply_zone = (fmt_k(atm_strike - step), fmt_k(atm_strike))
+    else:
+        supply_zone = (fmt_k(atm_strike - step), fmt_k(atm_strike + step))
+
+    windup_side = "PE" if bias == "BEARISH" else "CE"
+    windups = focus_df[
+        (focus_df["OPTION_TYP"] == windup_side) &
+        (focus_df["OI_ACTION"].isin(["Windup", "Massive Windup"]))
+    ].sort_values("OI_CHG_%")
+    windup_txt = ""
+    if not windups.empty:
+        w_items = ", ".join([f"`{fmt_k(r['STRIKE'])} {windup_side} ({r['OI_CHG_%']:+.2f}%)`" for _, r in windups.head(2).iterrows()])
+        windup_txt = f" — highlighted by {windup_side} windups at {w_items}"
+
+    bullets.append(
+        f"**Net OI Divergence (`{net_ce_chg:+,.0f}` CE vs. `{net_pe_chg:+,.0f}` PE):** "
+        f"Across the chain, PCR stands at `{pcr}` (**{bias}**){windup_txt}."
+    )
+
+    mp_diff = spot_close - max_pain
+    mp_dir = "Downward" if mp_diff > 0 else ("Upward" if mp_diff < 0 else "Pinned")
+    bullets.append(
+        f"**{abs(mp_diff):,.0f}-Point {mp_dir} Max Pain Pull:** With Spot at `{spot_close:,.2f}` and **Max Pain at `{fmt_k(max_pain)}`**, "
+        f"option sellers positioned for a ~{abs(mp_diff):,.0f}-point move toward `{fmt_k(max_pain)}`."
+    )
+
+    if bias == "BEARISH" and put_floor_k > spot_close and net_pe_chg < 0:
+        bullets.append(
+            f"**Note on `{put_floor_k} PE` Label:** Although the dashboard card lists `{put_floor_k} PE` as the highest cumulative Put OI strike, "
+            f"its deep ITM status (`Spot: {spot_close:,.2f}`) combined with net Put unwinding (`{net_pe_chg:+,.0f}`) means Put writers are retreating rather than defending upside levels."
+        )
+    elif bias == "BULLISH" and call_wall_k < spot_close and net_ce_chg < 0:
+        bullets.append(
+            f"**Note on `{call_wall_k} CE` Label:** Although the dashboard card lists `{call_wall_k} CE` as the highest cumulative Call OI strike, "
+            f"its deep ITM status (`Spot: {spot_close:,.2f}`) combined with net Call unwinding (`{net_ce_chg:+,.0f}`) means Call writers are covering rather than capping upside."
+        )
+
+    return {
+        "sym": sym,
+        "spot_close": spot_close,
+        "bias": bias,
+        "pcr": pcr,
+        "net_ce_chg": net_ce_chg,
+        "net_pe_chg": net_pe_chg,
+        "max_pain": fmt_k(max_pain),
+        "call_wall": call_wall_k,
+        "put_floor": put_floor_k,
+        "supply_zone": supply_zone,
+        "bullets": bullets
+    }
+
+
+def build_verdict_comparison_table(verdict, next_ohlc, next_dt_label):
+    """Generates Section 2 (Verdict Comparison Table) against Next-Day Open, High, Low, Close."""
+    o, h, l, c = float(next_ohlc["open"]), float(next_ohlc["high"]), float(next_ohlc["low"]), float(next_ohlc["close"])
+    prev_c = verdict["spot_close"]
+    mp = float(verdict["max_pain"])
+    cw = float(verdict["call_wall"])
+    pf = float(verdict["put_floor"])
+    sz_lo, sz_hi = verdict["supply_zone"]
+
+    rows = []
+
+    if verdict["bias"] == "BEARISH":
+        implied = "Rallies will be sold into; net downside bias."
+        drop_from_hi = h - c
+        reality = f"Opened at {o:,.2f}, spiked to {h:,.2f}, reversed {drop_from_hi:,.2f} pts from high to close at {c:,.2f} ({c - prev_c:+.2f} vs prev close)."
+        align = "Confirmed" if c < prev_c else "Invalidated (Short Squeeze)"
+    elif verdict["bias"] == "BULLISH":
+        implied = "Dips will be bought into; net upside bias."
+        rally_from_lo = c - l
+        reality = f"Opened at {o:,.2f}, dipped to {l:,.2f}, rallied {rally_from_lo:,.2f} pts from low to close at {c:,.2f} ({c - prev_c:+.2f} vs prev close)."
+        align = "Confirmed" if c > prev_c else "Invalidated (Long Unwinding)"
+    else:
+        implied = "Two-sided consolidation within option walls."
+        reality = f"Traded in range {l:,.2f} – {h:,.2f}, settling at {c:,.2f}."
+        align = "Confirmed"
+
+    rows.append({
+        "Scanner Metric / Signal": f"Institutional Bias: {verdict['bias']} (PCR: {verdict['pcr']}) & {verdict['net_ce_chg']:+,.0f} Net CE",
+        "Implied Verdict": implied,
+        f"Market Reality ({next_dt_label})": reality,
+        "Alignment": align
+    })
+
+    if verdict["bias"] == "BEARISH":
+        imp_z = f"{sz_lo}–{sz_hi} acts as a supply zone once initial morning liquidity fades."
+        if o >= sz_lo and c < sz_lo:
+            real_z = f"Morning buyers briefly trapped {sz_lo}–{sz_hi} CE writers up to {h:,.2f}, then broke down below {sz_lo} to {c:,.2f}."
+            al_z = "Confirmed (after morning bull trap)"
+        elif c < sz_lo:
+            real_z = f"Rejected below {sz_hi} and closed beneath {sz_lo} at {c:,.2f}."
+            al_z = "Confirmed"
+        else:
+            real_z = f"Sustained above {sz_hi} and closed at {c:,.2f}."
+            al_z = "Breached"
+        rows.append({
+            "Scanner Metric / Signal": f"ITM/ATM Call Writing ({sz_lo} – {sz_hi} CE)",
+            "Implied Verdict": imp_z,
+            f"Market Reality ({next_dt_label})": real_z,
+            "Alignment": al_z
+        })
+    elif verdict["bias"] == "BULLISH":
+        imp_z = f"{sz_lo}–{sz_hi} acts as a demand zone on morning dips."
+        if o <= sz_hi and c > sz_hi:
+            real_z = f"Morning dip trapped {sz_lo}–{sz_hi} PE writers down to {l:,.2f}, then rallied above {sz_hi} to {c:,.2f}."
+            al_z = "Confirmed (after morning bear trap)"
+        elif c > sz_hi:
+            real_z = f"Held above {sz_lo} and closed above {sz_hi} at {c:,.2f}."
+            al_z = "Confirmed"
+        else:
+            real_z = f"Broke below {sz_lo} and closed at {c:,.2f}."
+            al_z = "Breached"
+        rows.append({
+            "Scanner Metric / Signal": f"ITM/ATM Put Writing ({sz_lo} – {sz_hi} PE)",
+            "Implied Verdict": imp_z,
+            f"Market Reality ({next_dt_label})": real_z,
+            "Alignment": al_z
+        })
+
+    dist_pct = abs(c - mp) / mp * 100.0 if mp > 0 else 99.0
+    if verdict["bias"] == "BEARISH":
+        mp_real = f"Intraday selling bottomed at {l:,.2f} before settling at {c:,.2f} — within {dist_pct:.2f}% of {int(mp)}."
+    else:
+        mp_real = f"Intraday rally reached {h:,.2f} before settling at {c:,.2f} — within {dist_pct:.2f}% of {int(mp)}."
+
+    rows.append({
+        "Scanner Metric / Signal": f"Max Pain Strike: {int(mp)}",
+        "Implied Verdict": f"Gravitational pull from {prev_c:,.2f} toward {int(mp)}.",
+        f"Market Reality ({next_dt_label})": mp_real,
+        "Alignment": "Exact Hit" if dist_pct <= 0.25 else ("Directional Pull" if abs(c - mp) < abs(prev_c - mp) else "Missed")
+    })
 
 def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
     """Renders the 4-Tab Positional & Option Buying UI cleanly inside index1 or stocks1."""
@@ -1495,7 +1696,85 @@ def render_scanner_1_tabs(fut_df, opt_df, key_prefix):
     if only_act:
         st_df = st_df[st_df["OI_ACTION"] != "Neutral"]
     t3.dataframe(st_df[["STRIKE", "OPTION_TYP", "CLOSE", "PREV_OI", "OPEN_INT", "CHG_IN_OI", "OI_CHG_%", "OI_ACTION"]], use_container_width=True, hide_index=True)
+    # ==========================================================================
+    # AUTOMATED EOD VERDICT & NEXT-DAY MARKET COMPARISON (FOR SELECTED SYMBOL)
+    # ==========================================================================
+    t3.divider()
+    st_full_sym = opt_df[opt_df["SYMBOL"] == sel].copy()
+    cur_trade_dt = str(st_full_sym["TradDt"].iloc[0]) if not st_full_sym.empty else ""
+    verdict_obj = build_drilldown_verdict(sr, st_full_sym)
 
+    t3.markdown(f"### 🧠 1. What the {cur_trade_dt} EOD Data Reveals — {sel}")
+    for b_txt in verdict_obj["bullets"]:
+        t3.markdown(f"* {b_txt}")
+
+    t3.divider()
+    t3.markdown(f"### ⚖️ 2. Verdict Comparison: {sel} Scanner Signals vs. Next-Day Market Move")
+
+    next_ohlc_auto = None
+    next_dt_lbl = "Next Session"
+    if "fo_df" in globals() and not fo_df.empty and cur_trade_dt:
+        future_dts = sorted([d for d in fo_df["TradDt"].unique() if str(d) > cur_trade_dt])
+        if future_dts:
+            nxt_d = future_dts[0]
+            nxt_fut = fo_df[
+                (fo_df["TradDt"] == nxt_d) &
+                (fo_df["TckrSymb"].astype(str).str.strip() == sel) &
+                (fo_df["FinInstrmTp"].isin(["IDF", "STF"]))
+            ].sort_values("XpryDt")
+            if not nxt_fut.empty:
+                nf_row = nxt_fut.iloc[0]
+                next_ohlc_auto = {
+                    "open": float(nf_row["OpnPric"]),
+                    "high": float(nf_row["HghPric"]),
+                    "low": float(nf_row["LwPric"]),
+                    "close": float(nf_row["ClsPric"])
+                }
+                next_dt_lbl = f"{nxt_d} Bhavcopy"
+
+    if next_ohlc_auto is None:
+        c_fy1, c_fy2 = t3.columns(2)
+        use_fyers_cmp = c_fy1.button(f"📡 Fetch Live/Today OHLC from Fyers ({sel})", key=f"{key_prefix}_fy_cmp_{sel}")
+        if use_fyers_cmp:
+            cid_c = st.session_state.get("fyers_client_id", "")
+            tok_c = st.session_state.get("fyers_access_token", "")
+            if cid_c and tok_c:
+                try:
+                    from fyers_apiv3 import fyersModel
+                    fy_c = fyersModel.FyersModel(client_id=cid_c.strip(), is_async=False, token=tok_c.strip(), log_path="")
+                    q_sym_c = INDEX_SPOT_FYERS.get(sel, f"NSE:{sel}-INDEX") if key_prefix.startswith("index1") else f"NSE:{sel}-EQ"
+                    q_resp_c = fy_c.quotes({"symbols": q_sym_c})
+                    if q_resp_c.get("s") == "ok" and q_resp_c.get("d"):
+                        v_c = q_resp_c["d"][0].get("v", {})
+                        if float(v_c.get("lp", 0)) > 0:
+                            next_ohlc_auto = {
+                                "open": float(v_c.get("open_price", 0)),
+                                "high": float(v_c.get("high_price", 0)),
+                                "low": float(v_c.get("low_price", 0)),
+                                "close": float(v_c.get("lp", 0))
+                            }
+                            next_dt_lbl = "Live / Today Fyers"
+                except Exception as ex_c:
+                    t3.warning(f"Fyers OHLC Fetch Note: {ex_c}")
+            else:
+                t3.warning("⚠️ Enter Fyers credentials in the sidebar first.")
+
+    with t3.expander("✏️ Manual / Custom Next-Day OHLC Override", expanded=(next_ohlc_auto is None)):
+        oc1, oc2, oc3, oc4 = st.columns(4)
+        m_o = oc1.number_input("Open", value=float(next_ohlc_auto["open"]) if next_ohlc_auto else 0.0, step=10.0, key=f"{key_prefix}_cmp_o_{sel}")
+        m_h = oc2.number_input("High", value=float(next_ohlc_auto["high"]) if next_ohlc_auto else 0.0, step=10.0, key=f"{key_prefix}_cmp_h_{sel}")
+        m_l = oc3.number_input("Low", value=float(next_ohlc_auto["low"]) if next_ohlc_auto else 0.0, step=10.0, key=f"{key_prefix}_cmp_l_{sel}")
+        m_c = oc4.number_input("Close", value=float(next_ohlc_auto["close"]) if next_ohlc_auto else 0.0, step=10.0, key=f"{key_prefix}_cmp_c_{sel}")
+        if m_o > 0 and m_h > 0 and m_l > 0 and m_c > 0:
+            next_ohlc_auto = {"open": m_o, "high": m_h, "low": m_l, "close": m_c}
+            if next_dt_lbl == "Next Session":
+                next_dt_lbl = "Manual / Today OHLC"
+
+    if next_ohlc_auto and next_ohlc_auto["close"] > 0:
+        cmp_df = build_verdict_comparison_table(verdict_obj, next_ohlc_auto, next_dt_lbl)
+        t3.dataframe(cmp_df, use_container_width=True, hide_index=True)
+    else:
+        t3.info("Upload the next day's Bhavcopy (to auto-compare historical dates) or click Fetch Live/Today OHLC from Fyers / enter today's OHLC above.")
     t4.markdown("### 🚀 Advance Breakout & Multi-Day (3D) Institutional Accumulation Radar")
     active_radar = fut_df[fut_df["BREAKOUT_RADAR"] != "⚪ NO COIL"].sort_values(by="3D_OI_CHG_%", ascending=False, na_position="last")
     t4.dataframe(
