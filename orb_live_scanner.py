@@ -48,6 +48,28 @@ def get_spot_ticker(exch, sym):
     }
     return s_map.get(sym, f"NSE:{sym}-EQ" if exch == "NSE" else f"BSE:{sym}-A")
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_prev_day_close(cid, tok, exch, sym, scan_date):
+    """Fetches the previous trading session's closing price before scan_date."""
+    if not FYERS_OK or not cid or not tok:
+        return None
+    try:
+        fyers = fyersModel.FyersModel(client_id=cid, token=tok, is_async=False, log_path="")
+        d_to = (scan_date - dt.timedelta(days=1)).strftime("%Y-%m-%d")
+        d_from = (scan_date - dt.timedelta(days=10)).strftime("%Y-%m-%d")
+        r = fyers.history(data={
+            "symbol": get_spot_ticker(exch, sym), "resolution": "D", "date_format": "1",
+            "range_from": d_from, "range_to": d_to, "cont_flag": "1"
+        })
+        if r.get("s") == "ok" and r.get("candles"):
+            ist = dt.timezone(dt.timedelta(hours=5, minutes=30))
+            last_c = r["candles"][-1]
+            p_dt = dt.datetime.fromtimestamp(last_c[0], tz=ist).strftime("%d-%b-%y")
+            return round(float(last_c[4]), 2), p_dt
+    except Exception:
+        return None
+    return None
+
 def get_prev_day_close(cid, tok, exch, sym, scan_date):
     """Fetches the previous trading session's closing price before scan_date."""
     if not FYERS_OK or not cid or not tok:
@@ -289,7 +311,14 @@ def build_tv_watchlist_and_pine(rows, scan_date):
     
 st.sidebar.header("1. Scan Mode & Instrument")
 scan_date = st.sidebar.date_input("Trading Date", value=dt.date.today())
-scan_mode = st.sidebar.radio("Scan Scope", ["Single Index / Stock", "All 7 Indices (5 NSE + 2 BSE)"])
+scan_mode = st.sidebar.radio(
+    "Scan Scope",
+    [
+        "Single Index / Stock",
+        "Custom Multi-Index (NIFTY + SENSEX + More)",
+        "All 7 Indices (5 NSE + 2 BSE)",
+    ],
+)
 
 cid_saved = st.session_state.get("orb_cid", "D2B1MP5NVR-100")
 tok_saved = st.session_state.get("orb_tok", "")
@@ -309,10 +338,42 @@ if scan_mode == "Single Index / Stock":
     if prev_info:
         st.sidebar.info(f"**{sym} Prev Close ({prev_info[1]}):** `{prev_info[0]:,.2f}`")
 
-    base_strike = int(st.sidebar.number_input("Center Strike", value=25700, step=5))
+    default_cs = int(round(prev_info[0] / 100) * 100) if prev_info else 25700
+    base_strike = int(st.sidebar.number_input("Center Strike", value=default_cs, step=5))
     step = int(st.sidebar.number_input("Strike Step", value=100, step=5))
     num_strikes = int(st.sidebar.slider("Strikes Each Side (±)", min_value=1, max_value=8, value=4))
+
+elif scan_mode == "Custom Multi-Index (NIFTY + SENSEX + More)":
+    all_idx_names = [cfg[1] for cfg in ALL_INDICES_CFG]
+    selected_indices = st.sidebar.multiselect(
+        "Select Indices to Scan Together",
+        options=all_idx_names,
+        default=["NIFTY", "SENSEX", "BANKNIFTY"],
+    )
+    custom_idx_params = {}
+    for i_exch, i_sym, i_def_step in ALL_INDICES_CFG:
+        if i_sym in selected_indices:
+            with st.sidebar.expander(f"{i_sym} ({i_exch}) Settings", expanded=True):
+                p_info = get_prev_day_close(cid_saved, tok_saved, i_exch, i_sym, scan_date)
+                if p_info:
+                    st.info(f"**{i_sym} Prev Close ({p_info[1]}):** `{p_info[0]:,.2f}`")
+                    def_strike = int(round(p_info[0] / i_def_step) * i_def_step)
+                else:
+                    def_strike = 25900 if i_sym == "NIFTY" else (85000 if i_sym == "SENSEX" else 53000)
+
+                c_strike = int(st.number_input("Center Strike", value=def_strike, step=5, key=f"cs_{i_sym}"))
+                c_step = int(st.number_input("Strike Step", value=i_def_step, step=5, key=f"st_{i_sym}"))
+                c_num = int(st.slider("Strikes Each Side (±)", min_value=1, max_value=8, value=4, key=f"ns_{i_sym}"))
+                c_exp = st.text_input("Fyers Expiry Code", value=calc_fyers_expiry("Indices", i_sym, scan_date), key=f"ex_{i_sym}").upper().strip()
+                custom_idx_params[i_sym] = {
+                    "exch": i_exch,
+                    "center_strike": c_strike,
+                    "step": c_step,
+                    "num_strikes": c_num,
+                    "exp_code": c_exp,
+                }
 else:
+    selected_indices = [cfg[1] for cfg in ALL_INDICES_CFG]
     num_strikes = int(st.sidebar.slider("ATM Strikes Each Side (±)", min_value=1, max_value=5, value=3))
 
 st.sidebar.divider()
@@ -361,7 +422,13 @@ color_hl = st.sidebar.toggle("Highlight High (Green) / Low (Red)", value=True)
 auto_ref = st.sidebar.toggle("Enable Live Auto-Refresh", value=False)
 ref_sec = st.sidebar.selectbox("Refresh Interval (Seconds)", [30, 60, 120], index=1)
 
-btn_label = "Scan All 7 Indices Now" if scan_mode == "All 7 Indices (5 NSE + 2 BSE)" else "Scan Live ORB Now"
+if scan_mode == "Single Index / Stock":
+    btn_label = "Scan Live ORB Now"
+elif scan_mode == "Custom Multi-Index (NIFTY + SENSEX + More)":
+    btn_label = f"Scan {len(selected_indices)} Selected Indices Now"
+else:
+    btn_label = "Scan All 7 Indices Now"
+
 if st.sidebar.button(btn_label, type="primary"):
     st.session_state["orb_active"] = True
 
@@ -499,88 +566,111 @@ if st.session_state.get("orb_active") or auto_ref:
                     type="primary",
                 )
         else:
-            all_rows, matrix_rows = [], []
-            with st.spinner(f"Scanning All 7 Indices (5 NSE + 2 BSE) at {ist_now}..."):
-                for i_exch, i_sym, i_step in ALL_INDICES_CFG:
-                    sp_chk = analyze_orb_5m(fyers, get_spot_ticker(i_exch, i_sym), scan_date)
-                    if not sp_chk:
-                        continue
-                    atm_k = int(round(sp_chk["LTP"] / i_step) * i_step)
-                    i_exp = calc_fyers_expiry("Indices", i_sym, scan_date)
-                    i_rows = apply_paired_option_signals(scan_single_instrument(fyers, i_exch, i_sym, i_exp, scan_date, atm_k, i_step, num_strikes))
-                    if not i_rows:
-                        continue
-                    all_rows.extend(i_rows)
-                    idf = filter_summary_df(pd.DataFrame(i_rows))
-                    matrix_rows.append({
-                        "Exchange": i_exch,
-                        "Index": i_sym,
-                        "ATM": atm_k,
-                        "Spot LTP": sp_chk["LTP"],
-                        "5m ABOVE": ", ".join(idf[idf["5m_Status"] == "ABOVE"]["Instrument"].tolist()) or "-",
-                        "15m ABOVE": ", ".join(idf[idf["15m_Status"] == "ABOVE"]["Instrument"].tolist()) or "-",
-                        "30m ABOVE": ", ".join(idf[idf["30m_Status"] == "ABOVE"]["Instrument"].tolist()) or "-",
-                        "All 3 ORB Signal": ", ".join(idf[idf["Signal"] != "-"]["Instrument"].tolist()) or "-",
-                    })
-
-            if not matrix_rows:
-                st.warning("No intraday 5-min index data available yet.")
+        else:
+            target_cfgs = [cfg for cfg in ALL_INDICES_CFG if cfg[1] in selected_indices]
+            if not target_cfgs:
+                st.warning("Please select at least one index in the sidebar.")
             else:
-                st.caption(f"All-Index Live Scan Updated: **{ist_now}**")
-                st.subheader("Master 7-Index ORB Breakout Matrix (5 NSE + 2 BSE)")
-                st.dataframe(pd.DataFrame(matrix_rows), use_container_width=True, hide_index=True)
+                all_rows, matrix_rows = [], []
+                with st.spinner(f"Scanning {', '.join(selected_indices)} at {ist_now}..."):
+                    for i_exch, i_sym, i_def_step in target_cfgs:
+                        sp_chk = analyze_orb_5m(fyers, get_spot_ticker(i_exch, i_sym), scan_date)
+                        if not sp_chk:
+                            continue
 
-                full_df = pd.DataFrame(all_rows)
-                all3_multi = full_df[full_df["Signal"] != "-"].copy()
-                if not all3_multi.empty:
-                    all3_multi["LogEntry"] = all3_multi.apply(
-                        lambda r: f"[{str(r['30m_Cross']).replace('↑ ', '').replace('↓ ', '')} IST] {r['Symbol']} {r['Instrument']} → {r['Signal']}",
-                        axis=1,
-                    )
-                    curr_set_m = set(all3_multi["LogEntry"].tolist())
+                        if scan_mode == "Custom Multi-Index (NIFTY + SENSEX + More)":
+                            p = custom_idx_params[i_sym]
+                            atm_k = p["center_strike"]
+                            i_step = p["step"]
+                            i_num = p["num_strikes"]
+                            i_exp = p["exp_code"]
+                        else:
+                            i_step = i_def_step
+                            atm_k = int(round(sp_chk["LTP"] / i_step) * i_step)
+                            i_num = num_strikes
+                            i_exp = calc_fyers_expiry("Indices", i_sym, scan_date)
+
+                        i_rows = apply_paired_option_signals(
+                            scan_single_instrument(fyers, i_exch, i_sym, i_exp, scan_date, atm_k, i_step, i_num)
+                        )
+                        if not i_rows:
+                            continue
+                        all_rows.extend(i_rows)
+                        idf = filter_summary_df(pd.DataFrame(i_rows))
+                        matrix_rows.append({
+                            "Exchange": i_exch,
+                            "Index": i_sym,
+                            "Center Strike": atm_k,
+                            "Spot LTP": sp_chk["LTP"],
+                            "5m ABOVE": ", ".join(idf[idf["5m_Status"] == "ABOVE"]["Instrument"].tolist()) or "-",
+                            "15m ABOVE": ", ".join(idf[idf["15m_Status"] == "ABOVE"]["Instrument"].tolist()) or "-",
+                            "30m ABOVE": ", ".join(idf[idf["30m_Status"] == "ABOVE"]["Instrument"].tolist()) or "-",
+                            "All 3 ORB Signal": ", ".join(idf[idf["Signal"] != "-"]["Instrument"].tolist()) or "-",
+                        })
+
+                if not matrix_rows:
+                    st.warning("No intraday 5-min index data available yet.")
                 else:
-                    curr_set_m = set()
+                    st.caption(f"Multi-Index Live Scan Updated: **{ist_now}**")
+                    st.subheader(f"Master ORB Breakout Matrix ({' + '.join(selected_indices)})")
+                    st.dataframe(pd.DataFrame(matrix_rows), use_container_width=True, hide_index=True)
 
-                prev_set_m = st.session_state.get("prev_all3_multi", set())
-                new_hits_m = curr_set_m - prev_set_m
+                    full_df = pd.DataFrame(all_rows)
+                    for m_row in matrix_rows:
+                        idx_name = m_row["Index"]
+                        st.markdown(f"### {idx_name} ({m_row['Exchange']}) — Spot: `{m_row['Spot LTP']:,.2f}` | Center Strike: `{m_row['Center Strike']}`")
+                        render_wrapped_orb_cards(full_df[full_df["Symbol"] == idx_name], idx_name, m_row["Center Strike"])
 
-                if "alert_log_multi" not in st.session_state:
-                    st.session_state["alert_log_multi"] = []
+                    all3_multi = full_df[full_df["Signal"] != "-"].copy()
+                    if not all3_multi.empty:
+                        all3_multi["LogEntry"] = all3_multi.apply(
+                            lambda r: f"[{str(r['30m_Cross']).replace('↑ ', '').replace('↓ ', '')} IST] {r['Symbol']} {r['Instrument']} → {r['Signal']}",
+                            axis=1,
+                        )
+                        curr_set_m = set(all3_multi["LogEntry"].tolist())
+                    else:
+                        curr_set_m = set()
 
-                if new_hits_m:
-                    st.toast(f"NEW INDEX BREAKOUT: {', '.join(sorted(new_hits_m))}", icon="🚨")
-                    for entry in sorted(new_hits_m):
-                        if entry not in st.session_state["alert_log_multi"]:
-                            st.session_state["alert_log_multi"].insert(0, entry)
+                    prev_set_m = st.session_state.get("prev_all3_multi", set())
+                    new_hits_m = curr_set_m - prev_set_m
 
-                st.session_state["prev_all3_multi"] = curr_set_m
+                    if "alert_log_multi" not in st.session_state:
+                        st.session_state["alert_log_multi"] = []
 
-                if not all3_multi.empty:
-                    st.warning(f"**ACTIVE 3-ORB SIGNALS (ALL INDICES):** {len(curr_set_m)} instruments triggered (see timestamped log below)")
+                    if new_hits_m:
+                        st.toast(f"NEW INDEX BREAKOUT: {', '.join(sorted(new_hits_m))}", icon="🚨")
+                        for entry in sorted(new_hits_m):
+                            if entry not in st.session_state["alert_log_multi"]:
+                                st.session_state["alert_log_multi"].insert(0, entry)
 
-                if st.session_state["alert_log_multi"]:
-                    with st.expander(f"Live All-Index Breakout Alert Log ({len(st.session_state['alert_log_multi'])} alerts recorded)", expanded=True):
-                        if st.button("Clear All-Index Alert Log"):
-                            st.session_state["alert_log_multi"] = []
-                            st.session_state["prev_all3_multi"] = set()
-                            st.rerun()
-                        st.code("\n".join(st.session_state["alert_log_multi"][:30]), language="text")
+                    st.session_state["prev_all3_multi"] = curr_set_m
 
-                st.divider()
-                st.subheader("Detailed Spot & Option ORB Levels (Strike-Wise)")
-                render_detailed_tables(full_df, ["Symbol"] + cols_detail)
-                st.divider()
-                st.subheader(f"TradingView Watchlist & ORB Pine Export — All 7 Indices ({scan_date})")
-                wl_txt_all, orb_pine_all = build_tv_watchlist_and_pine(all_rows, scan_date)
-                st.caption("Copy this string into the 'ORB Live Levels & Signals' Pine Script indicator on TradingView:")
-                st.code(orb_pine_all, language="text")
-                st.download_button(
-                    f"Download TV_All7Indices_Watchlist_{scan_date}.txt",
-                    data=wl_txt_all,
-                    file_name=f"TV_All7Indices_Watchlist_{scan_date}.txt",
-                    mime="text/plain",
-                    type="primary",
-                )
+                    if not all3_multi.empty:
+                        st.warning(f"**ACTIVE 3-ORB SIGNALS:** {len(curr_set_m)} instruments triggered (see timestamped log below)")
+
+                    if st.session_state["alert_log_multi"]:
+                        with st.expander(f"Live Multi-Index Breakout Alert Log ({len(st.session_state['alert_log_multi'])} alerts recorded)", expanded=True):
+                            if st.button("Clear Multi-Index Alert Log"):
+                                st.session_state["alert_log_multi"] = []
+                                st.session_state["prev_all3_multi"] = set()
+                                st.rerun()
+                            st.code("\n".join(st.session_state["alert_log_multi"][:30]), language="text")
+
+                    st.divider()
+                    st.subheader("Detailed Spot & Option ORB Levels (Strike-Wise)")
+                    render_detailed_tables(full_df, ["Symbol"] + cols_detail)
+                    st.divider()
+                    st.subheader(f"TradingView Watchlist & ORB Pine Export ({scan_date})")
+                    wl_txt_all, orb_pine_all = build_tv_watchlist_and_pine(all_rows, scan_date)
+                    st.caption("Copy this string into the 'ORB Live Levels & Signals' Pine Script indicator on TradingView:")
+                    st.code(orb_pine_all, language="text")
+                    st.download_button(
+                        f"Download TV_MultiIndex_Watchlist_{scan_date}.txt",
+                        data=wl_txt_all,
+                        file_name=f"TV_MultiIndex_Watchlist_{scan_date}.txt",
+                        mime="text/plain",
+                        type="primary",
+                    )
                 
         if auto_ref:
             time.sleep(ref_sec)
