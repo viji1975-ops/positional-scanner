@@ -230,21 +230,26 @@ def evaluate_setup(df, sma_len=200, st_len=10, st_mult=3.0, check_bearish=False)
 def format_broker_symbols(index_name, expiry_str, strike_int, opt_type):
     dt = datetime.datetime.strptime(expiry_str, "%Y-%m-%d")
     yy = dt.strftime("%y")
+    mm_2d = dt.strftime("%m")
     mm_num = str(dt.month)
     dd = dt.strftime("%d")
     mon_3 = dt.strftime("%b").upper()
 
     is_bse = index_name in ("SENSEX", "BANKEX")
     exch = "BSE" if is_bse else "NSE"
-    is_monthly = dt.day >= 24
+    cp_char = "C" if opt_type == "CE" else "P"
 
+    tv_sym = f"{exch}:{index_name}{yy}{mm_2d}{dd}{cp_char}{strike_int}"
+
+    is_monthly = dt.day >= 24
     if is_monthly:
-        sym = f"{exch}:{index_name}{yy}{mon_3}{strike_int}{opt_type}"
+        fyers_sym = f"{exch}:{index_name}{yy}{mon_3}{strike_int}{opt_type}"
     else:
         m_code = {10: "O", 11: "N", 12: "D"}.get(dt.month, mm_num)
-        sym = f"{exch}:{index_name}{yy}{m_code}{dd}{strike_int}{opt_type}"
+        fyers_sym = f"{exch}:{index_name}{yy}{m_code}{dd}{strike_int}{opt_type}"
 
-    return sym, sym
+    return tv_sym, fyers_sym
+
 now_ist = get_ist_now()
 live_mode = auto_refresh and is_market_hours(now_ist)
 if live_mode:
