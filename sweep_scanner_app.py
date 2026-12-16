@@ -99,11 +99,11 @@ st.session_state["fyers_access_token"] = active_token.strip()
 def load_fyers_option_masters() -> pd.DataFrame:
     """Fetches active NSE & BSE F&O masters from Fyers public symbol CSVs."""
     urls = [
-        "https://fyers.in",
-        "https://fyers.in",
+        "https://public.fyers.in/sym_details/NSE_FO.csv",
+        "https://public.fyers.in/sym_details/BSE_FO.csv",
     ]
     dfs = []
-    # Fyers CSV standard column positions: 0=Fytoken, 1=Symbol Details, 8=Expiry Timestamp, 9=Symbol Ticker, 13=Underlying, 15=Strike, 16=OptionType
+    # Fyers CSV columns: 1=Desc, 8=Expiry Timestamp, 9=Symbol Ticker, 13=Underlying, 15=Strike, 16=OptionType
     for url in urls:
         try:
             df = pd.read_csv(url, header=None)
@@ -118,13 +118,14 @@ def load_fyers_option_masters() -> pd.DataFrame:
             ]
             sub = sub[sub["opt_type"].isin(["CE", "PE"])]
             dfs.append(sub)
-        except Exception:
-            pass
+        except Exception as e:
+            st.warning(f"Failed loading {url}: {e}")
 
     if not dfs:
         return pd.DataFrame()
 
     master = pd.concat(dfs, ignore_index=True)
+    master["strike"] = pd.to_numeric(master["strike"], errors="coerce")
     master["expiry_dt"] = pd.to_datetime(
         master["expiry_ts"], unit="s", utc=True
     ).dt.tz_convert("Asia/Kolkata")
@@ -157,12 +158,13 @@ def get_active_atm_strikes(fyers, index_name: str, strike_range: int = 4) -> lis
     quote_resp = fyers.quotes(data={"symbols": spot_sym})
 
     if quote_resp.get("s") != "ok" or not quote_resp.get("d"):
+        st.error(f"Fyers Quote Error for {spot_sym}: {quote_resp}")
         return []
 
     ltp = quote_resp["d"][0]["v"]["lp"]
     atm_strike = round(ltp / step) * step
     target_strikes = [
-        atm_strike + (i * step) for i in range(-strike_range, strike_range + 1)
+        float(atm_strike + (i * step)) for i in range(-strike_range, strike_range + 1)
     ]
 
     master = load_fyers_option_masters()
@@ -224,7 +226,6 @@ def scan_liquidity_sweeps(
 
             df["vol_sma"] = df["volume"].rolling(window=10).mean()
 
-            # Select bar indices (-2 = last closed candle, -1 = live forming candle)
             rev_idx = -1 if use_forming_bar else -2
             sweep_idx = rev_idx - 1
 
@@ -234,7 +235,6 @@ def scan_liquidity_sweeps(
 
             swing_low = prior_window["low"].min()
 
-            # Pattern rules matching the 11:40 AM -> 11:45 AM setup
             swept_low = sweep_bar["low"] < swing_low
             sweep_vol_ok = sweep_bar["volume"] >= (sweep_bar["vol_sma"] * vol_mult)
             reclaimed = (
@@ -261,6 +261,7 @@ def scan_liquidity_sweeps(
 
     progress.empty()
     return pd.DataFrame(results)
+
 def format_for_tradingview(fyers_sym: str) -> str:
     """Converts Fyers symbol format to TradingView format (e.g., SENSEX -> BSX)."""
     sym = fyers_sym.replace("NSE:", "").replace("BSE:", "")
