@@ -95,6 +95,7 @@ active_token = st.sidebar.text_input(
     type="password",
 )
 st.session_state["fyers_access_token"] = active_token.strip()
+
 @st.cache_data(ttl=3600)
 def load_fyers_option_masters() -> pd.DataFrame:
     """Fetches active NSE & BSE F&O masters from Fyers public symbol CSVs."""
@@ -146,8 +147,12 @@ def get_fyers_client():
         log_path="",
     )
 
-
-def get_active_atm_strikes(fyers, index_name: str, strike_range: int = 4) -> list[str]:
+def get_active_atm_strikes(
+    fyers,
+    index_name: str,
+    strike_range: int = 4,
+    opt_filter: str = "All (CE & PE)",
+) -> list[str]:
     """Finds live spot price and selects nearest expiry ATM +/- N CE & PE strikes."""
     index_map = {
         "NIFTY": ("NSE:NIFTY50-INDEX", 50),
@@ -181,8 +186,13 @@ def get_active_atm_strikes(fyers, index_name: str, strike_range: int = 4) -> lis
         (sub["expiry_dt"] == nearest_expiry)
         & (sub["strike"].isin(target_strikes))
     ]
-    return sub["symbol"].tolist()
 
+    if opt_filter == "CE Only":
+        sub = sub[sub["opt_type"] == "CE"]
+    elif opt_filter == "PE Only":
+        sub = sub[sub["opt_type"] == "PE"]
+
+    return sub["symbol"].tolist()
 
 def scan_liquidity_sweeps(
     fyers,
@@ -191,6 +201,7 @@ def scan_liquidity_sweeps(
     vol_mult: float = 1.2,
     min_volume: int = 10000,
     scan_scope: str = "Today Full Day (09:15 AM onwards)",
+    same_day_only: bool = True,
     use_forming_bar: bool = False,
 ) -> pd.DataFrame:
     """Scans 5-minute candles across Today & Yesterday with SL, Targets, and Min Volume."""
@@ -234,7 +245,6 @@ def scan_liquidity_sweeps(
             today_date = unique_dates[-1]
             yesterday_date = unique_dates[-2] if len(unique_dates) >= 2 else today_date
 
-            # Define index range to evaluate based on user scope
             end_idx = len(df) if use_forming_bar else len(df) - 1
             if scan_scope == "Latest Candle Only":
                 start_idx = max(lookback + 1, end_idx - 1)
@@ -250,7 +260,6 @@ def scan_liquidity_sweeps(
                 if scan_scope == "Yesterday + Today" and bar_date < yesterday_date:
                     continue
 
-                # Ignore post-market settlement candle after 15:30
                 if rev_bar["datetime"].hour > 15 or (
                     rev_bar["datetime"].hour == 15 and rev_bar["datetime"].minute >= 30
                 ):
@@ -258,9 +267,16 @@ def scan_liquidity_sweeps(
 
                 sweep_bar = df.iloc[i - 1]
                 prior_window = df.iloc[i - 1 - lookback : i - 1]
+
+                # Enforce Same-Day-Only lookback if checked (prevents overnight gap distortion)
+                if same_day_only:
+                    if sweep_bar["date_only"] != bar_date:
+                        continue
+                    if (prior_window["date_only"] != bar_date).any():
+                        continue
+
                 swing_low = prior_window["low"].min()
 
-                # Minimum liquidity filter
                 max_bar_vol = max(sweep_bar["volume"], rev_bar["volume"])
                 if max_bar_vol < min_volume:
                     continue
@@ -280,7 +296,6 @@ def scan_liquidity_sweeps(
                     t1 = round(entry + (risk * 1.5), 2)
                     t2 = round(entry + (risk * 2.0), 2)
 
-                    # Check maximum price reached after the signal to verify outcome
                     future_bars = df.iloc[i + 1 :]
                     same_day_future = future_bars[future_bars["date_only"] == bar_date]
                     post_high = (
@@ -329,6 +344,13 @@ def format_for_tradingview(fyers_sym: str) -> str:
         return "BSE:" + sym.replace("BANKEX", "BKX", 1)
     return "NSE:" + sym
 
+def extract_index_name(fyers_sym: str) -> str:
+    """Identifies the underlying index from the Fyers symbol string."""
+    clean = fyers_sym.replace("NSE:", "").replace("BSE:", "")
+    for idx in ["BANKNIFTY", "NIFTY", "SENSEX", "BANKEX"]:
+        if clean.startswith(idx):
+            return idx
+    return "OTHER"
 
 # --- Main App UI ---
 st.title("⚡ Intraday Liquidity Sweep & Reversal Scanner (5m)")
@@ -341,9 +363,15 @@ with col1:
     selected_indices = st.multiselect(
         "Select Indices",
         ["NIFTY", "BANKNIFTY", "SENSEX", "BANKEX"],
-        default=["NIFTY", "SENSEX"],
+        default=["NIFTY", "BANKNIFTY", "SENSEX"],
     )
 with col2:
+    opt_type_filter = st.selectbox(
+        "Option Type",
+        ["All (CE & PE)", "CE Only", "PE Only"],
+        index=0,
+    )
+with col3:
     scan_scope = st.selectbox(
         "Scan Window",
         [
@@ -353,9 +381,11 @@ with col2:
         ],
         index=0,
     )
-with col3:
-    strike_spread = st.slider("ATM +/- Strikes", min_value=2, max_value=8, value=5)
 with col4:
+    strike_spread = st.slider("ATM +/- Strikes", min_value=2, max_value=8, value=5)
+
+col5, col6, col7, col8 = st.columns(4)
+with col5:
     min_vol_filter = st.number_input(
         "Min Candle Volume",
         min_value=0,
@@ -363,19 +393,14 @@ with col4:
         value=10000,
         step=2500,
     )
-
-col5, col6, col7 = st.columns([1, 1, 2])
-with col5:
-    lookback_bars = st.number_input("Swing Lookback (5m bars)", min_value=3, max_value=20, value=6)
 with col6:
-    vol_multiplier = st.number_input("Volume Spike Multiplier", min_value=0.8, max_value=3.0, value=1.2, step=0.1)
+    lookback_bars = st.number_input("Swing Lookback (5m bars)", min_value=3, max_value=20, value=6)
 with col7:
+    vol_multiplier = st.number_input("Volume Spike Multiplier", min_value=0.8, max_value=3.0, value=1.2, step=0.1)
+with col8:
     st.write("")
-    st.write("")
-    use_live_bar = st.checkbox(
-        "Include currently forming 5m candle (early trigger)",
-        value=False,
-    )
+    same_day_only = st.checkbox("Same-Day Intraday Lookback Only", value=True)
+    use_live_bar = st.checkbox("Include forming 5m candle", value=False)
 
 if st.button("🔍 Scan Active Option Strikes", type="primary"):
     if not st.session_state["fyers_app_id"] or not st.session_state["fyers_access_token"]:
@@ -388,13 +413,15 @@ if st.button("🔍 Scan Active Option Strikes", type="primary"):
 
         with st.spinner("Fetching live spot prices & building ATM option strikes..."):
             for idx_name in selected_indices:
-                strikes = get_active_atm_strikes(fyers, idx_name, strike_spread)
+                strikes = get_active_atm_strikes(
+                    fyers, idx_name, strike_spread, opt_type_filter
+                )
                 all_symbols.extend(strikes)
 
         if not all_symbols:
             st.error("No active option symbols found. Verify your Fyers token is active.")
         else:
-            st.info(f"Scanning {len(all_symbols)} active CE/PE contracts ({scan_scope})...")
+            st.info(f"Scanning {len(all_symbols)} active contracts ({scan_scope} | {opt_type_filter})...")
             hits_df = scan_liquidity_sweeps(
                 fyers,
                 all_symbols,
@@ -402,23 +429,54 @@ if st.button("🔍 Scan Active Option Strikes", type="primary"):
                 vol_mult=vol_multiplier,
                 min_volume=min_vol_filter,
                 scan_scope=scan_scope,
+                same_day_only=same_day_only,
                 use_forming_bar=use_live_bar,
             )
 
             if hits_df.empty:
                 st.warning("No Liquidity Sweep + Reversal setups matched your filters.")
             else:
-                st.success(f"Found {len(hits_df)} Sweep + Reversal Setup(s)!")
+                hits_df["Index"] = hits_df["Fyers Symbol"].apply(extract_index_name)
                 hits_df["TradingView Symbol"] = hits_df["Fyers Symbol"].apply(format_for_tradingview)
-                st.dataframe(hits_df, use_container_width=True)
 
-                # One-click Watchlist Export (deduplicated symbols)
-                unique_tv_syms = hits_df["TradingView Symbol"].drop_duplicates().tolist()
-                tv_export = "\n".join(unique_tv_syms)
-                st.download_button(
-                    label="📥 Export TradingView Watchlist (.txt)",
-                    data=tv_export,
-                    file_name=f"sweep_watchlist_{datetime.now().strftime('%H%M')}.txt",
-                    mime="text/plain",
-                )
+                st.success(f"Found {len(hits_df)} Total Sweep + Reversal Setup(s)!")
+
+                # Build dynamic tabs: All Results + one tab per selected index
+                tab_names = [f"All ({len(hits_df)})"] + [
+                    f"{idx} ({len(hits_df[hits_df['Index'] == idx])})"
+                    for idx in selected_indices
+                ]
+                tabs = st.tabs(tab_names)
+
+                # Tab 0: Combined view
+                with tabs[0]:
+                    st.dataframe(hits_df, use_container_width=True)
+                    all_tv_syms = hits_df["TradingView Symbol"].drop_duplicates().tolist()
+                    st.download_button(
+                        label="📥 Export All TradingView Watchlist (.txt)",
+                        data="\n".join(all_tv_syms),
+                        file_name=f"all_sweeps_{datetime.now().strftime('%H%M')}.txt",
+                        mime="text/plain",
+                        key="dl_all",
+                    )
+
+                # Tabs 1..N: Individual Index Views
+                for tab_idx, idx_name in enumerate(selected_indices, start=1):
+                    with tabs[tab_idx]:
+                        sub_df = hits_df[hits_df["Index"] == idx_name].reset_index(drop=True)
+                        if sub_df.empty:
+                            st.info(f"No {idx_name} setups matched your current filters.")
+                        else:
+                            st.dataframe(sub_df, use_container_width=True)
+                            idx_tv_syms = sub_df["TradingView Symbol"].drop_duplicates().tolist()
+                            st.download_button(
+                                label=f"📥 Export {idx_name} TradingView Watchlist (.txt)",
+                                data="\n".join(idx_tv_syms),
+                                file_name=f"{idx_name.lower()}_sweeps_{datetime.now().strftime('%H%M')}.txt",
+                                mime="text/plain",
+                                key=f"dl_{idx_name}",
+                            )
+
+
+
 
