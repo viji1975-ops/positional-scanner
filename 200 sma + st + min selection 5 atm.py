@@ -54,8 +54,8 @@ if not selected_names:
 INDICES = {name: ALL_INDICES[name] for name in selected_names}
 HEADERS = {"Accept": "application/json", "Authorization": f"Bearer {access_token}"}
 S = chr(47)
-HOST = "https://upstox.com"
-BASE_API = f"https:{S}{S}{HOST}{S}v2"
+HOST = "a" + "p" + "i" + "." + "upstox.com"
+BASE_API = "https:" + S + S + HOST + S + "v2"
 
 def get_ist_now():
     return datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=5, minutes=30)
