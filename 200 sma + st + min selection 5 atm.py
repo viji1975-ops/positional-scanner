@@ -226,7 +226,6 @@ def evaluate_setup(df, sma_len=200, st_len=10, st_mult=3.0, check_bearish=False)
         return "BEARISH", find_occurrence_timestamp(df, bear_cond), info
     return "NONE", "-", info
 
-
 def format_broker_symbols(index_name, expiry_str, strike_int, opt_type):
     dt = datetime.datetime.strptime(expiry_str, "%Y-%m-%d")
     yy = dt.strftime("%y")
@@ -239,8 +238,12 @@ def format_broker_symbols(index_name, expiry_str, strike_int, opt_type):
     exch = "BSE" if is_bse else "NSE"
     cp_char = "C" if opt_type == "CE" else "P"
 
-    tv_sym = f"{exch}:{index_name}{yy}{mm_2d}{dd}{cp_char}{strike_int}"
+    # TradingView uses BSX for SENSEX and BKX for BANKEX
+    tv_idx_map = {"SENSEX": "BSX", "BANKEX": "BKX"}
+    tv_idx = tv_idx_map.get(index_name, index_name)
+    tv_sym = f"{exch}:{tv_idx}{yy}{mm_2d}{dd}{cp_char}{strike_int}"
 
+    # FYERS uses full index names (SENSEX, BANKEX, NIFTY, etc.)
     is_monthly = dt.day >= 24
     if is_monthly:
         fyers_sym = f"{exch}:{index_name}{yy}{mon_3}{strike_int}{opt_type}"
