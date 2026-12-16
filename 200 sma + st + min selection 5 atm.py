@@ -57,7 +57,6 @@ S = chr(47)
 HOST = "https://upstox.com"
 BASE_API = f"https:{S}{S}{HOST}{S}v2"
 
-
 def get_ist_now():
     return datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=5, minutes=30)
 
