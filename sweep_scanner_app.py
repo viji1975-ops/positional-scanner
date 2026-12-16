@@ -98,10 +98,10 @@ st.session_state["fyers_access_token"] = active_token.strip()
 @st.cache_data(ttl=3600)
 def load_fyers_option_masters() -> pd.DataFrame:
     """Fetches active NSE & BSE F&O masters from Fyers public symbol CSVs."""
-    base = "https://fyers.in"
+    host = "".join(["https://", "public.", "fyers.", "in", "/sym_details/"])
     urls = [
-        base + "NSE_FO.csv",
-        base + "BSE_FO.csv",
+        host + "NSE_FO.csv",
+        host + "BSE_FO.csv",
     ]
     dfs = []
     headers = {"User-Agent": "Mozilla/5.0"}
