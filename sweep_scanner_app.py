@@ -99,11 +99,10 @@ st.session_state["fyers_access_token"] = active_token.strip()
 def load_fyers_option_masters() -> pd.DataFrame:
     """Fetches active NSE & BSE F&O masters from Fyers public symbol CSVs."""
     urls = [
-        "https://public.fyers.in/sym_details/NSE_FO.csv",
-        "https://public.fyers.in/sym_details/BSE_FO.csv",
+        "https://fyers.in",
+        "https://fyers.in",
     ]
     dfs = []
-    # Fyers CSV columns: 1=Desc, 8=Expiry Timestamp, 9=Symbol Ticker, 13=Underlying, 15=Strike, 16=OptionType
     for url in urls:
         try:
             df = pd.read_csv(url, header=None)
@@ -188,12 +187,15 @@ def scan_liquidity_sweeps(
     symbols: list[str],
     lookback: int = 6,
     vol_mult: float = 1.2,
+    min_volume: int = 10000,
+    scan_scope: str = "Today Full Day (09:15 AM onwards)",
     use_forming_bar: bool = False,
 ) -> pd.DataFrame:
-    """Scans 5-minute candles for Liquidity Sweep + Reversal pattern."""
+    """Scans 5-minute candles across Today & Yesterday with SL, Targets, and Min Volume."""
     results = []
-    today = datetime.now().strftime("%Y-%m-%d")
-    start_date = (datetime.now() - timedelta(days=4)).strftime("%Y-%m-%d")
+    now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
+    today_str = now_ist.strftime("%Y-%m-%d")
+    start_date = (now_ist - timedelta(days=5)).strftime("%Y-%m-%d")
 
     progress = st.progress(0)
     total = len(symbols)
@@ -205,7 +207,7 @@ def scan_liquidity_sweeps(
             "resolution": "5",
             "date_format": "1",
             "range_from": start_date,
-            "range_to": today,
+            "range_to": today_str,
             "cont_flag": "1",
         }
         try:
@@ -220,47 +222,101 @@ def scan_liquidity_sweeps(
             df["datetime"] = pd.to_datetime(
                 df["timestamp"], unit="s", utc=True
             ).dt.tz_convert("Asia/Kolkata")
+            df["date_only"] = df["datetime"].dt.date
+            df["vol_sma"] = df["volume"].rolling(window=10).mean()
 
             if len(df) < lookback + 4:
                 continue
 
-            df["vol_sma"] = df["volume"].rolling(window=10).mean()
+            unique_dates = sorted(df["date_only"].unique())
+            today_date = unique_dates[-1]
+            yesterday_date = unique_dates[-2] if len(unique_dates) >= 2 else today_date
 
-            rev_idx = -1 if use_forming_bar else -2
-            sweep_idx = rev_idx - 1
+            # Define index range to evaluate based on user scope
+            end_idx = len(df) if use_forming_bar else len(df) - 1
+            if scan_scope == "Latest Candle Only":
+                start_idx = max(lookback + 1, end_idx - 1)
+            else:
+                start_idx = lookback + 1
 
-            sweep_bar = df.iloc[sweep_idx]
-            rev_bar = df.iloc[rev_idx]
-            prior_window = df.iloc[sweep_idx - lookback : sweep_idx]
+            for i in range(start_idx, end_idx):
+                rev_bar = df.iloc[i]
+                bar_date = rev_bar["date_only"]
 
-            swing_low = prior_window["low"].min()
+                if scan_scope == "Today Full Day (09:15 AM onwards)" and bar_date != today_date:
+                    continue
+                if scan_scope == "Yesterday + Today" and bar_date < yesterday_date:
+                    continue
 
-            swept_low = sweep_bar["low"] < swing_low
-            sweep_vol_ok = sweep_bar["volume"] >= (sweep_bar["vol_sma"] * vol_mult)
-            reclaimed = (
-                rev_bar["close"] > rev_bar["open"]
-                and rev_bar["close"] > swing_low
-            )
-            rev_vol_ok = rev_bar["volume"] >= (rev_bar["vol_sma"] * vol_mult)
+                # Ignore post-market settlement candle after 15:30
+                if rev_bar["datetime"].hour > 15 or (
+                    rev_bar["datetime"].hour == 15 and rev_bar["datetime"].minute >= 30
+                ):
+                    continue
 
-            if swept_low and reclaimed and (sweep_vol_ok or rev_vol_ok):
-                results.append(
-                    {
-                        "Fyers Symbol": sym,
-                        "Reversal Time": rev_bar["datetime"].strftime("%Y-%m-%d %H:%M"),
-                        "Swept Low (SL)": round(sweep_bar["low"], 2),
-                        "Swing Support": round(swing_low, 2),
-                        "Trigger Close": round(rev_bar["close"], 2),
-                        "Sweep Vol": int(sweep_bar["volume"]),
-                        "Reversal Vol": int(rev_bar["volume"]),
-                        "Status": "CONFIRMED BUY",
-                    }
+                sweep_bar = df.iloc[i - 1]
+                prior_window = df.iloc[i - 1 - lookback : i - 1]
+                swing_low = prior_window["low"].min()
+
+                # Minimum liquidity filter
+                max_bar_vol = max(sweep_bar["volume"], rev_bar["volume"])
+                if max_bar_vol < min_volume:
+                    continue
+
+                swept_low = sweep_bar["low"] < swing_low
+                sweep_vol_ok = sweep_bar["volume"] >= (sweep_bar["vol_sma"] * vol_mult)
+                reclaimed = (
+                    rev_bar["close"] > rev_bar["open"]
+                    and rev_bar["close"] > swing_low
                 )
+                rev_vol_ok = rev_bar["volume"] >= (rev_bar["vol_sma"] * vol_mult)
+
+                if swept_low and reclaimed and (sweep_vol_ok or rev_vol_ok):
+                    entry = round(rev_bar["close"], 2)
+                    sl = round(sweep_bar["low"], 2)
+                    risk = max(entry - sl, 1.0)
+                    t1 = round(entry + (risk * 1.5), 2)
+                    t2 = round(entry + (risk * 2.0), 2)
+
+                    # Check maximum price reached after the signal to verify outcome
+                    future_bars = df.iloc[i + 1 :]
+                    same_day_future = future_bars[future_bars["date_only"] == bar_date]
+                    post_high = (
+                        round(same_day_future["high"].max(), 2)
+                        if not same_day_future.empty
+                        else entry
+                    )
+
+                    if post_high >= t2:
+                        outcome = "✅ Hit T2 (1:2)"
+                    elif post_high >= t1:
+                        outcome = "✅ Hit T1 (1:1.5)"
+                    else:
+                        outcome = "⏳ Active / Open"
+
+                    results.append(
+                        {
+                            "Day": "Today" if bar_date == today_date else "Yesterday",
+                            "Reversal Time": rev_bar["datetime"].strftime("%d-%b %H:%M"),
+                            "Fyers Symbol": sym,
+                            "Entry (Close)": entry,
+                            "SL (Sweep Low)": sl,
+                            "Target 1 (1:1.5)": t1,
+                            "Target 2 (1:2)": t2,
+                            "Day High After": post_high,
+                            "Outcome": outcome,
+                            "Sweep Vol": int(sweep_bar["volume"]),
+                            "Reversal Vol": int(rev_bar["volume"]),
+                        }
+                    )
         except Exception:
             continue
 
     progress.empty()
-    return pd.DataFrame(results)
+    res_df = pd.DataFrame(results)
+    if not res_df.empty:
+        res_df = res_df.sort_values(by="Reversal Time", ascending=False).reset_index(drop=True)
+    return res_df
 
 def format_for_tradingview(fyers_sym: str) -> str:
     """Converts Fyers symbol format to TradingView format (e.g., SENSEX -> BSX)."""
@@ -275,7 +331,7 @@ def format_for_tradingview(fyers_sym: str) -> str:
 # --- Main App UI ---
 st.title("⚡ Intraday Liquidity Sweep & Reversal Scanner (5m)")
 st.caption(
-    "Detects institutional stop-loss sweeps below swing support followed by immediate high-volume bullish reclaim."
+    "Scans 09:15 AM onwards & yesterday's sessions for institutional stop-loss sweeps followed by high-volume bullish reclaims."
 )
 
 col1, col2, col3, col4 = st.columns(4)
@@ -286,16 +342,38 @@ with col1:
         default=["NIFTY", "SENSEX"],
     )
 with col2:
-    strike_spread = st.slider("ATM +/- Strikes", min_value=2, max_value=8, value=4)
+    scan_scope = st.selectbox(
+        "Scan Window",
+        [
+            "Today Full Day (09:15 AM onwards)",
+            "Yesterday + Today",
+            "Latest Candle Only",
+        ],
+        index=0,
+    )
 with col3:
-    lookback_bars = st.number_input("Swing Lookback (5m bars)", min_value=3, max_value=20, value=6)
+    strike_spread = st.slider("ATM +/- Strikes", min_value=2, max_value=8, value=5)
 with col4:
-    vol_multiplier = st.number_input("Volume Spike Multiplier", min_value=0.8, max_value=3.0, value=1.2, step=0.1)
+    min_vol_filter = st.number_input(
+        "Min Candle Volume",
+        min_value=0,
+        max_value=500000,
+        value=10000,
+        step=2500,
+    )
 
-use_live_bar = st.checkbox(
-    "Include currently forming 5m candle (early trigger)",
-    value=False,
-)
+col5, col6, col7 = st.columns([1, 1, 2])
+with col5:
+    lookback_bars = st.number_input("Swing Lookback (5m bars)", min_value=3, max_value=20, value=6)
+with col6:
+    vol_multiplier = st.number_input("Volume Spike Multiplier", min_value=0.8, max_value=3.0, value=1.2, step=0.1)
+with col7:
+    st.write("")
+    st.write("")
+    use_live_bar = st.checkbox(
+        "Include currently forming 5m candle (early trigger)",
+        value=False,
+    )
 
 if st.button("🔍 Scan Active Option Strikes", type="primary"):
     if not st.session_state["fyers_app_id"] or not st.session_state["fyers_access_token"]:
@@ -314,27 +392,31 @@ if st.button("🔍 Scan Active Option Strikes", type="primary"):
         if not all_symbols:
             st.error("No active option symbols found. Verify your Fyers token is active.")
         else:
-            st.info(f"Scanning {len(all_symbols)} active CE/PE contracts...")
+            st.info(f"Scanning {len(all_symbols)} active CE/PE contracts ({scan_scope})...")
             hits_df = scan_liquidity_sweeps(
                 fyers,
                 all_symbols,
                 lookback=lookback_bars,
                 vol_mult=vol_multiplier,
+                min_volume=min_vol_filter,
+                scan_scope=scan_scope,
                 use_forming_bar=use_live_bar,
             )
 
             if hits_df.empty:
-                st.warning("No Liquidity Sweep + Reversal setups detected on the latest candle.")
+                st.warning("No Liquidity Sweep + Reversal setups matched your filters.")
             else:
                 st.success(f"Found {len(hits_df)} Sweep + Reversal Setup(s)!")
                 hits_df["TradingView Symbol"] = hits_df["Fyers Symbol"].apply(format_for_tradingview)
                 st.dataframe(hits_df, use_container_width=True)
 
-                # One-click Watchlist Export
-                tv_export = "\n".join(hits_df["TradingView Symbol"].tolist())
+                # One-click Watchlist Export (deduplicated symbols)
+                unique_tv_syms = hits_df["TradingView Symbol"].drop_duplicates().tolist()
+                tv_export = "\n".join(unique_tv_syms)
                 st.download_button(
                     label="📥 Export TradingView Watchlist (.txt)",
                     data=tv_export,
                     file_name=f"sweep_watchlist_{datetime.now().strftime('%H%M')}.txt",
                     mime="text/plain",
                 )
+
