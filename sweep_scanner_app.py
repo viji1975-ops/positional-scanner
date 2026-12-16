@@ -98,14 +98,17 @@ st.session_state["fyers_access_token"] = active_token.strip()
 @st.cache_data(ttl=3600)
 def load_fyers_option_masters() -> pd.DataFrame:
     """Fetches active NSE & BSE F&O masters from Fyers public symbol CSVs."""
+    base = "https://fyers.in"
     urls = [
-        "https://fyers.in",
-        "https://fyers.in",
+        base + "NSE_FO.csv",
+        base + "BSE_FO.csv",
     ]
     dfs = []
+    headers = {"User-Agent": "Mozilla/5.0"}
+
     for url in urls:
         try:
-            df = pd.read_csv(url, header=None)
+            df = pd.read_csv(url, header=None, storage_options=headers)
             sub = df[[1, 8, 9, 13, 15, 16]].copy()
             sub.columns = [
                 "desc",
@@ -131,7 +134,6 @@ def load_fyers_option_masters() -> pd.DataFrame:
     now_ist = pd.Timestamp.now(tz="Asia/Kolkata").normalize()
     master = master[master["expiry_dt"] >= now_ist]
     return master
-
 
 def get_fyers_client():
     app_id = st.session_state["fyers_app_id"]
