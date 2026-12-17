@@ -2,7 +2,6 @@ from datetime import datetime, timedelta
 import urllib.parse
 from fyers_apiv3 import fyersModel
 import pandas as pd
-import requests
 import streamlit as st
 
 st.set_page_config(
@@ -96,6 +95,7 @@ active_token = st.sidebar.text_input(
 )
 st.session_state["fyers_access_token"] = active_token.strip()
 
+
 @st.cache_data(ttl=3600)
 def load_fyers_option_masters() -> pd.DataFrame:
     """Fetches active NSE & BSE F&O masters from Fyers public symbol CSVs."""
@@ -134,7 +134,23 @@ def load_fyers_option_masters() -> pd.DataFrame:
     ).dt.tz_convert("Asia/Kolkata")
     now_ist = pd.Timestamp.now(tz="Asia/Kolkata").normalize()
     master = master[master["expiry_dt"] >= now_ist]
+
+    # Build Exact TradingView Symbol: e.g., BSE:BSX261217C83100
+    tv_prefix_map = {
+        "SENSEX": "BSE:BSX",
+        "BANKEX": "BSE:BKX",
+        "NIFTY": "NSE:NIFTY",
+        "BANKNIFTY": "NSE:BANKNIFTY",
+    }
+    master["tv_prefix"] = master["underlying"].map(tv_prefix_map)
+    master["yymmdd"] = master["expiry_dt"].dt.strftime("%y%m%d")
+    master["cp_code"] = master["opt_type"].str[0]
+    master["strike_int"] = master["strike"].fillna(0).astype(int).astype(str)
+    master["tv_symbol"] = (
+        master["tv_prefix"] + master["yymmdd"] + master["cp_code"] + master["strike_int"]
+    )
     return master
+
 
 def get_fyers_client():
     app_id = st.session_state["fyers_app_id"]
@@ -147,13 +163,14 @@ def get_fyers_client():
         log_path="",
     )
 
+
 def get_active_atm_strikes(
     fyers,
     index_name: str,
-    strike_range: int = 4,
+    strike_range: int = 5,
     opt_filter: str = "All (CE & PE)",
-) -> list[str]:
-    """Finds live spot price and selects nearest expiry ATM +/- N CE & PE strikes."""
+) -> pd.DataFrame:
+    """Finds live spot price and returns nearest expiry ATM +/- N contracts with TV symbols."""
     index_map = {
         "NIFTY": ("NSE:NIFTY50-INDEX", 50),
         "BANKNIFTY": ("NSE:NIFTYBANK-INDEX", 100),
@@ -165,7 +182,7 @@ def get_active_atm_strikes(
 
     if quote_resp.get("s") != "ok" or not quote_resp.get("d"):
         st.error(f"Fyers Quote Error for {spot_sym}: {quote_resp}")
-        return []
+        return pd.DataFrame()
 
     ltp = quote_resp["d"][0]["v"]["lp"]
     atm_strike = round(ltp / step) * step
@@ -175,11 +192,11 @@ def get_active_atm_strikes(
 
     master = load_fyers_option_masters()
     if master.empty:
-        return []
+        return pd.DataFrame()
 
     sub = master[master["underlying"] == index_name].copy()
     if sub.empty:
-        return []
+        return pd.DataFrame()
 
     nearest_expiry = sub["expiry_dt"].min()
     sub = sub[
@@ -192,29 +209,33 @@ def get_active_atm_strikes(
     elif opt_filter == "PE Only":
         sub = sub[sub["opt_type"] == "PE"]
 
-    return sub["symbol"].tolist()
-
+    return sub[["symbol", "tv_symbol", "underlying"]].drop_duplicates()
 def scan_liquidity_sweeps(
     fyers,
-    symbols: list[str],
+    contracts_df: pd.DataFrame,
     lookback: int = 6,
     vol_mult: float = 1.2,
     min_volume: int = 10000,
+    min_price: float = 20.0,
     scan_scope: str = "Today Full Day (09:15 AM onwards)",
     same_day_only: bool = True,
     use_forming_bar: bool = False,
 ) -> pd.DataFrame:
-    """Scans 5-minute candles across Today & Yesterday with SL, Targets, and Min Volume."""
+    """Scans 5-minute candles across Today & Yesterday with SL, Targets, Min Volume & Min Price."""
     results = []
     now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
     today_str = now_ist.strftime("%Y-%m-%d")
     start_date = (now_ist - timedelta(days=5)).strftime("%Y-%m-%d")
 
     progress = st.progress(0)
-    total = len(symbols)
+    total = len(contracts_df)
 
-    for idx, sym in enumerate(symbols):
+    for idx, row in enumerate(contracts_df.itertuples(index=False)):
         progress.progress((idx + 1) / total)
+        sym = row.symbol
+        tv_sym = row.tv_symbol
+        underlying = row.underlying
+
         payload = {
             "symbol": sym,
             "resolution": "5",
@@ -265,10 +286,13 @@ def scan_liquidity_sweeps(
                 ):
                     continue
 
+                # Minimum Option Premium Filter
+                if rev_bar["close"] < min_price:
+                    continue
+
                 sweep_bar = df.iloc[i - 1]
                 prior_window = df.iloc[i - 1 - lookback : i - 1]
 
-                # Enforce Same-Day-Only lookback if checked (prevents overnight gap distortion)
                 if same_day_only:
                     if sweep_bar["date_only"] != bar_date:
                         continue
@@ -315,6 +339,8 @@ def scan_liquidity_sweeps(
                         {
                             "Day": "Today" if bar_date == today_date else "Yesterday",
                             "Reversal Time": rev_bar["datetime"].strftime("%d-%b %H:%M"),
+                            "Index": underlying,
+                            "TradingView Symbol": tv_sym,
                             "Fyers Symbol": sym,
                             "Entry (Close)": entry,
                             "SL (Sweep Low)": sl,
@@ -335,22 +361,18 @@ def scan_liquidity_sweeps(
         res_df = res_df.sort_values(by="Reversal Time", ascending=False).reset_index(drop=True)
     return res_df
 
-def format_for_tradingview(fyers_sym: str) -> str:
-    """Converts Fyers symbol format to TradingView format (e.g., SENSEX -> BSX)."""
-    sym = fyers_sym.replace("NSE:", "").replace("BSE:", "")
-    if sym.startswith("SENSEX"):
-        return "BSE:" + sym.replace("SENSEX", "BSX", 1)
-    if sym.startswith("BANKEX"):
-        return "BSE:" + sym.replace("BANKEX", "BKX", 1)
-    return "NSE:" + sym
 
-def extract_index_name(fyers_sym: str) -> str:
-    """Identifies the underlying index from the Fyers symbol string."""
-    clean = fyers_sym.replace("NSE:", "").replace("BSE:", "")
-    for idx in ["BANKNIFTY", "NIFTY", "SENSEX", "BANKEX"]:
-        if clean.startswith(idx):
-            return idx
-    return "OTHER"
+def build_pine_payload(df: pd.DataFrame) -> str:
+    """Builds a compact pipe-separated string for the latest setup per TV symbol."""
+    latest_per_sym = df.drop_duplicates(subset=["TradingView Symbol"], keep="first")
+    entries = []
+    for _, r in latest_per_sym.iterrows():
+        clean_tv = str(r["TradingView Symbol"]).split(":")[-1]
+        entries.append(
+            f"{clean_tv},{r['Entry (Close)']},{r['SL (Sweep Low)']},{r['Target 1 (1:1.5)']},{r['Target 2 (1:2)']}"
+        )
+    return "|".join(entries)
+
 
 # --- Main App UI ---
 st.title("⚡ Intraday Liquidity Sweep & Reversal Scanner (5m)")
@@ -384,8 +406,17 @@ with col3:
 with col4:
     strike_spread = st.slider("ATM +/- Strikes", min_value=2, max_value=8, value=5)
 
-col5, col6, col7, col8 = st.columns(4)
+col5, col6, col7, col8, col9 = st.columns(5)
 with col5:
+    min_price_filter = st.number_input(
+        "Min Option Price (₹)",
+        min_value=0.0,
+        max_value=500.0,
+        value=20.0,
+        step=5.0,
+        help="Filters out cheap options below ₹20. Set to 0 to include all strikes.",
+    )
+with col6:
     min_vol_filter = st.number_input(
         "Min Candle Volume",
         min_value=0,
@@ -393,14 +424,14 @@ with col5:
         value=10000,
         step=2500,
     )
-with col6:
-    lookback_bars = st.number_input("Swing Lookback (5m bars)", min_value=3, max_value=20, value=6)
 with col7:
-    vol_multiplier = st.number_input("Volume Spike Multiplier", min_value=0.8, max_value=3.0, value=1.2, step=0.1)
+    lookback_bars = st.number_input("Swing Lookback (5m)", min_value=3, max_value=20, value=6)
 with col8:
+    vol_multiplier = st.number_input("Volume Multiplier", min_value=0.8, max_value=3.0, value=1.2, step=0.1)
+with col9:
     st.write("")
-    same_day_only = st.checkbox("Same-Day Intraday Lookback Only", value=True)
-    use_live_bar = st.checkbox("Include forming 5m candle", value=False)
+    same_day_only = st.checkbox("Same-Day Lookback", value=True)
+    use_live_bar = st.checkbox("Include forming bar", value=False)
 
 if st.button("🔍 Scan Active Option Strikes", type="primary"):
     if not st.session_state["fyers_app_id"] or not st.session_state["fyers_access_token"]:
@@ -409,25 +440,30 @@ if st.button("🔍 Scan Active Option Strikes", type="primary"):
         st.warning("Please select at least one index.")
     else:
         fyers = get_fyers_client()
-        all_symbols = []
+        contract_frames = []
 
         with st.spinner("Fetching live spot prices & building ATM option strikes..."):
             for idx_name in selected_indices:
-                strikes = get_active_atm_strikes(
+                df_strikes = get_active_atm_strikes(
                     fyers, idx_name, strike_spread, opt_type_filter
                 )
-                all_symbols.extend(strikes)
+                if not df_strikes.empty:
+                    contract_frames.append(df_strikes)
 
-        if not all_symbols:
+        if not contract_frames:
             st.error("No active option symbols found. Verify your Fyers token is active.")
         else:
-            st.info(f"Scanning {len(all_symbols)} active contracts ({scan_scope} | {opt_type_filter})...")
+            all_contracts = pd.concat(contract_frames, ignore_index=True)
+            st.info(
+                f"Scanning {len(all_contracts)} active contracts (Price ≥ ₹{min_price_filter} | {scan_scope})..."
+            )
             hits_df = scan_liquidity_sweeps(
                 fyers,
-                all_symbols,
+                all_contracts,
                 lookback=lookback_bars,
                 vol_mult=vol_multiplier,
                 min_volume=min_vol_filter,
+                min_price=min_price_filter,
                 scan_scope=scan_scope,
                 same_day_only=same_day_only,
                 use_forming_bar=use_live_bar,
@@ -436,19 +472,15 @@ if st.button("🔍 Scan Active Option Strikes", type="primary"):
             if hits_df.empty:
                 st.warning("No Liquidity Sweep + Reversal setups matched your filters.")
             else:
-                hits_df["Index"] = hits_df["Fyers Symbol"].apply(extract_index_name)
-                hits_df["TradingView Symbol"] = hits_df["Fyers Symbol"].apply(format_for_tradingview)
-
                 st.success(f"Found {len(hits_df)} Total Sweep + Reversal Setup(s)!")
 
-                # Build dynamic tabs: All Results + one tab per selected index
                 tab_names = [f"All ({len(hits_df)})"] + [
                     f"{idx} ({len(hits_df[hits_df['Index'] == idx])})"
                     for idx in selected_indices
                 ]
                 tabs = st.tabs(tab_names)
 
-                # Tab 0: Combined view
+                # Tab 0: Combined View
                 with tabs[0]:
                     st.dataframe(hits_df, use_container_width=True)
                     all_tv_syms = hits_df["TradingView Symbol"].drop_duplicates().tolist()
@@ -459,6 +491,8 @@ if st.button("🔍 Scan Active Option Strikes", type="primary"):
                         mime="text/plain",
                         key="dl_all",
                     )
+                    with st.expander("📋 Copy Levels for TradingView Indicator (Entry, SL, T1, T2)"):
+                        st.code(build_pine_payload(hits_df), language="text")
 
                 # Tabs 1..N: Individual Index Views
                 for tab_idx, idx_name in enumerate(selected_indices, start=1):
@@ -476,7 +510,5 @@ if st.button("🔍 Scan Active Option Strikes", type="primary"):
                                 mime="text/plain",
                                 key=f"dl_{idx_name}",
                             )
-
-
-
-
+                            with st.expander(f"📋 Copy {idx_name} Levels for TradingView Indicator"):
+                                st.code(build_pine_payload(sub_df), language="text")
