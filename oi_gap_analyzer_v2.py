@@ -683,6 +683,59 @@ with tab_live:
                 with s1:
                     st.info(
                         "**Step 1 — Active Trend Fuel (Trapped EOD Blocks):**\n\n"
+                        + (", ".join(str(x) for x in trapped_list[:5]) if trapped_list else "None crossed yet — waiting for initial breakout.")
+                    )
+                    st.success(
+                        "**Step 3 — True Support Floors (`DEFENDING FLOOR`):**\n\n"
+                        + (", ".join(str(x) for x in defending_pe[:4]) if defending_pe else "No active Put defense (+3,000 lots) detected yet.")
+                    )
+                with s2:
+                    st.error(
+                        "**Step 2 — Trap Filter (`BREAKING DOWN` — Do NOT Buy Bounces):**\n\n"
+                        + (", ".join(str(x) for x in breaking_pe[:4]) if breaking_pe else "No Put walls breaking down prematurely.")
+                    )
+                    st.warning(
+                        "**Step 4 — Overhead Ceilings (`DEFENDING CEILING`):**\n\n"
+                        + (", ".join(str(x) for x in defending_ce[:4]) if defending_ce else "No active Call ceilings (+3,000 lots) detected.")
+                    )
+
+                if breaking_ce:
+                    ce_msg = ", ".join(str(x) for x in breaking_ce)
+                    near_ce_strikes = [s for s in [atm, atm + step] if s in ce_live.index]
+                    near_ce_lots = sum(int(round(ce_live.loc[s, "oich"] / lot_size)) for s in near_ce_strikes)
+
+                    if near_ce_lots >= 3000:
+                        st.info(
+                            f"🔄 **BEARISH CEILING ROLL-DOWN:** {ce_msg} unwound, but institutions added "
+                            f"**{near_ce_lots:+,} lots** at ATM/near-ATM Calls (`{int(atm)}`–`{int(atm + step)} CE`) → **Ceiling lowered, Put trades remain valid.**"
+                        )
+                    else:
+                        st.toast(f"🚨 CONFIRMED CALL BREAKOUT: {ce_msg}", icon="🚨")
+                        st.error(
+                            f"🚨 **EARLY REVERSAL ALERT — Call Ceiling Breaking Down:** {ce_msg} "
+                            f"(Near-ATM CE flow: `{near_ce_lots:+,} lots`) → Exit all Put trades immediately!"
+                        )
+                if breaking_pe:
+                    pe_msg = ", ".join(str(x) for x in breaking_pe)
+                    near_pe_strikes = [s for s in [atm - step, atm] if s in pe_live.index]
+                    near_pe_lots = sum(int(round(pe_live.loc[s, "oich"] / lot_size)) for s in near_pe_strikes)
+
+                    if near_pe_lots >= 3000:
+                        st.info(
+                            f"🔄 **BULLISH FLOOR ROLL-UP:** {pe_msg} unwound, but institutions added "
+                            f"**{near_pe_lots:+,} lots** at ATM/near-ATM Puts (`{int(atm - step)}`–`{int(atm)} PE`) → **Support raised higher, Call/Bullish trades remain valid.**"
+                        )
+                    else:
+                        st.toast(f"🚨 CONFIRMED PUT BREAKDOWN: {pe_msg}", icon="🚨")
+                        st.error(
+                            f"🚨 **SUPPORT BREAKDOWN ALERT — Put Floor Breaking Down:** {pe_msg} "
+                            f"(Near-ATM PE flow: `{near_pe_lots:+,} lots`) → Do NOT buy bounces; exit Call trades!"
+                        )
+
+                if action_rows:
+                    st.markdown("**📋 Live Execution Cheat Sheet (Populated From Your Current EOD + Live Data)**")
+                    st.dataframe(pd.DataFrame(action_rows), hide_index=True, use_container_width=True)
+
         # ==============================================================================
         # 🏆 UNIFIED CROSS-MODULE SIGNAL BOX (TOP OF TAB 1 — ADDITIVE ONLY)
         # ==============================================================================
