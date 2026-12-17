@@ -216,7 +216,8 @@ def evaluate_option_buying_setup(
     pe: dict,
     min_spot_dist_pct: float,
     min_opt_range_pts: float,
-    min_opp_decay_pts: float
+    min_opp_decay_pts: float,
+    min_opt_ltp: float = 20.0
 ):
     spot_bull_pts = round(spot["pdh"] - spot["pdc"], 2)
     spot_bull_pct = round((spot_bull_pts / spot["pdc"]) * 100, 2)
@@ -235,7 +236,7 @@ def evaluate_option_buying_setup(
     spot_bull_hold = spot["ltp"] > spot["pdh"]
 
     ce_bull_open   = (ce["open"] > ce["pdl"]) and (ce["open"] >= ce["pdc"])
-    ce_bull_hold   = ce["ltp"] > ce["pdh"]
+    ce_bull_hold   = (ce["ltp"] > ce["pdh"]) and (ce["ltp"] >= min_opt_ltp)
 
     pe_bull_open   = (pe["open"] < pe["pdh"]) and (pe["open"] <= pe["pdc"])
     pe_bull_hold   = pe["ltp"] < pe["pdl"]
@@ -268,7 +269,7 @@ def evaluate_option_buying_setup(
     spot_bear_hold = spot["ltp"] < spot["pdl"]
 
     pe_bear_open   = (pe["open"] > pe["pdl"]) and (pe["open"] >= pe["pdc"])
-    pe_bear_hold   = pe["ltp"] > pe["pdh"]
+    pe_bear_hold   = (pe["ltp"] > pe["pdh"]) and (pe["ltp"] >= min_opt_ltp)
 
     ce_bear_open   = (ce["open"] < ce["pdh"]) and (ce["open"] <= ce["pdc"])
     ce_bear_hold   = ce["ltp"] < ce["pdl"]
@@ -299,6 +300,8 @@ def evaluate_option_buying_setup(
         "Symbol": symbol,
         "Tier": strike_tier,
         "Strike": strike_val,
+        "CE LTP": ce["ltp"],
+        "PE LTP": pe["ltp"],
         "Spot PDC->PDH %": spot_bull_pct,
         "Spot PDC->PDL %": spot_bear_pct,
         "CE PDL->PDH Pts": ce_range_pts,
@@ -306,6 +309,7 @@ def evaluate_option_buying_setup(
         "Spot Status": "HOLDING > PDH" if spot_bull_hold else ("HOLDING < PDL" if spot_bear_hold else "IN RANGE")
     }
     return signal_row, diag_row
+
 # ==========================================
 # 4. UNIFIED INDICES + ALL-F&O PARALLEL SCANNER UI
 # ==========================================
@@ -333,7 +337,7 @@ except Exception as e:
     st.error(f"Could not load Fyers NSE/BSE masters: {e}")
     all_indices, index_master_df, all_fo_stocks, stock_master_df = [], pd.DataFrame(), [], pd.DataFrame()
 
-col1, col2, col3, col4, col5 = st.columns(5)
+col1, col2, col3, col4, col5, col6 = st.columns(6)
 with col1:
     scan_scope = st.selectbox(
         "Scan Universe",
@@ -347,15 +351,23 @@ with col2:
         max_value=15,
         value=default_span,
         step=1,
-        help="Scans ATM-N to ATM+N strikes (21 strikes when set to 10) for NSE/BSE Indices."
+        help="Scans ATM-N to ATM+N strikes for NSE/BSE Indices."
     )
 with col3:
     default_spot_pct = 0.35 if scan_scope == "NSE & BSE Indices Only" else 1.00
-    min_spot_pct = st.number_input("Min Spot Range (PDC to PDH/PDL %)", min_value=0.05, value=default_spot_pct, step=0.05)
+    min_spot_pct = st.number_input("Min Spot Range (%)", min_value=0.05, value=default_spot_pct, step=0.05)
 with col4:
-    min_opt_pts = st.number_input("Min Active Option Range (Pts)", min_value=1.0, value=10.0, step=1.0)
+    min_opt_pts = st.number_input("Min Active Opt Range (Pts)", min_value=1.0, value=10.0, step=1.0)
 with col5:
-    min_opp_pts = st.number_input("Min Opposite Decay Gap (Pts)", min_value=1.0, value=5.0, step=1.0)
+    min_opp_pts = st.number_input("Min Opp Decay Gap (Pts)", min_value=1.0, value=5.0, step=1.0)
+with col6:
+    min_opt_ltp = st.number_input(
+        "Min Option LTP (₹)",
+        min_value=1.0,
+        value=20.0,
+        step=5.0,
+        help="Skips cheap deep OTM options trading below this price."
+    )
 
 if scan_scope == "NSE & BSE Indices Only":
     target_symbols = all_indices
@@ -398,7 +410,7 @@ def scan_single_symbol(fyers, sym: str):
 
         sig, diag = evaluate_option_buying_setup(
             sym, tier_label, k_val, spot_data, ce_sym, ce_data, pe_sym, pe_data,
-            min_spot_pct, min_opt_pts, min_opp_pts
+            min_spot_pct, min_opt_pts, min_opp_pts, min_opt_ltp
         )
         if sig:
             found_signals.append(sig)
