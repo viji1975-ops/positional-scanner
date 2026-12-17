@@ -145,10 +145,10 @@ def load_unified_masters(stock_rollover_days: int = 3):
 # ==========================================
 # 3. MULTI-STRIKE MATCHER, RETRY FETCHER & TREND EVALUATOR
 # ==========================================
-def get_strike_bundles(master_df: pd.DataFrame, underlying: str, reference_price: float, multi_strike: bool = False):
+def get_strike_bundles(master_df: pd.DataFrame, underlying: str, reference_price: float, strike_span: int = 0):
     """
-    Returns a list of (strike_label, strike_val, ce_ticker, pe_ticker).
-    When multi_strike=True (NIFTY, BANKNIFTY, SENSEX), returns ATM-1, ATM, and ATM+1.
+    Returns a list of (strike_label, strike_val, ce_ticker, pe_ticker)
+    covering ATM - strike_span through ATM + strike_span (e.g., ATM-10 to ATM+10).
     """
     sub = master_df[master_df[13] == underlying]
     if sub.empty:
@@ -157,23 +157,16 @@ def get_strike_bundles(master_df: pd.DataFrame, underlying: str, reference_price
     strikes = np.sort(sub[15].unique())
     atm_idx = int(np.argmin(np.abs(strikes - reference_price)))
 
-    if multi_strike:
-        candidate_indices = [
-            ("ATM-1", atm_idx - 1),
-            ("ATM",   atm_idx),
-            ("ATM+1", atm_idx + 1),
-        ]
-    else:
-        candidate_indices = [("ATM", atm_idx)]
-
     bundles = []
-    for label, idx in candidate_indices:
+    for offset in range(-strike_span, strike_span + 1):
+        idx = atm_idx + offset
         if 0 <= idx < len(strikes):
             k = strikes[idx]
             ce_rows = sub[(sub[15] == k) & (sub[16] == "CE")]
             pe_rows = sub[(sub[15] == k) & (sub[16] == "PE")]
             if not ce_rows.empty and not pe_rows.empty:
                 disp_k = int(k) if k == int(k) else k
+                label = "ATM" if offset == 0 else (f"ATM+{offset}" if offset > 0 else f"ATM{offset}")
                 bundles.append((label, disp_k, ce_rows.iloc[0][9], pe_rows.iloc[0][9]))
     return bundles
 
@@ -347,10 +340,14 @@ with col1:
         ["NSE & BSE Indices Only", "Indices + All F&O Stocks", "All F&O Stocks (~200+)", "Custom Watchlist"]
     )
 with col2:
-    enable_multi_strike = st.checkbox(
-        "Multi-Strike (ATM-1, ATM, ATM+1)",
-        value=True,
-        help="Scans ATM-1, ATM, and ATM+1 strikes for NIFTY, BANKNIFTY, and SENSEX."
+    default_span = 10 if "Indices" in scan_scope else 0
+    strike_span = st.number_input(
+        "Index Strike Range (ATM ± N)",
+        min_value=0,
+        max_value=15,
+        value=default_span,
+        step=1,
+        help="Scans ATM-N to ATM+N strikes (21 strikes when set to 10) for NSE/BSE Indices."
     )
 with col3:
     default_spot_pct = 0.35 if scan_scope == "NSE & BSE Indices Only" else 1.00
