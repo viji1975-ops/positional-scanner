@@ -179,13 +179,16 @@ def evaluate_option_buying_setup(
     ce_decay_pts  = round(ce["pdc"] - ce["pdl"], 2)
     pe_decay_pts  = round(pe["pdc"] - pe["pdl"], 2)
 
-    # --- 1. BULLISH SETUP -> BUY CE ---
-    spot_bull_open  = (spot["open"] > spot["pdl"]) and (spot["open"] >= spot["pdc"])
-    spot_bull_break = (spot["ltp"] >= spot["pdh"]) or (spot["high"] >= spot["pdh"])
+    # --- 1. BULLISH TREND SETUP -> BUY CE (Like DIXON) ---
+    # Opens above PDL & PDC, avoids extreme exhaustion gap (>1.5% above PDH), and HOLDS LTP > PDH
+    spot_bull_open  = (spot["open"] > spot["pdl"]) and (spot["open"] >= spot["pdc"]) and (spot["open"] <= spot["pdh"] * 1.015)
+    spot_bull_hold  = spot["ltp"] > spot["pdh"]
+
     ce_bull_open    = (ce["open"] > ce["pdl"]) and (ce["open"] >= ce["pdc"])
-    ce_bull_break   = (ce["ltp"] >= ce["pdh"]) or (ce["high"] >= ce["pdh"])
+    ce_bull_hold    = ce["ltp"] > ce["pdh"]
+
     pe_bull_open    = (pe["open"] < pe["pdh"]) and (pe["open"] <= pe["pdc"])
-    pe_bull_break   = (pe["ltp"] <= pe["pdl"]) or (pe["low"] <= pe["pdl"])
+    pe_bull_hold    = pe["ltp"] < pe["pdl"]
 
     bull_dist_ok = (
         spot_bull_pct >= min_spot_dist_pct and
@@ -194,26 +197,31 @@ def evaluate_option_buying_setup(
     )
 
     signal_row = None
-    if spot_bull_open and spot_bull_break and ce_bull_open and ce_bull_break and pe_bull_open and pe_bull_break and bull_dist_ok:
+    if spot_bull_open and spot_bull_hold and ce_bull_open and ce_bull_hold and pe_bull_open and pe_bull_hold and bull_dist_ok:
+        opt_break_pct = round(((ce["ltp"] - ce["pdh"]) / ce["pdh"]) * 100, 1)
         signal_row = {
             "Stock": symbol,
             "ATM": atm_strike,
             "Action": "BUY CE (SUPER BULL)",
             "Option Contract": ce_sym,
             "Option LTP": ce["ltp"],
+            "Opt Above PDH %": opt_break_pct,
             "Spot LTP": spot["ltp"],
-            "Spot PDC->PDH (Pts / %)": f"{spot_bull_pts} ({spot_bull_pct}%)",
+            "Spot Range (Pts / %)": f"{spot_bull_pts} ({spot_bull_pct}%)",
             "Active Opt PDL->PDH (Pts)": ce_range_pts,
             "Opposite Opt PDC->PDL (Pts)": pe_decay_pts,
         }
 
-    # --- 2. BEARISH SETUP -> BUY PE ---
-    spot_bear_open  = (spot["open"] < spot["pdh"]) and (spot["open"] <= spot["pdc"])
-    spot_bear_break = (spot["ltp"] <= spot["pdl"]) or (spot["low"] <= spot["pdl"])
+    # --- 2. BEARISH TREND SETUP -> BUY PE (Like LTM) ---
+    # Opens below PDH & PDC, avoids extreme exhaustion gap (>1.5% below PDL), and HOLDS LTP < PDL
+    spot_bear_open  = (spot["open"] < spot["pdh"]) and (spot["open"] <= spot["pdc"]) and (spot["open"] >= spot["pdl"] * 0.985)
+    spot_bear_hold  = spot["ltp"] < spot["pdl"]
+
     pe_bear_open    = (pe["open"] > pe["pdl"]) and (pe["open"] >= pe["pdc"])
-    pe_bear_break   = (pe["ltp"] >= pe["pdh"]) or (pe["high"] >= pe["pdh"])
+    pe_bear_hold    = pe["ltp"] > pe["pdh"]
+
     ce_bear_open    = (ce["open"] < ce["pdh"]) and (ce["open"] <= ce["pdc"])
-    ce_bear_break   = (ce["ltp"] <= ce["pdl"]) or (ce["low"] <= ce["pdl"])
+    ce_bear_hold    = ce["ltp"] < ce["pdl"]
 
     bear_dist_ok = (
         spot_bear_pct >= min_spot_dist_pct and
@@ -221,15 +229,17 @@ def evaluate_option_buying_setup(
         ce_decay_pts >= min_opp_decay_pts
     )
 
-    if spot_bear_open and spot_bear_break and pe_bear_open and pe_bear_break and ce_bear_open and ce_bear_break and bear_dist_ok:
+    if spot_bear_open and spot_bear_hold and pe_bear_open and pe_bear_hold and ce_bear_open and ce_bear_hold and bear_dist_ok:
+        opt_break_pct = round(((pe["ltp"] - pe["pdh"]) / pe["pdh"]) * 100, 1)
         signal_row = {
             "Stock": symbol,
             "ATM": atm_strike,
             "Action": "BUY PE (SUPER BEAR)",
             "Option Contract": pe_sym,
             "Option LTP": pe["ltp"],
+            "Opt Above PDH %": opt_break_pct,
             "Spot LTP": spot["ltp"],
-            "Spot PDC->PDL (Pts / %)": f"{spot_bear_pts} ({spot_bear_pct}%)",
+            "Spot Range (Pts / %)": f"{spot_bear_pts} ({spot_bear_pct}%)",
             "Active Opt PDL->PDH (Pts)": pe_range_pts,
             "Opposite Opt PDC->PDL (Pts)": ce_decay_pts,
         }
@@ -241,11 +251,10 @@ def evaluate_option_buying_setup(
         "Spot PDC->PDL %": spot_bear_pct,
         "CE PDL->PDH Pts": ce_range_pts,
         "PE PDL->PDH Pts": pe_range_pts,
-        "CE PDC->PDL Pts": ce_decay_pts,
-        "PE PDC->PDL Pts": pe_decay_pts,
-        "Spot Status": "ABOVE PDH" if spot_bull_break else ("BELOW PDL" if spot_bear_break else "IN RANGE")
+        "Spot Status": "HOLDING > PDH" if spot_bull_hold else ("HOLDING < PDL" if spot_bear_hold else "IN RANGE")
     }
     return signal_row, diag_row
+
 # ==========================================
 # 4. ALL-F&O PARALLEL SCANNER & DASHBOARD UI
 # ==========================================
