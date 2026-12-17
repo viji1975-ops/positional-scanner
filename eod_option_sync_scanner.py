@@ -1,3 +1,4 @@
+import time
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -5,7 +6,7 @@ from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from fyers_apiv3 import fyersModel
 
-st.set_page_config(page_title="All-F&O EOD Super Move Option Scanner", layout="wide")
+st.set_page_config(page_title="NSE/BSE Indices & All-F&O EOD Option Scanner", layout="wide")
 
 # ==========================================
 # 1. FYERS BROKER SETTINGS SIDEBAR
@@ -49,73 +50,120 @@ with st.sidebar:
     access_token = direct_token if direct_token else st.session_state.get("fyers_access_token", "")
 
 # ==========================================
-# 2. LOAD ALL ACTIVE NSE F&O STOCKS WITH AUTO-ROLLOVER
+# 2. UNIFIED INDEX & ALL-F&O MASTER LOADER WITH WEEKLY/MONTHLY AUTO-SHIFT
 # ==========================================
-INDEX_SYMBOLS = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"}
+INDEX_SPOT_MAP = {
+    "NIFTY":      "NSE:NIFTY50-INDEX",
+    "BANKNIFTY":  "NSE:NIFTYBANK-INDEX",
+    "FINNIFTY":   "NSE:FINNIFTY-INDEX",
+    "MIDCPNIFTY": "NSE:MIDCPNIFTY-INDEX",
+    "SENSEX":     "BSE:SENSEX-INDEX",
+}
 
-@st.cache_data(ttl=3600)
-def load_fyers_fo_master(rollover_days: int = 3):
-    """
-    Downloads Fyers NSE_FO master CSV and maps every F&O stock to its active option chain.
-    Automatically rolls over to next month's expiry during the final `rollover_days` before expiry.
-    """
-    url = "https://public.fyers.in/sym_details/NSE_FO.csv"
-    df = pd.read_csv(url, header=None)
+WEEKLY_EXPIRY_WEEKDAY = {
+    "NIFTY":  1,  # Tuesday (Monday=0, Tuesday=1, Wednesday=2, Thursday=3)
+    "SENSEX": 3,  # Thursday
+}
 
-    # Column 8 = Expiry Unix Timestamp, Column 9 = Fyers Ticker,
-    # Column 13 = Underlying Symbol, Column 15 = Strike Price, Column 16 = Option Type
-    opt_df = df[df[16].isin(["CE", "PE"])].copy()
-    opt_df = opt_df[~opt_df[13].isin(INDEX_SYMBOLS)].copy()
+MULTI_STRIKE_INDICES = {"NIFTY", "BANKNIFTY", "SENSEX"}
+
+@st.cache_data(ttl=1800)
+def load_unified_masters(stock_rollover_days: int = 3):
+    """
+    Loads NSE_FO.csv and BSE_FO.csv from Fyers.
+    - NIFTY: Weekly Tuesday expiry (auto-shifts to next Tuesday after 15:30 IST on expiry day)
+    - SENSEX: Weekly Thursday expiry (auto-shifts to next Thursday after 15:30 IST on expiry day)
+    - Monthly Indices (BANKNIFTY, FINNIFTY, MIDCPNIFTY) & F&O Stocks: Auto-rollover in final `stock_rollover_days`
+    """
+    nse_df = pd.read_csv("https://fyers.in", header=None)
+    bse_df = pd.read_csv("https://fyers.in", header=None)
+    raw_df = pd.concat([nse_df, bse_df], ignore_index=True)
+
+    opt_df = raw_df[raw_df[16].isin(["CE", "PE"])].copy()
     opt_df[8] = pd.to_numeric(opt_df[8], errors="coerce")
     opt_df[15] = pd.to_numeric(opt_df[15], errors="coerce")
     opt_df = opt_df.dropna(subset=[8, 15])
 
-    # Convert Unix expiry timestamp to IST calendar date and calculate remaining days
     ist_now = datetime.utcnow() + timedelta(hours=5, minutes=30)
     today_date = ist_now.date()
+    after_market_close = (ist_now.hour > 15) or (ist_now.hour == 15 and ist_now.minute >= 30)
 
     opt_df["expiry_date"] = pd.to_datetime(opt_df[8], unit="s", utc=True).dt.tz_convert("Asia/Kolkata").dt.date
     opt_df["dte"] = (opt_df["expiry_date"] - today_date).apply(lambda d: d.days)
 
-    # Filter out expired contracts and contracts inside the final `rollover_days` window
-    valid_df = opt_df[opt_df["dte"] > rollover_days].copy()
-    if valid_df.empty:
-        valid_df = opt_df[opt_df["dte"] >= 0].copy()
+    # Filter out already-expired contracts; on expiry day after 15:30 IST, shift to next expiry
+    min_dte = 1 if after_market_close else 0
+    opt_df = opt_df[opt_df["dte"] >= min_dte].copy()
 
-    # Pick the nearest eligible expiry per underlying stock
-    target_exp = valid_df.groupby(13)["expiry_date"].min().reset_index()
-    rolled_df = valid_df.merge(target_exp, on=[13, "expiry_date"], how="inner")
+    # Separate Indices vs Stocks
+    idx_raw = opt_df[opt_df[13].isin(INDEX_SPOT_MAP.keys())].copy()
+    stk_raw = opt_df[~opt_df[13].isin(INDEX_SPOT_MAP.keys())].copy()
 
-    fo_stocks = sorted(rolled_df[13].unique().tolist())
-    return fo_stocks, rolled_df
+    # 1. Resolve Index Expiries (Weekly Tuesday for NIFTY, Weekly Thursday for SENSEX, Monthly for others)
+    idx_frames = []
+    for idx_sym, grp in idx_raw.groupby(13):
+        if idx_sym in WEEKLY_EXPIRY_WEEKDAY:
+            target_wd = WEEKLY_EXPIRY_WEEKDAY[idx_sym]
+            wd_matches = grp[grp["expiry_date"].apply(lambda d: d.weekday() == target_wd)]
+            chosen_pool = wd_matches if not wd_matches.empty else grp
+            nearest_exp = chosen_pool["expiry_date"].min()
+            idx_frames.append(chosen_pool[chosen_pool["expiry_date"] == nearest_exp])
+        else:
+            valid_m = grp[grp["dte"] > stock_rollover_days]
+            pool_m = valid_m if not valid_m.empty else grp
+            nearest_exp = pool_m["expiry_date"].min()
+            idx_frames.append(pool_m[pool_m["expiry_date"] == nearest_exp])
 
+    index_master = pd.concat(idx_frames, ignore_index=True) if idx_frames else pd.DataFrame()
+
+    # 2. Resolve Stock Expiries (Auto-rollover in final `stock_rollover_days`)
+    valid_stk = stk_raw[stk_raw["dte"] > stock_rollover_days].copy()
+    if valid_stk.empty:
+        valid_stk = stk_raw.copy()
+    stk_target = valid_stk.groupby(13)["expiry_date"].min().reset_index()
+    stock_master = valid_stk.merge(stk_target, on=[13, "expiry_date"], how="inner")
+
+    active_indices = sorted(index_master[13].unique().tolist()) if not index_master.empty else []
+    active_stocks = sorted(stock_master[13].unique().tolist()) if not stock_master.empty else []
+
+    return active_indices, index_master, active_stocks, stock_master
 # ==========================================
-# 3. DATA FETCHER & SYNCHRONIZED EVALUATOR
+# 3. MULTI-STRIKE MATCHER, RETRY FETCHER & TREND EVALUATOR
 # ==========================================
-def get_nearest_atm_contracts(opt_df: pd.DataFrame, underlying: str, reference_price: float):
-    """Finds the exact nearest ATM CE and PE Fyers tickers for any F&O stock."""
-    sub = opt_df[opt_df[13] == underlying]
+def get_strike_bundles(master_df: pd.DataFrame, underlying: str, reference_price: float, multi_strike: bool = False):
+    """
+    Returns a list of (strike_label, strike_val, ce_ticker, pe_ticker).
+    When multi_strike=True (NIFTY, BANKNIFTY, SENSEX), returns ATM-1, ATM, and ATM+1.
+    """
+    sub = master_df[master_df[13] == underlying]
     if sub.empty:
-        return None, None, None
+        return []
 
-    strikes = sub[15].unique()
-    atm_strike = strikes[np.argmin(np.abs(strikes - reference_price))]
+    strikes = np.sort(sub[15].unique())
+    atm_idx = int(np.argmin(np.abs(strikes - reference_price)))
 
-    ce_rows = sub[(sub[15] == atm_strike) & (sub[16] == "CE")]
-    pe_rows = sub[(sub[15] == atm_strike) & (sub[16] == "PE")]
+    if multi_strike:
+        candidate_indices = [
+            ("ATM-1", atm_idx - 1),
+            ("ATM",   atm_idx),
+            ("ATM+1", atm_idx + 1),
+        ]
+    else:
+        candidate_indices = [("ATM", atm_idx)]
 
-    if ce_rows.empty or pe_rows.empty:
-        return None, None, None
-
-    ce_sym = ce_rows.iloc[0][9]
-    pe_sym = pe_rows.iloc[0][9]
-    display_strike = int(atm_strike) if atm_strike == int(atm_strike) else atm_strike
-    return display_strike, ce_sym, pe_sym
-
-import time
+    bundles = []
+    for label, idx in candidate_indices:
+        if 0 <= idx < len(strikes):
+            k = strikes[idx]
+            ce_rows = sub[(sub[15] == k) & (sub[16] == "CE")]
+            pe_rows = sub[(sub[15] == k) & (sub[16] == "PE")]
+            if not ce_rows.empty and not pe_rows.empty:
+                disp_k = int(k) if k == int(k) else k
+                bundles.append((label, disp_k, ce_rows.iloc[0][9], pe_rows.iloc[0][9]))
+    return bundles
 
 def fetch_prev_and_today_ohlc(fyers, fyers_symbol: str, retries: int = 3):
-    """Fetches last 10 calendar days with automatic retry on Fyers rate limits."""
+    """Fetches daily OHLC candles with automatic retry on Fyers rate limits."""
     today = datetime.now()
     range_from = (today - timedelta(days=10)).strftime("%Y-%m-%d")
     range_to = (today + timedelta(days=1)).strftime("%Y-%m-%d")
@@ -135,11 +183,7 @@ def fetch_prev_and_today_ohlc(fyers, fyers_symbol: str, retries: int = 3):
                 candles = res["candles"]
                 prev_day = candles[-2]
                 curr_day = candles[-1]
-                prev_dt = datetime.fromtimestamp(prev_day[0]).strftime("%Y-%m-%d")
-                curr_dt = datetime.fromtimestamp(curr_day[0]).strftime("%Y-%m-%d")
                 return {
-                    "prev_date": prev_dt,
-                    "curr_date": curr_dt,
                     "pdh": float(prev_day[2]),
                     "pdl": float(prev_day[3]),
                     "pdc": float(prev_day[4]),
@@ -148,7 +192,6 @@ def fetch_prev_and_today_ohlc(fyers, fyers_symbol: str, retries: int = 3):
                     "low": float(curr_day[3]),
                     "ltp": float(curr_day[4]),
                 }
-            # Back off briefly if Fyers throttles requests
             time.sleep(0.25 * (attempt + 1))
         except Exception:
             time.sleep(0.25 * (attempt + 1))
@@ -156,7 +199,8 @@ def fetch_prev_and_today_ohlc(fyers, fyers_symbol: str, retries: int = 3):
 
 def evaluate_option_buying_setup(
     symbol: str,
-    atm_strike,
+    strike_tier: str,
+    strike_val,
     spot: dict,
     ce_sym: str,
     ce: dict,
@@ -166,7 +210,6 @@ def evaluate_option_buying_setup(
     min_opt_range_pts: float,
     min_opp_decay_pts: float
 ):
-    # Price Distances (Points & Percentage)
     spot_bull_pts = round(spot["pdh"] - spot["pdc"], 2)
     spot_bull_pct = round((spot_bull_pts / spot["pdc"]) * 100, 2)
 
@@ -179,16 +222,15 @@ def evaluate_option_buying_setup(
     ce_decay_pts  = round(ce["pdc"] - ce["pdl"], 2)
     pe_decay_pts  = round(pe["pdc"] - pe["pdl"], 2)
 
-    # --- 1. BULLISH TREND SETUP -> BUY CE (Like DIXON) ---
-    # Opens above PDL & PDC, avoids extreme exhaustion gap (>1.5% above PDH), and HOLDS LTP > PDH
-    spot_bull_open  = (spot["open"] > spot["pdl"]) and (spot["open"] >= spot["pdc"]) and (spot["open"] <= spot["pdh"] * 1.015)
-    spot_bull_hold  = spot["ltp"] > spot["pdh"]
+    # --- 1. BULLISH TREND SETUP -> BUY CE ---
+    spot_bull_open = (spot["open"] > spot["pdl"]) and (spot["open"] >= spot["pdc"]) and (spot["open"] <= spot["pdh"] * 1.015)
+    spot_bull_hold = spot["ltp"] > spot["pdh"]
 
-    ce_bull_open    = (ce["open"] > ce["pdl"]) and (ce["open"] >= ce["pdc"])
-    ce_bull_hold    = ce["ltp"] > ce["pdh"]
+    ce_bull_open   = (ce["open"] > ce["pdl"]) and (ce["open"] >= ce["pdc"])
+    ce_bull_hold   = ce["ltp"] > ce["pdh"]
 
-    pe_bull_open    = (pe["open"] < pe["pdh"]) and (pe["open"] <= pe["pdc"])
-    pe_bull_hold    = pe["ltp"] < pe["pdl"]
+    pe_bull_open   = (pe["open"] < pe["pdh"]) and (pe["open"] <= pe["pdc"])
+    pe_bull_hold   = pe["ltp"] < pe["pdl"]
 
     bull_dist_ok = (
         spot_bull_pct >= min_spot_dist_pct and
@@ -200,28 +242,28 @@ def evaluate_option_buying_setup(
     if spot_bull_open and spot_bull_hold and ce_bull_open and ce_bull_hold and pe_bull_open and pe_bull_hold and bull_dist_ok:
         opt_break_pct = round(((ce["ltp"] - ce["pdh"]) / ce["pdh"]) * 100, 1)
         signal_row = {
-            "Stock": symbol,
-            "ATM": atm_strike,
+            "Symbol": symbol,
+            "Tier": strike_tier,
+            "Strike": strike_val,
             "Action": "BUY CE (SUPER BULL)",
             "Option Contract": ce_sym,
             "Option LTP": ce["ltp"],
             "Opt Above PDH %": opt_break_pct,
             "Spot LTP": spot["ltp"],
             "Spot Range (Pts / %)": f"{spot_bull_pts} ({spot_bull_pct}%)",
-            "Active Opt PDL->PDH (Pts)": ce_range_pts,
-            "Opposite Opt PDC->PDL (Pts)": pe_decay_pts,
+            "Active Opt PDL->PDH": ce_range_pts,
+            "Opp Opt PDC->PDL": pe_decay_pts,
         }
 
-    # --- 2. BEARISH TREND SETUP -> BUY PE (Like LTM) ---
-    # Opens below PDH & PDC, avoids extreme exhaustion gap (>1.5% below PDL), and HOLDS LTP < PDL
-    spot_bear_open  = (spot["open"] < spot["pdh"]) and (spot["open"] <= spot["pdc"]) and (spot["open"] >= spot["pdl"] * 0.985)
-    spot_bear_hold  = spot["ltp"] < spot["pdl"]
+    # --- 2. BEARISH TREND SETUP -> BUY PE ---
+    spot_bear_open = (spot["open"] < spot["pdh"]) and (spot["open"] <= spot["pdc"]) and (spot["open"] >= spot["pdl"] * 0.985)
+    spot_bear_hold = spot["ltp"] < spot["pdl"]
 
-    pe_bear_open    = (pe["open"] > pe["pdl"]) and (pe["open"] >= pe["pdc"])
-    pe_bear_hold    = pe["ltp"] > pe["pdh"]
+    pe_bear_open   = (pe["open"] > pe["pdl"]) and (pe["open"] >= pe["pdc"])
+    pe_bear_hold   = pe["ltp"] > pe["pdh"]
 
-    ce_bear_open    = (ce["open"] < ce["pdh"]) and (ce["open"] <= ce["pdc"])
-    ce_bear_hold    = ce["ltp"] < ce["pdl"]
+    ce_bear_open   = (ce["open"] < ce["pdh"]) and (ce["open"] <= ce["pdc"])
+    ce_bear_hold   = ce["ltp"] < ce["pdl"]
 
     bear_dist_ok = (
         spot_bear_pct >= min_spot_dist_pct and
@@ -232,21 +274,23 @@ def evaluate_option_buying_setup(
     if spot_bear_open and spot_bear_hold and pe_bear_open and pe_bear_hold and ce_bear_open and ce_bear_hold and bear_dist_ok:
         opt_break_pct = round(((pe["ltp"] - pe["pdh"]) / pe["pdh"]) * 100, 1)
         signal_row = {
-            "Stock": symbol,
-            "ATM": atm_strike,
+            "Symbol": symbol,
+            "Tier": strike_tier,
+            "Strike": strike_val,
             "Action": "BUY PE (SUPER BEAR)",
             "Option Contract": pe_sym,
             "Option LTP": pe["ltp"],
             "Opt Above PDH %": opt_break_pct,
             "Spot LTP": spot["ltp"],
             "Spot Range (Pts / %)": f"{spot_bear_pts} ({spot_bear_pct}%)",
-            "Active Opt PDL->PDH (Pts)": pe_range_pts,
-            "Opposite Opt PDC->PDL (Pts)": ce_decay_pts,
+            "Active Opt PDL->PDH": pe_range_pts,
+            "Opp Opt PDC->PDL": ce_decay_pts,
         }
 
     diag_row = {
-        "Stock": symbol,
-        "ATM": atm_strike,
+        "Symbol": symbol,
+        "Tier": strike_tier,
+        "Strike": strike_val,
         "Spot PDC->PDH %": spot_bull_pct,
         "Spot PDC->PDL %": spot_bear_pct,
         "CE PDL->PDH Pts": ce_range_pts,
@@ -254,101 +298,132 @@ def evaluate_option_buying_setup(
         "Spot Status": "HOLDING > PDH" if spot_bull_hold else ("HOLDING < PDL" if spot_bear_hold else "IN RANGE")
     }
     return signal_row, diag_row
-
 # ==========================================
-# 4. ALL-F&O PARALLEL SCANNER & DASHBOARD UI
+# 4. UNIFIED INDICES + ALL-F&O PARALLEL SCANNER UI
 # ==========================================
-st.title("🎯 All-F&O EOD Synchronized Option Buying Scanner (Spot + CE + PE)")
+st.title("🎯 NSE/BSE Indices & All-F&O Synchronized Option Buying Scanner")
 
-rollover_days = st.sidebar.number_input(
-    "Auto-Rollover Buffer (Days Before Expiry)",
+stock_rollover_days = st.sidebar.number_input(
+    "Monthly Rollover Buffer (Stocks & Monthly Indices)",
     min_value=0,
     max_value=7,
     value=3,
-    help="Switches to next month's contracts when current expiry is within this many calendar days."
+    help="NIFTY (Tue) & SENSEX (Thu) auto-shift weekly after 15:30 IST on expiry day. Stocks/Monthly indices roll over within this many days."
 )
 
 try:
-    all_fo_stocks, opt_master_df = load_fyers_fo_master(rollover_days=rollover_days)
-    active_expiries = sorted(opt_master_df["expiry_date"].unique())
-    exp_label = ", ".join(str(d) for d in active_expiries[:2])
-    st.caption(f"✅ Loaded {len(all_fo_stocks)} active NSE F&O stocks | Active Expiry: **{exp_label}** (Rollover ≤ {rollover_days}d)")
+    all_indices, index_master_df, all_fo_stocks, stock_master_df = load_unified_masters(stock_rollover_days=stock_rollover_days)
+    # Display active expiries for NIFTY, SENSEX, and Monthly F&O
+    nifty_exp = index_master_df[index_master_df[13] == "NIFTY"]["expiry_date"].min() if not index_master_df.empty else "N/A"
+    sensex_exp = index_master_df[index_master_df[13] == "SENSEX"]["expiry_date"].min() if not index_master_df.empty else "N/A"
+    stk_exp = stock_master_df["expiry_date"].min() if not stock_master_df.empty else "N/A"
+    st.caption(
+        f"✅ Loaded **{len(all_indices)} Indices** & **{len(all_fo_stocks)} F&O Stocks** | "
+        f"NIFTY (Tue): **{nifty_exp}** · SENSEX (Thu): **{sensex_exp}** · Monthly F&O: **{stk_exp}**"
+    )
 except Exception as e:
-    st.error(f"Could not load Fyers NSE_FO master: {e}")
-    all_fo_stocks, opt_master_df = ["TATAELXSI"], pd.DataFrame()
+    st.error(f"Could not load Fyers NSE/BSE masters: {e}")
+    all_indices, index_master_df, all_fo_stocks, stock_master_df = [], pd.DataFrame(), [], pd.DataFrame()
 
-col1, col2, col3, col4 = st.columns(4)
+col1, col2, col3, col4, col5 = st.columns(5)
 with col1:
-    scan_scope = st.selectbox("Scan Universe", ["All F&O Stocks (~200+)", "Custom Watchlist"])
+    scan_scope = st.selectbox(
+        "Scan Universe",
+        ["NSE & BSE Indices Only", "Indices + All F&O Stocks", "All F&O Stocks (~200+)", "Custom Watchlist"]
+    )
 with col2:
-    min_spot_pct = st.number_input("Min Spot Range (PDC to PDH/PDL %)", min_value=0.1, value=1.0, step=0.1)
+    enable_multi_strike = st.checkbox(
+        "Multi-Strike (ATM-1, ATM, ATM+1)",
+        value=True,
+        help="Scans ATM-1, ATM, and ATM+1 strikes for NIFTY, BANKNIFTY, and SENSEX."
+    )
 with col3:
-    min_opt_pts = st.number_input("Min Active Option Range (PDL to PDH Pts)", min_value=1.0, value=10.0, step=1.0)
+    default_spot_pct = 0.35 if scan_scope == "NSE & BSE Indices Only" else 1.00
+    min_spot_pct = st.number_input("Min Spot Range (PDC to PDH/PDL %)", min_value=0.05, value=default_spot_pct, step=0.05)
 with col4:
-    min_opp_pts = st.number_input("Min Opposite Decay Gap (PDC to PDL Pts)", min_value=1.0, value=5.0, step=1.0)
+    min_opt_pts = st.number_input("Min Active Option Range (Pts)", min_value=1.0, value=10.0, step=1.0)
+with col5:
+    min_opp_pts = st.number_input("Min Opposite Decay Gap (Pts)", min_value=1.0, value=5.0, step=1.0)
 
-if scan_scope == "Custom Watchlist":
-    custom_txt = st.text_area("Enter NSE F&O Symbols (comma-separated)", value="TATAELXSI, RELIANCE, INFY, TCS, HDFCBANK, TITAN")
-    target_symbols = [s.strip().upper() for s in custom_txt.split(",") if s.strip()]
-else:
+if scan_scope == "NSE & BSE Indices Only":
+    target_symbols = all_indices
+elif scan_scope == "Indices + All F&O Stocks":
+    target_symbols = all_indices + all_fo_stocks
+elif scan_scope == "All F&O Stocks (~200+)":
     target_symbols = all_fo_stocks
+else:
+    custom_txt = st.text_area("Enter Symbols (comma-separated)", value="NIFTY, BANKNIFTY, SENSEX, TATAELXSI, DIXON, LTM, APARINDS")
+    target_symbols = [s.strip().upper() for s in custom_txt.split(",") if s.strip()]
 
-def scan_single_stock(fyers, sym: str):
-    time.sleep(0.08)  # Prevents Fyers 10-req/sec rate limit drops
-    spot_data = fetch_prev_and_today_ohlc(fyers, f"NSE:{sym}-EQ")
+def scan_single_symbol(fyers, sym: str):
+    time.sleep(0.08)
+    is_index = sym in INDEX_SPOT_MAP
+    spot_ticker = INDEX_SPOT_MAP.get(sym, f"NSE:{sym}-EQ")
+    active_master = index_master_df if is_index else stock_master_df
+
+    spot_data = fetch_prev_and_today_ohlc(fyers, spot_ticker)
     if not spot_data:
-        return None, {"Stock": sym, "Status": "API Fetch Failed / Throttled"}
+        return [], []
 
     bull_pct = ((spot_data["pdh"] - spot_data["pdc"]) / spot_data["pdc"]) * 100
     bear_pct = ((spot_data["pdc"] - spot_data["pdl"]) / spot_data["pdc"]) * 100
-    if max(bull_pct, bear_pct) < min_spot_pct:
-        return None, None
+    # Always inspect Indices fully; pre-filter Stocks on Spot EOD distance
+    if not is_index and max(bull_pct, bear_pct) < min_spot_pct:
+        return [], []
 
-    atm_strike, ce_sym, pe_sym = get_nearest_atm_contracts(opt_master_df, sym, spot_data["pdc"])
-    if not ce_sym or not pe_sym:
-        return None, {"Stock": sym, "Status": "No ATM CE/PE Found"}
+    use_multi = enable_multi_strike and (sym in MULTI_STRIKE_INDICES)
+    bundles = get_strike_bundles(active_master, sym, spot_data["pdc"], multi_strike=use_multi)
+    if not bundles:
+        return [], []
 
-    ce_data = fetch_prev_and_today_ohlc(fyers, ce_sym)
-    pe_data = fetch_prev_and_today_ohlc(fyers, pe_sym)
-    if not ce_data or not pe_data:
-        return None, {"Stock": sym, "ATM": atm_strike, "Status": "CE/PE History Failed"}
+    found_signals = []
+    found_diags = []
+    for tier_label, k_val, ce_sym, pe_sym in bundles:
+        ce_data = fetch_prev_and_today_ohlc(fyers, ce_sym)
+        pe_data = fetch_prev_and_today_ohlc(fyers, pe_sym)
+        if not ce_data or not pe_data:
+            continue
 
-    return evaluate_option_buying_setup(
-        sym, atm_strike, spot_data, ce_sym, ce_data, pe_sym, pe_data,
-        min_spot_pct, min_opt_pts, min_opp_pts
-    )
+        sig, diag = evaluate_option_buying_setup(
+            sym, tier_label, k_val, spot_data, ce_sym, ce_data, pe_sym, pe_data,
+            min_spot_pct, min_opt_pts, min_opp_pts
+        )
+        if sig:
+            found_signals.append(sig)
+        if diag:
+            found_diags.append(diag)
 
-if st.button("🚀 Scan All F&O Stocks for CE / PE Buying Setups", type="primary"):
+    return found_signals, found_diags
+
+if st.button("🚀 Run Synchronized Option Buying Scan", type="primary"):
     if not app_id or not access_token:
         st.warning("Please enter your Fyers App ID and Access Token in the left sidebar first.")
-    elif opt_master_df.empty:
-        st.error("F&O Master data is empty. Please refresh the page.")
+    elif index_master_df.empty and stock_master_df.empty:
+        st.error("Fyers master data is empty. Please refresh the page.")
     else:
         fyers = fyersModel.FyersModel(client_id=app_id, is_async=False, token=access_token, log_path="")
-        signals = []
-        diagnostics = []
+        all_signals = []
+        all_diagnostics = []
         progress_bar = st.progress(0)
         status_text = st.empty()
 
-        # Max 5 workers keeps Fyers history API well within per-second rate limits
         with ThreadPoolExecutor(max_workers=2) as executor:
-            futures = {executor.submit(scan_single_stock, fyers, sym): sym for sym in target_symbols}
+            futures = {executor.submit(scan_single_symbol, fyers, sym): sym for sym in target_symbols}
             for i, future in enumerate(as_completed(futures)):
-                sig, diag = future.result()
-                if sig:
-                    signals.append(sig)
-                if diag:
-                    diagnostics.append(diag)
-                progress_bar.progress((i + 1) / len(target_symbols))
-                status_text.text(f"Scanned {i + 1} / {len(target_symbols)} F&O stocks...")
+                sigs, diags = future.result()
+                all_signals.extend(sigs)
+                all_diagnostics.extend(diags)
+                progress_bar.progress((i + 1) / max(len(target_symbols), 1))
+                status_text.text(f"Scanned {i + 1} / {len(target_symbols)} symbols...")
 
         status_text.empty()
-        if signals:
-            st.success(f"🔥 Found {len(signals)} Synchronized Option Buying Setup(s)!")
-            st.dataframe(pd.DataFrame(signals), use_container_width=True)
+        if all_signals:
+            res_df = pd.DataFrame(all_signals).sort_values("Opt Above PDH %", ascending=False).reset_index(drop=True)
+            st.success(f"🔥 Found {len(res_df)} Synchronized Option Buying Setup(s)!")
+            st.dataframe(res_df, use_container_width=True)
         else:
-            st.info("No F&O stocks currently satisfy all 3 Spot + CE + PE breakout & price-distance rules.")
+            st.info("No indices or stocks currently satisfy all 3 Spot + CE + PE trend-hold & price-distance rules.")
 
-        with st.expander(f"📊 View All {len(diagnostics)} Stocks Passing Spot Distance Filter"):
-            if diagnostics:
-                st.dataframe(pd.DataFrame(diagnostics), use_container_width=True)
+        with st.expander(f"📊 View Diagnostics Across {len(all_diagnostics)} Evaluated Strike Pairs"):
+            if all_diagnostics:
+                st.dataframe(pd.DataFrame(all_diagnostics), use_container_width=True)
