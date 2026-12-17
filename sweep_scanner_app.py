@@ -350,6 +350,7 @@ def scan_liquidity_sweeps(
                             "Outcome": outcome,
                             "Sweep Vol": int(sweep_bar["volume"]),
                             "Reversal Vol": int(rev_bar["volume"]),
+                            "rev_ts": int(rev_bar["timestamp"]),
                         }
                     )
         except Exception:
@@ -362,14 +363,17 @@ def scan_liquidity_sweeps(
     return res_df
 
 
-def build_pine_payload(df: pd.DataFrame) -> str:
-    """Builds a compact pipe-separated string for the latest setup per TV symbol."""
-    latest_per_sym = df.drop_duplicates(subset=["TradingView Symbol"], keep="first")
+def build_pine_payload(df: pd.DataFrame, keep_mode: str = "first") -> str:
+    """Builds pipe-separated string with exact timestamp: SYMBOL,ENTRY,SL,T1,T2,UNIX_MS,TIME_STR"""
+    # hits_df is sorted newest-first; 'last' = first morning trigger, 'first' = latest trigger
+    dedup_df = df.drop_duplicates(subset=["TradingView Symbol"], keep=keep_mode)
     entries = []
-    for _, r in latest_per_sym.iterrows():
+    for _, r in dedup_df.iterrows():
         clean_tv = str(r["TradingView Symbol"]).split(":")[-1]
+        ts_ms = int(r["rev_ts"]) * 1000
+        time_only = str(r["Reversal Time"]).split(" ")[-1]
         entries.append(
-            f"{clean_tv},{r['Entry (Close)']},{r['SL (Sweep Low)']},{r['Target 1 (1:1.5)']},{r['Target 2 (1:2)']}"
+            f"{clean_tv},{r['Entry (Close)']},{r['SL (Sweep Low)']},{r['Target 1 (1:1.5)']},{r['Target 2 (1:2)']},{ts_ms},{time_only}"
         )
     return "|".join(entries)
 
