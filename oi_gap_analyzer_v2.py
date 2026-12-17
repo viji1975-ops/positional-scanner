@@ -754,15 +754,28 @@ with tab_live:
         bull_score = sum([atm_bull, inst_bull, eod_bull])
         bear_score = sum([atm_bear, inst_bear, eod_bear])
 
+        exec_ce_ok = locals().get("safe_buy_ce", False)
+        exec_pe_ok = locals().get("safe_buy_pe", False)
+        ce_exec_score = sum([
+            locals().get("ce_c1", False),
+            locals().get("ce_c2", False),
+            locals().get("ce_c3", False),
+        ])
+        pe_exec_score = sum([
+            locals().get("pe_c1", False),
+            locals().get("pe_c2", False),
+            locals().get("pe_c3", False),
+        ])
+
         if atm_pin and bull_score < 2 and bear_score < 2:
             sig_state = "PIN"
-        elif bull_score == 3:
+        elif bull_score == 3 and exec_ce_ok:
             sig_state = "A+_BULL"
-        elif bear_score == 3:
+        elif bear_score == 3 and exec_pe_ok:
             sig_state = "A+_BEAR"
-        elif bull_score == 2:
+        elif bull_score >= 2 and ce_exec_score >= 2:
             sig_state = "B_BULL"
-        elif bear_score == 2:
+        elif bear_score >= 2 and pe_exec_score >= 2:
             sig_state = "B_BEAR"
         else:
             sig_state = "NO_TRADE"
@@ -845,14 +858,14 @@ with tab_live:
                 )
             elif sig_state == "B_BULL":
                 st.info(
-                    f"✅ **UNIFIED GRADE: B BULLISH SETUP ({idx}) [2/3 Engines Aligned]** `[Triggered at {trig_time}]` — "
-                    f"Bullish momentum active (`ATM:{'✓' if atm_bull else '✗'} | Inst:{'✓' if inst_bull else '✗'} | EOD:{'✓' if eod_bull else '✗'}`). "
+                    f"✅ **UNIFIED GRADE: B BULLISH SETUP ({idx}) [2/3 Engines | 10-Sec {ce_exec_score}/3]** `[Triggered at {trig_time}]` — "
+                    f"Bullish momentum building (`ATM:{'✓' if atm_bull else '✗'} | Inst:{'✓' if inst_bull else '✗'} | EOD:{'✓' if eod_bull else '✗'}`). "
                     f"**Focus: Buy {itm_ce} CE / {atm_ce} CE (Half-Size) | Target: {ce_target}.**"
                 )
             elif sig_state == "B_BEAR":
                 st.info(
-                    f"✅ **UNIFIED GRADE: B BEARISH SETUP ({idx}) [2/3 Engines Aligned]** `[Triggered at {trig_time}]` — "
-                    f"Bearish momentum active (`ATM:{'✓' if atm_bear else '✗'} | Inst:{'✓' if inst_bear else '✗'} | EOD:{'✓' if eod_bear else '✗'}`). "
+                    f"✅ **UNIFIED GRADE: B BEARISH SETUP ({idx}) [2/3 Engines | 10-Sec {pe_exec_score}/3]** `[Triggered at {trig_time}]` — "
+                    f"Bearish momentum building (`ATM:{'✓' if atm_bear else '✗'} | Inst:{'✓' if inst_bear else '✗'} | EOD:{'✓' if eod_bear else '✗'}`). "
                     f"**Focus: Buy {itm_pe} PE / {atm_pe} PE (Half-Size) | Target: {pe_target}.**"
                 )
             else:
