@@ -383,8 +383,8 @@ def scan_single_symbol(fyers, sym: str):
     if not is_index and max(bull_pct, bear_pct) < min_spot_pct:
         return [], []
 
-    use_multi = enable_multi_strike and (sym in MULTI_STRIKE_INDICES)
-    bundles = get_strike_bundles(active_master, sym, spot_data["pdc"], multi_strike=use_multi)
+    span_to_use = int(strike_span) if is_index else 0
+    bundles = get_strike_bundles(active_master, sym, spot_data["pdc"], strike_span=span_to_use)
     if not bundles:
         return [], []
 
