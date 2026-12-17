@@ -1,3 +1,5 @@
+import io
+import requests
 import time
 import streamlit as st
 import pandas as pd
@@ -75,8 +77,17 @@ def load_unified_masters(stock_rollover_days: int = 3):
     - SENSEX: Weekly Thursday expiry (auto-shifts to next Thursday after 15:30 IST on expiry day)
     - Monthly Indices (BANKNIFTY, FINNIFTY, MIDCPNIFTY) & F&O Stocks: Auto-rollover in final `stock_rollover_days`
     """
-    nse_df = pd.read_csv("https://fyers.in", header=None)
-    bse_df = pd.read_csv("https://fyers.in", header=None)
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    nse_url = "https://fyers.in"
+    bse_url = "https://fyers.in"
+
+    nse_res = requests.get(nse_url, headers=headers, timeout=15)
+    bse_res = requests.get(bse_url, headers=headers, timeout=15)
+    nse_res.raise_for_status()
+    bse_res.raise_for_status()
+
+    nse_df = pd.read_csv(io.StringIO(nse_res.text), header=None)
+    bse_df = pd.read_csv(io.StringIO(bse_res.text), header=None)
     raw_df = pd.concat([nse_df, bse_df], ignore_index=True)
 
     opt_df = raw_df[raw_df[16].isin(["CE", "PE"])].copy()
