@@ -18,6 +18,10 @@ if "fyers_redirect_uri" not in st.session_state:
     st.session_state["fyers_redirect_uri"] = "https://127.0.0.1"
 if "fyers_access_token" not in st.session_state:
     st.session_state["fyers_access_token"] = ""
+if "scan_hits_df" not in st.session_state:
+    st.session_state["scan_hits_df"] = pd.DataFrame()
+if "scan_indices" not in st.session_state:
+    st.session_state["scan_indices"] = []
 
 # --- Sidebar: Fyers Live Connection ---
 st.sidebar.header("2. Fyers Live Connection")
@@ -95,7 +99,6 @@ active_token = st.sidebar.text_input(
 )
 st.session_state["fyers_access_token"] = active_token.strip()
 
-
 @st.cache_data(ttl=3600)
 def load_fyers_option_masters() -> pd.DataFrame:
     """Fetches active NSE & BSE F&O masters from Fyers public symbol CSVs."""
@@ -135,7 +138,6 @@ def load_fyers_option_masters() -> pd.DataFrame:
     now_ist = pd.Timestamp.now(tz="Asia/Kolkata").normalize()
     master = master[master["expiry_dt"] >= now_ist]
 
-    # Build Exact TradingView Symbol: e.g., BSE:BSX261217C83100
     tv_prefix_map = {
         "SENSEX": "BSE:BSX",
         "BANKEX": "BSE:BKX",
@@ -151,7 +153,6 @@ def load_fyers_option_masters() -> pd.DataFrame:
     )
     return master
 
-
 def get_fyers_client():
     app_id = st.session_state["fyers_app_id"]
     token = st.session_state["fyers_access_token"]
@@ -162,7 +163,6 @@ def get_fyers_client():
         is_async=False,
         log_path="",
     )
-
 
 def get_active_atm_strikes(
     fyers,
@@ -286,7 +286,6 @@ def scan_liquidity_sweeps(
                 ):
                     continue
 
-                # Minimum Option Premium Filter
                 if rev_bar["close"] < min_price:
                     continue
 
@@ -362,10 +361,8 @@ def scan_liquidity_sweeps(
         res_df = res_df.sort_values(by="Reversal Time", ascending=False).reset_index(drop=True)
     return res_df
 
-
 def build_pine_payload(df: pd.DataFrame, keep_mode: str = "first") -> str:
     """Builds pipe-separated string with exact timestamp: SYMBOL,ENTRY,SL,T1,T2,UNIX_MS,TIME_STR"""
-    # hits_df is sorted newest-first; 'last' = first morning trigger, 'first' = latest trigger
     dedup_df = df.drop_duplicates(subset=["TradingView Symbol"], keep=keep_mode)
     entries = []
     for _, r in dedup_df.iterrows():
@@ -376,8 +373,6 @@ def build_pine_payload(df: pd.DataFrame, keep_mode: str = "first") -> str:
             f"{clean_tv},{r['Entry (Close)']},{r['SL (Sweep Low)']},{r['Target 1 (1:1.5)']},{r['Target 2 (1:2)']},{ts_ms},{time_only}"
         )
     return "|".join(entries)
-
-
 # --- Main App UI ---
 st.title("⚡ Intraday Liquidity Sweep & Reversal Scanner (5m)")
 st.caption(
@@ -461,7 +456,7 @@ if st.button("🔍 Scan Active Option Strikes", type="primary"):
             st.info(
                 f"Scanning {len(all_contracts)} active contracts (Price ≥ ₹{min_price_filter} | {scan_scope})..."
             )
-            hits_df = scan_liquidity_sweeps(
+            st.session_state["scan_hits_df"] = scan_liquidity_sweeps(
                 fyers,
                 all_contracts,
                 lookback=lookback_bars,
@@ -472,47 +467,67 @@ if st.button("🔍 Scan Active Option Strikes", type="primary"):
                 same_day_only=same_day_only,
                 use_forming_bar=use_live_bar,
             )
-
-            if hits_df.empty:
+            st.session_state["scan_indices"] = selected_indices
+            if st.session_state["scan_hits_df"].empty:
                 st.warning("No Liquidity Sweep + Reversal setups matched your filters.")
+
+hits_df = st.session_state["scan_hits_df"]
+active_indices = st.session_state["scan_indices"]
+
+if not hits_df.empty and active_indices:
+    st.success(f"Found {len(hits_df)} Total Sweep + Reversal Setup(s)!")
+
+    tab_names = [f"All ({len(hits_df)})"] + [
+        f"{idx} ({len(hits_df[hits_df['Index'] == idx])})"
+        for idx in active_indices
+    ]
+    tabs = st.tabs(tab_names)
+
+    # Tab 0: Combined View
+    with tabs[0]:
+        display_all = hits_df.drop(columns=["rev_ts"], errors="ignore")
+        st.dataframe(display_all, use_container_width=True)
+        all_tv_syms = hits_df["TradingView Symbol"].drop_duplicates().tolist()
+        st.download_button(
+            label="📥 Export All TradingView Watchlist (.txt)",
+            data="\n".join(all_tv_syms),
+            file_name=f"all_sweeps_{datetime.now().strftime('%H%M')}.txt",
+            mime="text/plain",
+            key="dl_all",
+        )
+        with st.expander("📋 Copy Levels for TradingView Indicator (Entry, SL, T1, T2)"):
+            mode_all = st.radio(
+                "Signal Priority per Strike:",
+                ["Latest Setup of Day", "First Morning Setup"],
+                horizontal=True,
+                key="mode_all",
+            )
+            keep_all = "first" if mode_all == "Latest Setup of Day" else "last"
+            st.code(build_pine_payload(hits_df, keep_all), language="text")
+
+    # Tabs 1..N: Individual Index Views
+    for tab_idx, idx_name in enumerate(active_indices, start=1):
+        with tabs[tab_idx]:
+            sub_df = hits_df[hits_df["Index"] == idx_name].reset_index(drop=True)
+            if sub_df.empty:
+                st.info(f"No {idx_name} setups matched your current filters.")
             else:
-                st.success(f"Found {len(hits_df)} Total Sweep + Reversal Setup(s)!")
-
-                tab_names = [f"All ({len(hits_df)})"] + [
-                    f"{idx} ({len(hits_df[hits_df['Index'] == idx])})"
-                    for idx in selected_indices
-                ]
-                tabs = st.tabs(tab_names)
-
-                # Tab 0: Combined View
-                with tabs[0]:
-                    st.dataframe(hits_df, use_container_width=True)
-                    all_tv_syms = hits_df["TradingView Symbol"].drop_duplicates().tolist()
-                    st.download_button(
-                        label="📥 Export All TradingView Watchlist (.txt)",
-                        data="\n".join(all_tv_syms),
-                        file_name=f"all_sweeps_{datetime.now().strftime('%H%M')}.txt",
-                        mime="text/plain",
-                        key="dl_all",
+                display_sub = sub_df.drop(columns=["rev_ts"], errors="ignore")
+                st.dataframe(display_sub, use_container_width=True)
+                idx_tv_syms = sub_df["TradingView Symbol"].drop_duplicates().tolist()
+                st.download_button(
+                    label=f"📥 Export {idx_name} TradingView Watchlist (.txt)",
+                    data="\n".join(idx_tv_syms),
+                    file_name=f"{idx_name.lower()}_sweeps_{datetime.now().strftime('%H%M')}.txt",
+                    mime="text/plain",
+                    key=f"dl_{idx_name}",
+                )
+                with st.expander(f"📋 Copy {idx_name} Levels for TradingView Indicator"):
+                    mode_idx = st.radio(
+                        "Signal Priority per Strike:",
+                        ["Latest Setup of Day", "First Morning Setup"],
+                        horizontal=True,
+                        key=f"mode_{idx_name}",
                     )
-                    with st.expander("📋 Copy Levels for TradingView Indicator (Entry, SL, T1, T2)"):
-                        st.code(build_pine_payload(hits_df), language="text")
-
-                # Tabs 1..N: Individual Index Views
-                for tab_idx, idx_name in enumerate(selected_indices, start=1):
-                    with tabs[tab_idx]:
-                        sub_df = hits_df[hits_df["Index"] == idx_name].reset_index(drop=True)
-                        if sub_df.empty:
-                            st.info(f"No {idx_name} setups matched your current filters.")
-                        else:
-                            st.dataframe(sub_df, use_container_width=True)
-                            idx_tv_syms = sub_df["TradingView Symbol"].drop_duplicates().tolist()
-                            st.download_button(
-                                label=f"📥 Export {idx_name} TradingView Watchlist (.txt)",
-                                data="\n".join(idx_tv_syms),
-                                file_name=f"{idx_name.lower()}_sweeps_{datetime.now().strftime('%H%M')}.txt",
-                                mime="text/plain",
-                                key=f"dl_{idx_name}",
-                            )
-                            with st.expander(f"📋 Copy {idx_name} Levels for TradingView Indicator"):
-                                st.code(build_pine_payload(sub_df), language="text")
+                    keep_idx = "first" if mode_idx == "Latest Setup of Day" else "last"
+                    st.code(build_pine_payload(sub_df, keep_idx), language="text")
