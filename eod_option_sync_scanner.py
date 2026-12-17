@@ -112,11 +112,13 @@ def get_nearest_atm_contracts(opt_df: pd.DataFrame, underlying: str, reference_p
     display_strike = int(atm_strike) if atm_strike == int(atm_strike) else atm_strike
     return display_strike, ce_sym, pe_sym
 
-def fetch_prev_and_today_ohlc(fyers, fyers_symbol: str):
-    """Fetches last 10 calendar days so index -2 is EOD (PDH/PDL/PDC) and index -1 is Today."""
+import time
+
+def fetch_prev_and_today_ohlc(fyers, fyers_symbol: str, retries: int = 3):
+    """Fetches last 10 calendar days with automatic retry on Fyers rate limits."""
     today = datetime.now()
     range_from = (today - timedelta(days=10)).strftime("%Y-%m-%d")
-    range_to = today.strftime("%Y-%m-%d")
+    range_to = (today + timedelta(days=1)).strftime("%Y-%m-%d")
 
     payload = {
         "symbol": fyers_symbol,
@@ -126,24 +128,31 @@ def fetch_prev_and_today_ohlc(fyers, fyers_symbol: str):
         "range_to": range_to,
         "cont_flag": "1"
     }
-    try:
-        res = fyers.history(data=payload)
-        if res.get("s") != "ok" or len(res.get("candles", [])) < 2:
-            return None
-        candles = res["candles"]
-        prev_day = candles[-2]
-        curr_day = candles[-1]
-        return {
-            "pdh": float(prev_day[2]),
-            "pdl": float(prev_day[3]),
-            "pdc": float(prev_day[4]),
-            "open": float(curr_day[1]),
-            "high": float(curr_day[2]),
-            "low": float(curr_day[3]),
-            "ltp": float(curr_day[4]),
-        }
-    except Exception:
-        return None
+    for attempt in range(retries):
+        try:
+            res = fyers.history(data=payload)
+            if res.get("s") == "ok" and len(res.get("candles", [])) >= 2:
+                candles = res["candles"]
+                prev_day = candles[-2]
+                curr_day = candles[-1]
+                prev_dt = datetime.fromtimestamp(prev_day[0]).strftime("%Y-%m-%d")
+                curr_dt = datetime.fromtimestamp(curr_day[0]).strftime("%Y-%m-%d")
+                return {
+                    "prev_date": prev_dt,
+                    "curr_date": curr_dt,
+                    "pdh": float(prev_day[2]),
+                    "pdl": float(prev_day[3]),
+                    "pdc": float(prev_day[4]),
+                    "open": float(curr_day[1]),
+                    "high": float(curr_day[2]),
+                    "low": float(curr_day[3]),
+                    "ltp": float(curr_day[4]),
+                }
+            # Back off briefly if Fyers throttles requests
+            time.sleep(0.25 * (attempt + 1))
+        except Exception:
+            time.sleep(0.25 * (attempt + 1))
+    return None
 
 def evaluate_option_buying_setup(
     symbol: str,
@@ -276,11 +285,11 @@ else:
     target_symbols = all_fo_stocks
 
 def scan_single_stock(fyers, sym: str):
+    time.sleep(0.08)  # Prevents Fyers 10-req/sec rate limit drops
     spot_data = fetch_prev_and_today_ohlc(fyers, f"NSE:{sym}-EQ")
     if not spot_data:
-        return None, None
+        return None, {"Stock": sym, "Status": "API Fetch Failed / Throttled"}
 
-    # Pre-filter on Spot EOD distance before fetching CE/PE to keep API calls fast
     bull_pct = ((spot_data["pdh"] - spot_data["pdc"]) / spot_data["pdc"]) * 100
     bear_pct = ((spot_data["pdc"] - spot_data["pdl"]) / spot_data["pdc"]) * 100
     if max(bull_pct, bear_pct) < min_spot_pct:
@@ -288,12 +297,12 @@ def scan_single_stock(fyers, sym: str):
 
     atm_strike, ce_sym, pe_sym = get_nearest_atm_contracts(opt_master_df, sym, spot_data["pdc"])
     if not ce_sym or not pe_sym:
-        return None, None
+        return None, {"Stock": sym, "Status": "No ATM CE/PE Found"}
 
     ce_data = fetch_prev_and_today_ohlc(fyers, ce_sym)
     pe_data = fetch_prev_and_today_ohlc(fyers, pe_sym)
     if not ce_data or not pe_data:
-        return None, None
+        return None, {"Stock": sym, "ATM": atm_strike, "Status": "CE/PE History Failed"}
 
     return evaluate_option_buying_setup(
         sym, atm_strike, spot_data, ce_sym, ce_data, pe_sym, pe_data,
@@ -313,7 +322,7 @@ if st.button("🚀 Scan All F&O Stocks for CE / PE Buying Setups", type="primary
         status_text = st.empty()
 
         # Max 5 workers keeps Fyers history API well within per-second rate limits
-        with ThreadPoolExecutor(max_workers=5) as executor:
+        with ThreadPoolExecutor(max_workers=2) as executor:
             futures = {executor.submit(scan_single_stock, fyers, sym): sym for sym in target_symbols}
             for i, future in enumerate(as_completed(futures)):
                 sig, diag = future.result()
