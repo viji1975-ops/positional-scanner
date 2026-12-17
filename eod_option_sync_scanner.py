@@ -78,13 +78,17 @@ def load_unified_masters(stock_rollover_days: int = 3):
     - Monthly Indices (BANKNIFTY, FINNIFTY, MIDCPNIFTY) & F&O Stocks: Auto-rollover in final `stock_rollover_days`
     """
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-    nse_url = "https://fyers.in"
-    bse_url = "https://fyers.in"
+    base_cdn = "".join(["https://", "public.", "fyers.in", "/sym_details/"])
+    nse_url = base_cdn + "NSE_FO.csv"
+    bse_url = base_cdn + "BSE_FO.csv"
 
     nse_res = requests.get(nse_url, headers=headers, timeout=15)
     bse_res = requests.get(bse_url, headers=headers, timeout=15)
     nse_res.raise_for_status()
     bse_res.raise_for_status()
+
+    if "<html" in nse_res.text[:200].lower() or "<html" in bse_res.text[:200].lower():
+        raise ValueError("Received HTML instead of CSV—verify public.fyers.in URLs.")
 
     nse_df = pd.read_csv(io.StringIO(nse_res.text), header=None)
     bse_df = pd.read_csv(io.StringIO(bse_res.text), header=None)
