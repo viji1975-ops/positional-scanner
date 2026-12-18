@@ -3379,9 +3379,7 @@ if bse_files or nse_files:
                     stk_adv_df = pd.DataFrame(stk_adv_rows)
                     st.dataframe(stk_adv_df, use_container_width=True, hide_index=True)
 
-                    # ==========================================================
                     # 1. AUTOMATED CONVICTION & CONFLICT FILTER TABLE
-                    # ==========================================================
                     st.markdown("#### 🎯 Option Buying Conviction & Conflict Filter (Next-Day Playbook)")
                     conv_rows = []
                     for _, s_r in stk_adv_df.iterrows():
@@ -3399,9 +3397,7 @@ if bse_files or nse_files:
                         show_cols = ["Conviction", "Bias_Action", "Symbol", "Spot", "Tradable_Strike", "Key_Spot_Trigger", "Squeeze_&_Wall", "Trigger_Condition"]
                         st.dataframe(disp_conv[show_cols], use_container_width=True, hide_index=True)
 
-                        # ======================================================
                         # 2. LIVE 09:30 AM – 11:15 AM SQUEEZE & CRUSH ENGINE
-                        # ======================================================
                         st.markdown("#### ⚡ Live 09:30 AM – 11:15 AM Squeeze Execution & Straddle Crush Monitor")
                         tradable_conv = conv_df[conv_df["_rank"] >= 2].copy()
                         if not tradable_conv.empty:
@@ -3458,7 +3454,6 @@ if bse_files or nse_files:
                                                 o_ltp = float(ov.get("lp", 0.0))
                                                 o_vwap = float(ov.get("atp", 0.0))
 
-                                                # Fetch 15m candles for Spot & Option (9:15–9:30 ORH/ORL + Breakout Candle Low)
                                                 s_hist = fy_sq.history({"symbol": f"NSE:{sym}-EQ", "resolution": "15", "date_format": "1", "range_from": today_str, "range_to": today_str, "cont_flag": "1"}).get("candles", [])
                                                 o_hist = fy_sq.history({"symbol": opt_fsym, "resolution": "15", "date_format": "1", "range_from": today_str, "range_to": today_str, "cont_flag": "1"}).get("candles", [])
 
@@ -3472,7 +3467,6 @@ if bse_files or nse_files:
                                                 spot_broke = (s_last_c > key_trig and s_ltp > key_trig) if is_ce else (s_last_c < key_trig and s_ltp < key_trig)
                                                 opt_broke = (o_ltp > o_orh > 0) and (o_ltp >= o_vwap)
 
-                                                # Dynamic Trade Management Levels
                                                 hard_sl = round(max(o_brk_low, o_ltp * 0.82), 2) if o_ltp > 0 else 0.0
                                                 t1_px = round(o_ltp * 1.28, 2) if o_ltp > 0 else 0.0
                                                 t2_trail = f"Trail Opt VWAP (₹{round(o_vwap, 2)}) / 15m Low"
@@ -3489,7 +3483,7 @@ if bse_files or nse_files:
                                                 else:
                                                     status = f"👀 Watching (Spot Need {'>' if is_ce else '<'} {key_trig})"
 
-                                                live_sq_rows.append(dict(
+                                                row_dict = dict(
                                                     Conviction=qr["Conviction"],
                                                     Symbol=sym,
                                                     Strike=qr["Tradable_Strike"].split("@")[0].strip(),
@@ -3501,22 +3495,11 @@ if bse_files or nse_files:
                                                     Spot_Invalidation=spot_inval,
                                                     Target_1=f"₹{t1_px}",
                                                     Target_2=t2_trail
-                                                ))
+                                                )
+                                                live_sq_rows.append(row_dict)
 
                                             if live_sq_rows:
-                                                st.caption(f"Last Checked: {ist_now.strftime('%H:%M:%S')} IST | Window: 09:30 AM – 11:15 AM")
-                                                st.dataframe(pd.DataFrame(live_sq_rows), use_container_width=True, hide_index=True)
 
-                                            if auto_sq_poll:
-                                                time.sleep(15)
-                                                st.rerun()
-                                        except Exception as sq_ex:
-                                            st.error(f"Live Squeeze Engine Error: {sq_ex}")
-
-                    s_exp1, s_exp2 = st.columns(2)
-                    s_exp1.download_button("📥 Download F&O Stocks Straddle & Squeeze Report (CSV)", data=stk_adv_df.to_csv(index=False).encode("utf-8"), file_name=f"NSE_FO_Stocks_Analysis_{dt}.csv", mime="text/csv")
-                    tv_stk_symbols = list(dict.fromkeys(coil_bull["Sym"].tolist() + coil_bear["Sym"].tolist() + bull["Sym"].tolist() + bear["Sym"].tolist())) or stk_adv_df["Symbol"].tolist()
-                    s_exp2.download_button("📺 Export Scanner Picks Watchlist (TradingView .txt)", data=",".join([f"NSE:{s}" for s in tv_stk_symbols]).encode("utf-8"), file_name=f"TV_Stocks_Watchlist_{dt}.txt", mime="text/plain")
             st.divider()
             all_dates = sorted(eq_df["TradDt"].unique())
             if len(all_dates) > 1:
