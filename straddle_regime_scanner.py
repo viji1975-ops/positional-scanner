@@ -1,18 +1,67 @@
 import streamlit as st
 import pandas as pd
 from datetime import datetime, timedelta
+from urllib.parse import urlparse, parse_qs
 from fyers_apiv3 import fyersModel
 
 st.set_page_config(page_title="Multi-Index EOD Straddle Scanner", layout="wide")
 st.title("📊 Multi-Index Exchange EOD Close & Straddle Regime Scanner")
 
+if "fyers_access_token" not in st.session_state:
+    st.session_state["fyers_access_token"] = ""
+
 # ==========================================
-# 1. SIDEBAR: FYERS API & SCANNER PARAMETERS
+# 1. SIDEBAR: FYERS BROKER SETTINGS & TOKEN GENERATOR
 # ==========================================
 with st.sidebar:
-    st.header("🔑 Fyers API v3 Credentials")
-    client_id = st.text_input("App ID (Client ID)", placeholder="XXXXXXX-100")
-    access_token = st.text_input("Access Token", type="password")
+    st.header("🔌 Fyers Broker Settings")
+    client_id = st.text_input("Fyers App ID (Client ID)", value="D2B1MP5NVR-100")
+
+    with st.expander("🔑 Generate Today's Fyers Access Token", expanded=False):
+        secret_key = st.text_input("Fyers Secret ID", type="password")
+        redirect_uri = st.text_input("Redirect URI", value="https://127.0.0.1")
+
+        if client_id and redirect_uri:
+            session = fyersModel.SessionModel(
+                client_id=client_id,
+                secret_key=secret_key,
+                redirect_uri=redirect_uri,
+                response_type="code",
+                grant_type="authorization_code"
+            )
+            login_url = session.generate_authcode()
+            st.link_button("1. Open Fyers Login Page", login_url, use_container_width=True)
+
+        auth_input = st.text_input(
+            "2. Paste Redirected URL or Auth Code",
+            placeholder="Paste full https://127.0.0... URL"
+        )
+        if st.button("Generate Access Token", use_container_width=True):
+            if not secret_key or not auth_input:
+                st.error("Enter Secret ID and paste the Redirected URL / Auth Code.")
+            else:
+                # Extract auth_code if full URL was pasted
+                raw_code = auth_input.strip()
+                if "auth_code=" in raw_code:
+                    parsed = urlparse(raw_code)
+                    raw_code = parse_qs(parsed.query).get("auth_code", [""])[0]
+
+                session.set_token(raw_code)
+                token_resp = session.generate_token()
+                if token_resp.get("s") == "ok" and "access_token" in token_resp:
+                    st.session_state["fyers_access_token"] = token_resp["access_token"]
+                    st.success("✅ Access Token generated & loaded!")
+                else:
+                    st.error(f"Token error: {token_resp.get('message', token_resp)}")
+
+    manual_token = st.text_input(
+        "Or Paste Access Token Directly",
+        value=st.session_state["fyers_access_token"],
+        type="password"
+    )
+    if manual_token:
+        st.session_state["fyers_access_token"] = manual_token
+    access_token = st.session_state["fyers_access_token"]
 
     st.divider()
     st.header("⚙️ Scanner Settings")
@@ -28,21 +77,19 @@ with st.sidebar:
 
 # Index Configuration (Exchange, Spot Symbol, Strike Step, Weekly/Monthly Expiry Weekday)
 INDEX_META = {
-    "NIFTY":     {"exch": "NSE", "spot": "NSE:NIFTY50-INDEX",   "step": 50,  "expiry_type": "weekly",  "weekday": 1}, # Tuesday
-    "BANKNIFTY": {"exch": "NSE", "spot": "NSE:NIFTYBANK-INDEX", "step": 100, "expiry_type": "monthly", "weekday": 1}, # Last Tuesday
-    "SENSEX":    {"exch": "BSE", "spot": "BSE:SENSEX-INDEX",    "step": 100, "expiry_type": "weekly",  "weekday": 3}, # Thursday
+    "NIFTY":     {"exch": "NSE", "spot": "NSE:NIFTY50-INDEX",   "step": 50,  "expiry_type": "weekly",  "weekday": 1},
+    "BANKNIFTY": {"exch": "NSE", "spot": "NSE:NIFTYBANK-INDEX", "step": 100, "expiry_type": "monthly", "weekday": 1},
+    "SENSEX":    {"exch": "BSE", "spot": "BSE:SENSEX-INDEX",    "step": 100, "expiry_type": "weekly",  "weekday": 3},
 }
 
 MONTH_CODES = {1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6", 7: "7", 8: "8", 9: "9", 10: "O", 11: "N", 12: "D"}
 MONTH_NAMES = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
 
 def get_next_expiry_code(idx_name: str, cfg: dict) -> tuple[str, str]:
-    """Returns (Fyers expiry code, human-readable date) with automatic rollover."""
     today = datetime.now().date()
     if cfg["expiry_type"] == "weekly":
         days_ahead = (cfg["weekday"] - today.weekday()) % 7
         exp_date = today + timedelta(days=days_ahead)
-        # Check if it's the last expiry of the month (Fyers uses YYMMM format for monthly)
         next_week = exp_date + timedelta(days=7)
         if next_week.month != exp_date.month:
             code = f"{exp_date.strftime('%y')}{MONTH_NAMES[exp_date.month - 1]}"
@@ -50,7 +97,6 @@ def get_next_expiry_code(idx_name: str, cfg: dict) -> tuple[str, str]:
             code = f"{exp_date.strftime('%y')}{MONTH_CODES[exp_date.month]}{exp_date.strftime('%d')}"
         return code, exp_date.strftime("%d-%b-%Y")
     else:
-        # Monthly expiry: find last target weekday of current (or next) month
         year, month = today.year, today.month
         while True:
             next_m = datetime(year + (month // 12), (month % 12) + 1, 1).date()
