@@ -3489,14 +3489,34 @@ if bse_files or nse_files:
                                                 else:
                                                     status = f"👀 Watching (Spot Need {'>' if is_ce else '<'} {key_trig})"
 
-                                                live_sq_rows.append({
-                                                    "Conviction": qr["Conviction"],
-                                                    "Symbol": sym,
-                                                    "Strike": qr["Tradable_Strike"].split("@")[0].strip(),
-                                                    "Spot_LTP / Trig": f"{s_ltp} / {key_trig}",
-                                                    "Opt_LTP / 9:30_ORH": f"₹{o_ltp} / ₹{round(o_orh, 2)}",
-                                                    "Opt_VWAP": f"₹{round(o_vwap, 2)}",
-    
+                                                live_sq_rows.append(dict(
+                                                    Conviction=qr["Conviction"],
+                                                    Symbol=sym,
+                                                    Strike=qr["Tradable_Strike"].split("@")[0].strip(),
+                                                    Spot_vs_Trig=f"{s_ltp} / {key_trig}",
+                                                    Opt_vs_ORH=f"₹{o_ltp} / ₹{round(o_orh, 2)}",
+                                                    Opt_VWAP=f"₹{round(o_vwap, 2)}",
+                                                    Live_Signal=status,
+                                                    Hard_SL=f"₹{hard_sl}",
+                                                    Spot_Invalidation=spot_inval,
+                                                    Target_1=f"₹{t1_px}",
+                                                    Target_2=t2_trail
+                                                ))
+
+                                            if live_sq_rows:
+                                                st.caption(f"Last Checked: {ist_now.strftime('%H:%M:%S')} IST | Window: 09:30 AM – 11:15 AM")
+                                                st.dataframe(pd.DataFrame(live_sq_rows), use_container_width=True, hide_index=True)
+
+                                            if auto_sq_poll:
+                                                time.sleep(15)
+                                                st.rerun()
+                                        except Exception as sq_ex:
+                                            st.error(f"Live Squeeze Engine Error: {sq_ex}")
+
+                    s_exp1, s_exp2 = st.columns(2)
+                    s_exp1.download_button("📥 Download F&O Stocks Straddle & Squeeze Report (CSV)", data=stk_adv_df.to_csv(index=False).encode("utf-8"), file_name=f"NSE_FO_Stocks_Analysis_{dt}.csv", mime="text/csv")
+                    tv_stk_symbols = list(dict.fromkeys(coil_bull["Sym"].tolist() + coil_bear["Sym"].tolist() + bull["Sym"].tolist() + bear["Sym"].tolist())) or stk_adv_df["Symbol"].tolist()
+                    s_exp2.download_button("📺 Export Scanner Picks Watchlist (TradingView .txt)", data=",".join([f"NSE:{s}" for s in tv_stk_symbols]).encode("utf-8"), file_name=f"TV_Stocks_Watchlist_{dt}.txt", mime="text/plain")
             st.divider()
             all_dates = sorted(eq_df["TradDt"].unique())
             if len(all_dates) > 1:
