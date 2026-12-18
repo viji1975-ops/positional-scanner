@@ -646,6 +646,151 @@ def build_straddle_and_shift(day_fo, prev_fo, sym, spot, trade_dt):
         bias_tag = "BULLISH CE Squeeze" if top_sq["OptnTp"] == "CE" else "BEARISH PE Squeeze"
         squeeze_alert = f"🔥 {bias_tag}: {fmt_k(top_sq['StrkPric'])} {top_sq['OptnTp']} (+{top_sq['Opt_Chg%']:.0f}%, OI {int(top_sq['ChngInOpnIntrst']):,})"
     return {"Symbol": sym, "Expiry": exp, "Spot": round(float(spot), 2), "ATM_Strike": fmt_k(atm_k), "Straddle_₹": straddle_px, "Straddle_Chg%": straddle_chg_pct, "Expected_Move%": f"±{exp_move_pct}%", "Expected_Range": f"{round(spot - straddle_px, 1)} – {round(spot + straddle_px, 1)}", "OI_Wall_Shift (T-1 → T)": wall_shift, "Writer_Squeeze_Trap": squeeze_alert}
+def classify_straddle_conviction(strad_row, active_fo_day, eq_day_row, trade_dt):
+    """Grades EOD Straddle/Squeeze setups into Very Strong, Strong, Moderate, or Conflicting + picks liquid ATM/1-OTM strike (>₹20)."""
+    sym = strad_row["Symbol"]
+    spot = float(strad_row["Spot"])
+    exp = strad_row["Expiry"]
+    w_shift = str(strad_row["OI_Wall_Shift (T-1 → T)"])
+    sq_txt = str(strad_row["Writer_Squeeze_Trap"])
+    exp_rng = str(strad_row["Expected_Range"])
+
+    # Parse OI Wall Shift arrows & levels
+    res_up, res_dn, sup_up, sup_dn = False, False, False, False
+    res_prev, res_curr, sup_prev, sup_curr = 0.0, 0.0, 0.0, 0.0
+    if "Res " in w_shift and "|" in w_shift:
+        try:
+            r_part, s_part = [p.strip() for p in w_shift.split("|")]
+            res_up = "⬆️" in r_part
+            res_dn = "⬇️" in r_part
+            sup_up = "⬆️" in s_part
+            sup_dn = "⬇️" in s_part
+            r_nums = r_part.replace("Res ", "").replace("⬆️", " ").replace("⬇️", " ").replace("➡️", " ").split()
+            s_nums = s_part.replace("Sup ", "").replace("⬆️", " ").replace("⬇️", " ").replace("➡️", " ").split()
+            res_prev, res_curr = float(r_nums[0]), float(r_nums[1])
+            sup_prev, sup_curr = float(s_nums[0]), float(s_nums[1])
+        except Exception:
+            pass
+
+    has_ce_sq = "BULLISH CE Squeeze" in sq_txt
+    has_pe_sq = "BEARISH PE Squeeze" in sq_txt
+
+    # Parse squeezed strike & % spike
+    sq_strike, sq_pct = 0.0, 0.0
+    if has_ce_sq or has_pe_sq:
+        try:
+            after_colon = sq_txt.split(":")[1].strip()
+            sq_strike = float(after_colon.split()[0])
+            pct_str = after_colon.split("(+")[1].split("%")[0]
+            sq_pct = float(pct_str)
+        except Exception:
+            pass
+
+    # 1. Conflict Blocker (e.g., PE Squeeze + Call Res shifting UP, or CE Squeeze + Put Sup shifting DOWN)
+    if (has_pe_sq and (res_up or sup_up)) or (has_ce_sq and (sup_dn or res_dn)):
+        return {
+            "Conviction": "⛔ Conflicting / No-Trade",
+            "Bias_Action": "AVOID / WAIT",
+            "Tradable_Strike": "—",
+            "Fyers_Opt_Sym": "",
+            "EOD_Opt_Close": 0.0,
+            "Trigger_Condition": "Mixed Squeeze vs OI Wall Shift — Skip",
+            "Expected_Mid": "—",
+            "Lot_Size": 500,
+            "_rank": 0
+        }
+
+    # Determine direction
+    if has_ce_sq or res_up or sup_up:
+        direction = "CE"
+        bias_lbl = "🟢 Buy CE"
+    elif has_pe_sq or sup_dn or res_dn:
+        direction = "PE"
+        bias_lbl = "🔴 Buy PE"
+    else:
+        return None
+
+    # 2. Conviction Grading
+    if direction == "CE":
+        if has_ce_sq and (res_up or sup_up or (res_curr > 0 and spot >= res_curr) or sq_pct >= 150):
+            conv, rank = "🔥 Very Strong", 4
+        elif has_ce_sq and sq_pct >= 30:
+            conv, rank = "💪 Strong", 3
+        elif has_ce_sq or res_up:
+            conv, rank = "👀 Moderate / Watch", 2
+        else:
+            return None
+    else:
+        if has_pe_sq and (sup_dn or res_dn or (sup_curr > 0 and spot <= sup_curr) or sq_pct >= 80):
+            conv, rank = "🔥 Very Strong", 4
+        elif has_pe_sq and sq_pct >= 28:
+            conv, rank = "💪 Strong", 3
+        elif has_pe_sq or sup_dn:
+            conv, rank = "👀 Moderate / Watch", 2
+        else:
+            return None
+
+    # 3. Smart Strike Selector: ATM or 1-Strike OTM with EOD Close > ₹20 (avoids illiquid deep OTM)
+    sub_o = active_fo_day[
+        (active_fo_day["TckrSymb"].astype(str).str.strip() == sym) &
+        (active_fo_day["XpryDt"] == exp) &
+        (active_fo_day["OptnTp"] == direction)
+    ].sort_values("StrkPric").reset_index(drop=True)
+
+    if sub_o.empty:
+        return None
+
+    atm_idx = int((sub_o["StrkPric"] - spot).abs().idxmin())
+    cand_indices = [atm_idx, min(atm_idx + 1, len(sub_o) - 1)] if direction == "CE" else [atm_idx, max(atm_idx - 1, 0)]
+    chosen_row = sub_o.loc[cand_indices[0]]
+    for idx_c in cand_indices:
+        if float(sub_o.loc[idx_c, "ClsPric"]) >= 20.0:
+            chosen_row = sub_o.loc[idx_c]
+            break
+
+    k_val = int(chosen_row["StrkPric"]) if float(chosen_row["StrkPric"]).is_integer() else round(float(chosen_row["StrkPric"]), 2)
+    eod_opt_px = round(float(chosen_row["ClsPric"]), 2)
+    all_exps = sorted(active_fo_day[active_fo_day["TckrSymb"].astype(str).str.strip() == sym]["XpryDt"].unique())
+    fyers_opt_sym = format_fyers_option_symbol(sym, exp, chosen_row["StrkPric"], direction, all_exps)
+
+    lot_sz = 500
+    for lcol in ["NewBrdLotQty", "BrdLotQty", "MinLotQty"]:
+        if lcol in chosen_row and pd.notna(chosen_row[lcol]) and int(chosen_row[lcol]) > 0:
+            lot_sz = int(chosen_row[lcol])
+            break
+
+    # Key Spot Trigger Level (PDH / Broken Res Wall for CE, PDL / Squeezed Strike for PE)
+    pdh = float(eq_day_row["High"]) if eq_day_row is not None else spot
+    pdl = float(eq_day_row["Low"]) if eq_day_row is not None else spot
+    if direction == "CE":
+        key_lvl = round(max(pdh, res_curr if (res_curr > 0 and spot >= res_curr * 0.98) else pdh), 2)
+        trig_txt = f"Spot > {key_lvl} (PDH/Wall) + Opt > 9:30 ORH & VWAP"
+    else:
+        key_lvl = round(min(pdl, sq_strike if (sq_strike > 0 and sq_strike <= spot) else pdl), 2)
+        trig_txt = f"Spot < {key_lvl} (PDL/Trap) + Opt > 9:30 ORH & VWAP"
+
+    # Expected Range Midpoint for Target 1 reference
+    try:
+        lo_r, hi_r = [float(x.strip()) for x in exp_rng.split("–")]
+        mid_r = round((lo_r + hi_r) / 2.0, 2)
+    except Exception:
+        mid_r = spot
+
+    return {
+        "Conviction": conv,
+        "Bias_Action": bias_lbl,
+        "Symbol": sym,
+        "Spot": round(spot, 2),
+        "Squeeze_&_Wall": f"{sq_txt if sq_txt != '—' else ''} | {w_shift}".strip(" |"),
+        "Tradable_Strike": f"{k_val} {direction} @ ₹{eod_opt_px}",
+        "Key_Spot_Trigger": key_lvl,
+        "Trigger_Condition": trig_txt,
+        "Expected_Mid": mid_r,
+        "Fyers_Opt_Sym": fyers_opt_sym,
+        "EOD_Opt_Close": eod_opt_px,
+        "Lot_Size": lot_sz,
+        "_rank": rank
+    }
 
 # ==============================================================================
 # AUTOMATED INDEX EOD TRAP & FYERS EXECUTION HELPERS (NON-DESTRUCTIVE ADD-ON)
@@ -3227,16 +3372,131 @@ if bse_files or nse_files:
                         st.dataframe(sub_s_chain[cols_s].rename(columns=ren_s), use_container_width=True, hide_index=True)
     
                 st.divider()
+                st.divider()
                 st.subheader(f"📐 F&O Stocks ATM Straddle Expected Move, OI Wall Shift & Squeeze Alerts ({dt})")
-                scan_focus_syms = list(dict.fromkeys(coil_bull["Sym"].tolist() + coil_bear["Sym"].tolist() + bull["Sym"].tolist() + bear["Sym"].tolist() + top_fo_syms[:15]))
+                scan_focus_syms = list(dict.fromkeys(coil_bull["Sym"].tolist() + coil_bear["Sym"].tolist() + bull["Sym"].tolist() + bear["Sym"].tolist() + top_fo_syms[:20]))
                 stk_adv_rows = [res for sym in scan_focus_syms if len(sp_vals := d_eq.loc[d_eq["Sym"] == sym, "Close"].values) > 0 and (res := build_straddle_and_shift(active_stock_fo, prev_fo, sym, float(sp_vals[0]), dt)) is not None]
                 if stk_adv_rows:
                     stk_adv_df = pd.DataFrame(stk_adv_rows)
                     st.dataframe(stk_adv_df, use_container_width=True, hide_index=True)
-                    s_exp1, s_exp2 = st.columns(2)
-                    s_exp1.download_button("📥 Download F&O Stocks Straddle & Squeeze Report (CSV)", data=stk_adv_df.to_csv(index=False).encode("utf-8"), file_name=f"NSE_FO_Stocks_Analysis_{dt}.csv", mime="text/csv")
-                    tv_stk_symbols = list(dict.fromkeys(coil_bull["Sym"].tolist() + coil_bear["Sym"].tolist() + bull["Sym"].tolist() + bear["Sym"].tolist())) or stk_adv_df["Symbol"].tolist()
-                    s_exp2.download_button("📺 Export Scanner Picks Watchlist (TradingView .txt)", data=",".join([f"NSE:{s}" for s in tv_stk_symbols]).encode("utf-8"), file_name=f"TV_Stocks_Watchlist_{dt}.txt", mime="text/plain")
+
+                    # ==========================================================
+                    # 1. AUTOMATED CONVICTION & CONFLICT FILTER TABLE
+                    # ==========================================================
+                    st.markdown("#### 🎯 Option Buying Conviction & Conflict Filter (Next-Day Playbook)")
+                    conv_rows = []
+                    for _, s_r in stk_adv_df.iterrows():
+                        eq_r_df = d_eq[d_eq["Sym"] == s_r["Symbol"]]
+                        eq_r = eq_r_df.iloc[0] if not eq_r_df.empty else None
+                        c_info = classify_straddle_conviction(s_r, active_stock_fo, eq_r, dt)
+                        if c_info:
+                            conv_rows.append(c_info)
+
+                    if conv_rows:
+                        conv_df = pd.DataFrame(conv_rows).sort_values(by=["_rank", "Symbol"], ascending=[False, True]).reset_index(drop=True)
+                        hide_conflicts = st.checkbox("🚫 Hide Conflicting / No-Trade Setups", value=True, key=f"hide_conf_{dt}")
+                        disp_conv = conv_df[conv_df["_rank"] > 0].copy() if hide_conflicts else conv_df.copy()
+
+                        show_cols = ["Conviction", "Bias_Action", "Symbol", "Spot", "Tradable_Strike", "Key_Spot_Trigger", "Squeeze_&_Wall", "Trigger_Condition"]
+                        st.dataframe(disp_conv[show_cols], use_container_width=True, hide_index=True)
+
+                        # ======================================================
+                        # 2. LIVE 09:30 AM – 11:15 AM SQUEEZE & CRUSH ENGINE
+                        # ======================================================
+                        st.markdown("#### ⚡ Live 09:30 AM – 11:15 AM Squeeze Execution & Straddle Crush Monitor")
+                        tradable_conv = conv_df[conv_df["_rank"] >= 2].copy()
+                        if not tradable_conv.empty:
+                            with st.expander(f"🔌 Run Live Squeeze & IV Crush Engine ({len(tradable_conv)} Qualified Setups)", expanded=True):
+                                sq_c1, sq_c2, sq_c3, sq_c4 = st.columns([1.4, 1.4, 1.4, 0.8])
+                                run_sq_live = sq_c1.button("🔄 Check 9:30 AM Triggers Now", key=f"sq_live_btn_{dt}")
+                                only_vs = sq_c2.checkbox("🔥 Very Strong & Strong Only", value=True, key=f"sq_vs_{dt}")
+                                auto_sq_poll = sq_c3.checkbox("⏱️ Auto-Refresh (15s)", key=f"sq_poll_{dt}")
+                                if sq_c4.button("🛑 Stop", key=f"sq_stop_{dt}"):
+                                    st.session_state[f"sq_live_on_{dt}"] = False
+
+                                if run_sq_live:
+                                    st.session_state[f"sq_live_on_{dt}"] = True
+
+                                if st.session_state.get(f"sq_live_on_{dt}", False) or auto_sq_poll:
+                                    cid_sq = st.session_state.get("fyers_client_id", "")
+                                    tok_sq = st.session_state.get("fyers_access_token", "")
+                                    if not cid_sq or not tok_sq:
+                                        st.warning("⚠️ Enter your Fyers App ID & Access Token in the sidebar first.")
+                                    else:
+                                        try:
+                                            from fyers_apiv3 import fyersModel
+                                            from datetime import datetime, time as dt_time
+                                            import pytz, time
+
+                                            fy_sq = fyersModel.FyersModel(
+                                                client_id=cid_sq.strip(), is_async=False,
+                                                token=tok_sq.strip(), log_path=""
+                                            )
+                                            ist_now = datetime.now(pytz.timezone("Asia/Kolkata"))
+                                            today_str = ist_now.strftime("%Y-%m-%d")
+                                            now_t = ist_now.time()
+
+                                            q_list = tradable_conv[tradable_conv["_rank"] >= 3] if only_vs else tradable_conv
+                                            spot_syms = [f"NSE:{s}-EQ" for s in q_list["Symbol"]]
+                                            opt_syms = [s for s in q_list["Fyers_Opt_Sym"] if s]
+
+                                            q_resp = fy_sq.quotes({"symbols": ",".join(list(dict.fromkeys(spot_syms + opt_syms)))})
+                                            q_map = {}
+                                            if q_resp.get("s") == "ok":
+                                                for item in q_resp.get("d", []):
+                                                    q_map[item.get("n")] = item.get("v", {})
+
+                                            live_sq_rows = []
+                                            for _, qr in q_list.iterrows():
+                                                sym = qr["Symbol"]
+                                                opt_fsym = qr["Fyers_Opt_Sym"]
+                                                is_ce = "CE" in qr["Bias_Action"]
+                                                key_trig = float(qr["Key_Spot_Trigger"])
+
+                                                sv = q_map.get(f"NSE:{sym}-EQ", {})
+                                                ov = q_map.get(opt_fsym, {})
+                                                s_ltp = float(sv.get("lp", 0.0))
+                                                o_ltp = float(ov.get("lp", 0.0))
+                                                o_vwap = float(ov.get("atp", 0.0))
+
+                                                # Fetch 15m candles for Spot & Option (9:15–9:30 ORH/ORL + Breakout Candle Low)
+                                                s_hist = fy_sq.history({"symbol": f"NSE:{sym}-EQ", "resolution": "15", "date_format": "1", "range_from": today_str, "range_to": today_str, "cont_flag": "1"}).get("candles", [])
+                                                o_hist = fy_sq.history({"symbol": opt_fsym, "resolution": "15", "date_format": "1", "range_from": today_str, "range_to": today_str, "cont_flag": "1"}).get("candles", [])
+
+                                                s_orh = float(s_hist[0][2]) if s_hist else 0.0
+                                                s_orl = float(s_hist[0][3]) if s_hist else 0.0
+                                                s_last_c = float(s_hist[-2][4]) if len(s_hist) >= 2 else s_ltp
+
+                                                o_orh = float(o_hist[0][2]) if o_hist else 0.0
+                                                o_brk_low = float(o_hist[-1][3]) if o_hist else o_ltp
+
+                                                spot_broke = (s_last_c > key_trig and s_ltp > key_trig) if is_ce else (s_last_c < key_trig and s_ltp < key_trig)
+                                                opt_broke = (o_ltp > o_orh > 0) and (o_ltp >= o_vwap)
+
+                                                # Dynamic Trade Management Levels
+                                                hard_sl = round(max(o_brk_low, o_ltp * 0.82), 2) if o_ltp > 0 else 0.0
+                                                t1_px = round(o_ltp * 1.28, 2) if o_ltp > 0 else 0.0
+                                                t2_trail = f"Trail Opt VWAP (₹{round(o_vwap, 2)}) / 15m Low"
+                                                spot_inval = f"Spot < {round(s_orh, 2)} (ORH)" if is_ce else f"Spot > {round(s_orl, 2)} (ORL)"
+
+                                                if now_t < dt_time(9, 30):
+                                                    status = "⏳ 9:15–9:30 Observation Window (No Orders)"
+                                                elif now_t > dt_time(11, 15):
+                                                    status = "⌛ EXPIRED (11:15 AM Time Stop)"
+                                                elif spot_broke and not opt_broke:
+                                                    status = "🚨 ABORT: Straddle Crush / IV Drop (Opt < 9:30 ORH)"
+                                                elif spot_broke and opt_broke:
+                                                    status = f"🚀 CONFIRMED ENTRY! BUY {qr['Tradable_Strike'].split('@')[0].strip()}"
+                                                else:
+                                                    status = f"👀 Watching (Spot Need {'>' if is_ce else '<'} {key_trig})"
+
+                                                live_sq_rows.append({
+                                                    "Conviction": qr["Conviction"],
+                                                    "Symbol": sym,
+                                                    "Strike": qr["Tradable_Strike"].split("@")[0].strip(),
+                                                    "Spot_LTP / Trig": f"{s_ltp} / {key_trig}",
+                                                    "Opt_LTP / 9:30_ORH": f"₹{o_ltp} / ₹{round(o_orh, 2)}",
+                                                    "Opt_VWAP": f"₹{round(o_vwap, 2)}",
     
             st.divider()
             all_dates = sorted(eq_df["TradDt"].unique())
