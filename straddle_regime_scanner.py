@@ -110,6 +110,10 @@ def get_next_expiry_code(idx_name: str, cfg: dict) -> tuple[str, str]:
             if month > 12:
                 month = 1
                 year += 1
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
+
 def classify_regime(ce_eod, ce_ltp, pe_eod, pe_ltp, exp_thresh, pre_prox):
     eod_strad = ce_eod + pe_eod
     live_strad = ce_ltp + pe_ltp
@@ -141,6 +145,32 @@ def classify_regime(ce_eod, ce_ltp, pe_eod, pe_ltp, exp_thresh, pre_prox):
 
     return regime, round(ce_pct, 2), round(pe_pct, 2), round(strad_pct, 2)
 
+def find_regime_flip_time(fyers, ce_sym: str, pe_sym: str, ce_eod: float, pe_eod: float, current_regime: str, exp_thresh: float, pre_prox: float) -> str:
+    """Fetches today's 5-min candles for CE & PE to find the exact IST timestamp when current_regime began."""
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    common_req = {"resolution": "5", "date_format": "1", "range_from": today_str, "range_to": today_str, "cont_flag": "1"}
+
+    ce_hist = fyers.history({**common_req, "symbol": ce_sym})
+    pe_hist = fyers.history({**common_req, "symbol": pe_sym})
+    if ce_hist.get("s") != "ok" or pe_hist.get("s") != "ok":
+        return "—"
+
+    ce_map = {c[0]: c[4] for c in ce_hist.get("candles", [])}
+    pe_map = {c[0]: c[4] for c in pe_hist.get("candles", [])}
+    common_ts = sorted(set(ce_map.keys()) & set(pe_map.keys()))
+    if not common_ts:
+        return "—"
+
+    last_flip_ts = common_ts[0]
+    prev_reg = None
+    for ts in common_ts:
+        reg, _, _, _ = classify_regime(ce_eod, ce_map[ts], pe_eod, pe_map[ts], exp_thresh, pre_prox)
+        if reg != prev_reg:
+            last_flip_ts = ts
+            prev_reg = reg
+
+    return datetime.fromtimestamp(last_flip_ts, tz=IST).strftime("%H:%M IST")
+
 def scan_index(fyers, idx_name: str, n_strikes: int, exp_thresh: float, pre_prox: float):
     cfg = INDEX_META[idx_name]
     spot_resp = fyers.quotes({"symbols": cfg["spot"]})
@@ -158,7 +188,6 @@ def scan_index(fyers, idx_name: str, n_strikes: int, exp_thresh: float, pre_prox
         symbols.append(f"{cfg['exch']}:{idx_name}{exp_code}{k}CE")
         symbols.append(f"{cfg['exch']}:{idx_name}{exp_code}{k}PE")
 
-    # Fetch up to 50 symbols in one batch call
     quote_map = {}
     for i in range(0, len(symbols), 50):
         batch = ",".join(symbols[i:i + 50])
@@ -178,12 +207,18 @@ def scan_index(fyers, idx_name: str, n_strikes: int, exp_thresh: float, pre_prox
         regime, ce_pct, pe_pct, strad_pct = classify_regime(
             ce_d["eod"], ce_d["ltp"], pe_d["eod"], pe_d["ltp"], exp_thresh, pre_prox
         )
+        flip_time = "—"
+        if "DECAY" not in regime and "NO DATA" not in regime:
+            flip_time = find_regime_flip_time(
+                fyers, ce_sym, pe_sym, ce_d["eod"], pe_d["eod"], regime, exp_thresh, pre_prox
+            )
+
         rows.append({
             "Index": idx_name,
             "Expiry": exp_label,
             "Spot": round(spot_ltp, 2),
             "Strike": k,
-            "Tag": "ATM" if k == atm_strike else ("ITM/OTM"),
+            "Tag": "ATM" if k == atm_strike else "ITM/OTM",
             "CE EOD": ce_d["eod"],
             "CE LTP": ce_d["ltp"],
             "CE %": ce_pct,
@@ -194,6 +229,7 @@ def scan_index(fyers, idx_name: str, n_strikes: int, exp_thresh: float, pre_prox
             "Live Straddle": round(ce_d["ltp"] + pe_d["ltp"], 2),
             "Straddle %": strad_pct,
             "Regime Signal": regime,
+            "Signal Time (IST)": flip_time,
             "TV Symbol (CE)": f"{cfg['exch']}:{idx_name}{exp_code}C{k}",
             "TV Symbol (PE)": f"{cfg['exch']}:{idx_name}{exp_code}P{k}",
         })
@@ -208,20 +244,21 @@ if st.button("🚀 Run Multi-Index Scan Now", type="primary"):
     else:
         fyers = fyersModel.FyersModel(client_id=client_id, is_async=False, token=access_token, log_path="")
         all_dfs = []
-        for idx in selected_indices:
-            df_idx = scan_index(fyers, idx, strikes_range, exp_thresh_pct, pre_prox_pct)
-            if not df_idx.empty:
-                all_dfs.append(df_idx)
+        with st.spinner("Scanning strikes & fetching 5-min flip timestamps..."):
+            for idx in selected_indices:
+                df_idx = scan_index(fyers, idx, strikes_range, exp_thresh_pct, pre_prox_pct)
+                if not df_idx.empty:
+                    all_dfs.append(df_idx)
 
         if all_dfs:
             master_df = pd.concat(all_dfs, ignore_index=True)
             if only_actionable:
                 master_df = master_df[~master_df["Regime Signal"].str.contains("DECAY")]
 
-            # Top Summary Metrics
             c1, c2, c3 = st.columns(3)
             c1.metric("🟢 Buy CE Strikes", len(master_df[master_df["Regime Signal"].str.contains("BUY CE")]))
             c2.metric("🔴 Buy PE Strikes", len(master_df[master_df["Regime Signal"].str.contains("BUY PE")]))
             c3.metric("🟡 Pre-Breakout Watch", len(master_df[master_df["Regime Signal"].str.contains("PRE-")]))
 
             st.dataframe(master_df, use_container_width=True, hide_index=True)
+
