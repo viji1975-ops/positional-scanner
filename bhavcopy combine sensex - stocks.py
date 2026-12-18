@@ -3490,6 +3490,9 @@ if bse_files or nse_files:
 
                                 if run_sq_live:
                                     st.session_state[f"sq_live_on_{dt}"] = True
+                                q_list = tradable_conv[tradable_conv["_rank"] >= 3].reset_index(drop=True) if only_vs else tradable_conv.reset_index(drop=True)
+                                if q_list.empty:
+                                    q_list = tradable_conv.reset_index(drop=True)
 
                                 if st.session_state.get(f"sq_live_on_{dt}", False) or auto_sq_poll:
                                     cid_sq = st.session_state.get("fyers_client_id", "")
