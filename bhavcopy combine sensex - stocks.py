@@ -791,6 +791,85 @@ def classify_straddle_conviction(strad_row, active_fo_day, eq_day_row, trade_dt)
         "Lot_Size": lot_sz,
         "_rank": rank
     }
+def render_sq_order_bar(q_list, dt):
+    """Renders the 1-Click Fyers Squeeze Option Execution Bar with Paper/Live toggle & duplicate lock."""
+    tradable_ord_df = q_list[q_list["Fyers_Opt_Sym"] != ""].reset_index(drop=True)
+    if tradable_ord_df.empty:
+        return
+
+    st.divider()
+    st.markdown("#### ⚡ 1-Click Squeeze Option Execution (Paper / Live + Duplicate Lock)")
+    ex1, ex2, ex3, ex4, ex5 = st.columns([1.3, 1.4, 1.0, 1.1, 1.5])
+    pick_sq_sym = ex1.selectbox("1. Pick Stock", tradable_ord_df["Symbol"].tolist(), key=f"sq_ord_sym_{dt}")
+    sel_qr = tradable_ord_df[tradable_ord_df["Symbol"] == pick_sq_sym].iloc[0]
+
+    sq_ord_mode = ex2.selectbox(
+        "2. Mode",
+        ["🧪 Paper / Simulate", "🚀 Live Fyers (INTRADAY)"],
+        key=f"sq_ord_mode_{dt}"
+    )
+    sq_lot_sz = int(sel_qr["Lot_Size"])
+    sq_lots = ex3.number_input(
+        f"3. Lots (1={sq_lot_sz})",
+        min_value=1, max_value=25, value=1, step=1,
+        key=f"sq_ord_lots_{dt}"
+    )
+    sq_ord_type = ex4.selectbox("4. Order Type", ["MARKET", "LIMIT (LTP)"], key=f"sq_ord_type_{dt}")
+
+    total_sq_qty = int(sq_lots * sq_lot_sz)
+    strike_lbl_ord = sel_qr["Tradable_Strike"].split("@")[0].strip()
+    fire_lbl = f"⚡ BUY {strike_lbl_ord} ({total_sq_qty} Qty)"
+
+    if ex5.button(fire_lbl, key=f"sq_fire_btn_{dt}"):
+        sq_lock_key = f"sq_exec_lock_{sel_qr['Fyers_Opt_Sym']}_{dt}"
+        if st.session_state.get(sq_lock_key, False):
+            st.info(f"🔒 Order already placed today for `{sel_qr['Fyers_Opt_Sym']}`. Duplicate blocked.")
+        elif sq_ord_mode.startswith("🧪"):
+            st.session_state[sq_lock_key] = True
+            st.success(
+                f"🧪 PAPER ORDER LOGGED: BUY {total_sq_qty} Qty `{sel_qr['Fyers_Opt_Sym']}` "
+                f"({strike_lbl_ord}) | EOD Close: ₹{sel_qr['EOD_Opt_Close']}"
+            )
+        else:
+            cid_o = st.session_state.get("fyers_client_id", "")
+            tok_o = st.session_state.get("fyers_access_token", "")
+            if not cid_o or not tok_o:
+                st.error("⚠️ Enter your Fyers App ID & Access Token in the left sidebar first.")
+            else:
+                try:
+                    from fyers_apiv3 import fyersModel
+                    fy_ord = fyersModel.FyersModel(
+                        client_id=cid_o.strip(), is_async=False,
+                        token=tok_o.strip(), log_path=""
+                    )
+                    lim_p = 0.0
+                    o_tp_code = 2
+                    if sq_ord_type.startswith("LIMIT"):
+                        q_chk = fy_ord.quotes({"symbols": sel_qr["Fyers_Opt_Sym"]})
+                        if q_chk.get("s") == "ok" and q_chk.get("d"):
+                            lim_p = float(q_chk["d"][0].get("v", {}).get("lp", 0.0))
+                            if lim_p > 0:
+                                o_tp_code = 1
+
+                    ord_res = fy_ord.place_order(data={
+                        "symbol": sel_qr["Fyers_Opt_Sym"],
+                        "qty": total_sq_qty,
+                        "type": o_tp_code,
+                        "side": 1,
+                        "productType": "INTRADAY",
+                        "limitPrice": lim_p,
+                        "stopPrice": 0,
+                        "validity": "DAY",
+                        "disclosedQty": 0,
+                        "offlineOrder": False
+                    })
+                    if ord_res.get("s") == "ok":
+                        st.session_state[sq_lock_key] = True
+                        st.success(f"🚀 LIVE ORDER PLACED! ID: {ord_res.get('id')} | {fire_lbl} `{sel_qr['Fyers_Opt_Sym']}`")
+                    else:
+                        st.error(f"❌ Fyers Order Rejected: {ord_res}")
+                except Exception as ord_ex:
+                    st.error(f"Order Execution Error: {ord_ex}")
 
 # ==============================================================================
 # AUTOMATED INDEX EOD TRAP & FYERS EXECUTION HELPERS (NON-DESTRUCTIVE ADD-ON)
@@ -3499,6 +3578,21 @@ if bse_files or nse_files:
                                                 live_sq_rows.append(row_dict)
 
                                             if live_sq_rows:
+                                                st.caption(f"Last Checked: {ist_now.strftime('%H:%M:%S')} IST | Window: 09:30 AM – 11:15 AM")
+                                                st.dataframe(pd.DataFrame(live_sq_rows), use_container_width=True, hide_index=True)
+
+                                            if auto_sq_poll:
+                                                time.sleep(15)
+                                                st.rerun()
+                                        except Exception as sq_ex:
+                                            st.error(f"Live Squeeze Engine Error: {sq_ex}")
+
+                                render_sq_order_bar(q_list, dt)
+
+                    s_exp1, s_exp2 = st.columns(2)
+                    s_exp1.download_button("📥 Download F&O Stocks Straddle & Squeeze Report (CSV)", data=stk_adv_df.to_csv(index=False).encode("utf-8"), file_name=f"NSE_FO_Stocks_Analysis_{dt}.csv", mime="text/csv")
+                    tv_stk_symbols = list(dict.fromkeys(coil_bull["Sym"].tolist() + coil_bear["Sym"].tolist() + bull["Sym"].tolist() + bear["Sym"].tolist())) or stk_adv_df["Symbol"].tolist()
+                    s_exp2.download_button("📺 Export Scanner Picks Watchlist (TradingView .txt)", data=",".join([f"NSE:{s}" for s in tv_stk_symbols]).encode("utf-8"), file_name=f"TV_Stocks_Watchlist_{dt}.txt", mime="text/plain")
 
             st.divider()
             all_dates = sorted(eq_df["TradDt"].unique())
