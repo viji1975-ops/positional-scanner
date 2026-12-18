@@ -710,26 +710,26 @@ def classify_straddle_conviction(strad_row, active_fo_day, eq_day_row, trade_dt)
     else:
         return None
 
-    # 2. Conviction Grading
+    # 2. Conviction Grading (Strict Split: Very Strong vs Strong)
     if direction == "CE":
-        if has_ce_sq and (res_up or sup_up or (res_curr > 0 and spot >= res_curr) or sq_pct >= 150):
+        if has_ce_sq and (res_up or sup_up or (res_curr > 0 and spot > res_curr) or sq_pct >= 200):
             conv, rank = "🔥 Very Strong", 4
-        elif has_ce_sq and sq_pct >= 30:
+        elif has_ce_sq and sq_pct >= 20:
             conv, rank = "💪 Strong", 3
         elif has_ce_sq or res_up:
             conv, rank = "👀 Moderate / Watch", 2
         else:
             return None
     else:
-        if has_pe_sq and (sup_dn or res_dn or (sup_curr > 0 and spot <= sup_curr) or sq_pct >= 80):
+        if has_pe_sq and (sup_dn or res_dn or (sup_curr > 0 and spot < sup_curr) or sq_pct >= 80):
             conv, rank = "🔥 Very Strong", 4
-        elif has_pe_sq and sq_pct >= 28:
+        elif has_pe_sq and sq_pct >= 20:
             conv, rank = "💪 Strong", 3
         elif has_pe_sq or sup_dn:
             conv, rank = "👀 Moderate / Watch", 2
         else:
             return None
-
+    
     # 3. Smart Strike Selector: ATM or 1-Strike OTM with EOD Close > ₹20 (avoids illiquid deep OTM)
     sub_o = active_fo_day[
         (active_fo_day["TckrSymb"].astype(str).str.strip() == sym) &
