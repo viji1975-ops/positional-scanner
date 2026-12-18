@@ -3481,11 +3481,12 @@ if bse_files or nse_files:
                         tradable_conv = conv_df[conv_df["_rank"] >= 2].copy()
                         if not tradable_conv.empty:
                             with st.expander(f"🔌 Run Live Squeeze & IV Crush Engine ({len(tradable_conv)} Qualified Setups)", expanded=True):
-                                sq_c1, sq_c2, sq_c3, sq_c4 = st.columns([1.4, 1.4, 1.4, 0.8])
-                                run_sq_live = sq_c1.button("🔄 Check 9:30 AM Triggers Now", key=f"sq_live_btn_{dt}")
+                                sq_c1, sq_c2, sq_c3, sq_c4, sq_c5 = st.columns([1.3, 1.3, 1.4, 1.1, 0.7])
+                                run_sq_live = sq_c1.button("🔄 Check 9:30 AM Triggers & OI", key=f"sq_live_btn_{dt}")
                                 only_vs = sq_c2.checkbox("🔥 Very Strong & Strong Only", value=True, key=f"sq_vs_{dt}")
-                                auto_sq_poll = sq_c3.checkbox("⏱️ Auto-Refresh (15s)", key=f"sq_poll_{dt}")
-                                if sq_c4.button("🛑 Stop", key=f"sq_stop_{dt}"):
+                                sim_morning = sq_c3.checkbox("⏪ Replay 9:30–11:15 AM (After-Hours)", value=False, key=f"sq_sim_{dt}")
+                                auto_sq_poll = sq_c4.checkbox("⏱️ Auto-Refresh (15s)", key=f"sq_poll_{dt}")
+                                if sq_c5.button("🛑 Stop", key=f"sq_stop_{dt}"):
                                     st.session_state[f"sq_live_on_{dt}"] = False
 
                                 if run_sq_live:
@@ -3541,27 +3542,46 @@ if bse_files or nse_files:
 
                                                 s_orh = float(s_hist[0][2]) if s_hist else 0.0
                                                 s_orl = float(s_hist[0][3]) if s_hist else 0.0
-                                                s_last_c = float(s_hist[-2][4]) if len(s_hist) >= 2 else s_ltp
-
                                                 o_orh = float(o_hist[0][2]) if o_hist else 0.0
-                                                o_brk_low = float(o_hist[-1][3]) if o_hist else o_ltp
 
-                                                spot_broke = (s_last_c > key_trig and s_ltp > key_trig) if is_ce else (s_last_c < key_trig and s_ltp < key_trig)
-                                                opt_broke = (o_ltp > o_orh > 0) and (o_ltp >= o_vwap)
+                                                if sim_morning and len(s_hist) >= 2 and len(o_hist) >= 2:
+                                                    # Slice candles strictly from 09:30 AM (index 1) up to 11:15 AM (index 7)
+                                                    s_win = s_hist[1:8]
+                                                    o_win = o_hist[1:8]
+                                                    s_eval_px = max(float(c[2]) for c in s_win) if is_ce else min(float(c[3]) for c in s_win)
+                                                    s_last_c = max(float(c[4]) for c in s_win) if is_ce else min(float(c[4]) for c in s_win)
+                                                    o_eval_px = max(float(c[2]) for c in o_win)
+                                                    o_brk_low = float(o_win[0][3])
+                                                    # Estimate morning VWAP from 9:15–11:15 typical prices
+                                                    morn_candles = o_hist[:8]
+                                                    o_eval_vwap = round(sum((float(c[2]) + float(c[3]) + float(c[4])) / 3.0 for c in morn_candles) / len(morn_candles), 2)
+                                                    eff_time = dt_time(10, 15)
+                                                else:
+                                                    s_eval_px = s_ltp
+                                                    s_last_c = float(s_hist[-2][4]) if len(s_hist) >= 2 else s_ltp
+                                                    o_eval_px = o_ltp
+                                                    o_brk_low = float(o_hist[-1][3]) if o_hist else o_ltp
+                                                    o_eval_vwap = o_vwap
+                                                    eff_time = now_t
 
-                                                hard_sl = round(max(o_brk_low, o_ltp * 0.82), 2) if o_ltp > 0 else 0.0
-                                                t1_px = round(o_ltp * 1.28, 2) if o_ltp > 0 else 0.0
-                                                t2_trail = f"Trail Opt VWAP (₹{round(o_vwap, 2)}) / 15m Low"
+                                                spot_broke = (s_last_c > key_trig and s_eval_px > key_trig) if is_ce else (s_last_c < key_trig and s_eval_px < key_trig)
+                                                opt_broke = (o_eval_px > o_orh > 0) and (o_eval_px >= o_eval_vwap)
+
+                                                hard_sl = round(max(o_brk_low, o_eval_px * 0.82), 2) if o_eval_px > 0 else 0.0
+                                                t1_px = round(o_eval_px * 1.28, 2) if o_eval_px > 0 else 0.0
+                                                t2_trail = f"Trail Opt VWAP (₹{round(o_eval_vwap, 2)}) / 15m Low"
                                                 spot_inval = f"Spot < {round(s_orh, 2)} (ORH)" if is_ce else f"Spot > {round(s_orl, 2)} (ORL)"
 
-                                                if now_t < dt_time(9, 30):
+                                                if eff_time < dt_time(9, 30):
                                                     status = "⏳ 9:15–9:30 Observation Window (No Orders)"
-                                                elif now_t > dt_time(11, 15):
+                                                elif eff_time > dt_time(11, 15):
                                                     status = "⌛ EXPIRED (11:15 AM Time Stop)"
                                                 elif spot_broke and not opt_broke:
                                                     status = "🚨 ABORT: Straddle Crush / IV Drop (Opt < 9:30 ORH)"
-                                                elif spot_broke and opt_broke:
-                                                    status = f"🚀 CONFIRMED ENTRY! BUY {qr['Tradable_Strike'].split('@')[0].strip()}"
+                                                elif spot_broke and opt_broke and not oi_unwind_ok:
+                                                    status = "⚠️ CAUTION: Price Break but Writers Adding OI"
+                                                elif spot_broke and opt_broke and oi_unwind_ok:
+                                                    status = f"🚀 CONFIRMED ENTRY! BUY {strike_clean}"
                                                 else:
                                                     status = f"👀 Watching (Spot Need {'>' if is_ce else '<'} {key_trig})"
 
@@ -3569,9 +3589,9 @@ if bse_files or nse_files:
                                                     Conviction=qr["Conviction"],
                                                     Symbol=sym,
                                                     Strike=qr["Tradable_Strike"].split("@")[0].strip(),
-                                                    Spot_vs_Trig=f"{s_ltp} / {key_trig}",
-                                                    Opt_vs_ORH=f"₹{o_ltp} / ₹{round(o_orh, 2)}",
-                                                    Opt_VWAP=f"₹{round(o_vwap, 2)}",
+                                                    Spot_vs_Trig=f"{s_eval_px} / {key_trig}",
+                                                    Opt_vs_ORH=f"₹{o_eval_px} / ₹{round(o_orh, 2)}",
+                                                    Opt_VWAP=f"₹{round(o_eval_vwap, 2)}",
                                                     Live_Signal=status,
                                                     Hard_SL=f"₹{hard_sl}",
                                                     Spot_Invalidation=spot_inval,
