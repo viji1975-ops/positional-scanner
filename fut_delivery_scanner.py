@@ -236,7 +236,7 @@ def process_all_uploaded_files(file_payloads):
     return fo_all, cm_all
 
 # ==========================================
-# FYERS SYMBOL FORMATTER & INTRADAY FETCH
+# FYERS SYMBOL FORMATTER & INTRADAY FETCH (IN LOTS)
 # ==========================================
 MONTH_MAP = {
     1: "JAN", 2: "FEB", 3: "MAR", 4: "APR", 5: "MAY", 6: "JUN",
@@ -264,7 +264,7 @@ def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: d
     if mode == "Combined (Near + Next Month)" and pd.notna(next_exp):
         symbols_to_fetch.append(build_fyers_fut_symbol(sym, next_exp))
 
-    divisor = lot_size if (pd.notna(lot_size) and lot_size > 0) else 1.0
+    divisor = float(lot_size) if (pd.notna(lot_size) and float(lot_size) > 0) else 1.0
 
     range_from = (prev_dt - dt.timedelta(days=4)).strftime("%Y-%m-%d")
     range_to = active_dt.strftime("%Y-%m-%d")
@@ -342,12 +342,12 @@ def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: d
         "Date": active_dt.strftime("%d/%m/%Y"),
         "Morn Price Chg %": round(morn_price_chg, 2) if pd.notna(morn_price_chg) else np.nan,
         "Price Chg %": round(eod_price_chg, 2) if pd.notna(eod_price_chg) else np.nan,
-        "Prev Late Vol (2-3:40)": round(tot_prev_late_vol / divisor),
-        "Prev Late OI (2-3:40)": round(tot_prev_late_oi_chg / divisor),
-        "Morning Vol Chg (9:15-2:00)": round(tot_morn_vol / divisor),
-        "Morning OI Chg (9:15-2:00)": round(tot_morn_oi_chg / divisor),
-        "Late Vol Chg (2:00-3:40)": round(tot_eve_vol / divisor),
-        "Late OI Chg (2:00-3:40)": round(tot_eve_oi_chg / divisor),
+        "Prev Late Vol (2-3:40)": int(round(tot_prev_late_vol / divisor)),
+        "Prev Late OI (2-3:40)": int(round(tot_prev_late_oi_chg / divisor)),
+        "Morning Vol Chg (9:15-2:00)": int(round(tot_morn_vol / divisor)),
+        "Morning OI Chg (9:15-2:00)": int(round(tot_morn_oi_chg / divisor)),
+        "Late Vol Chg (2:00-3:40)": int(round(tot_eve_vol / divisor)),
+        "Late OI Chg (2:00-3:40)": int(round(tot_eve_oi_chg / divisor)),
     }
 
 def run_fyers_batch_scan(fyers, ref_df: pd.DataFrame, prev_dt: dt.date, active_dt: dt.date, mode: str) -> pd.DataFrame:
@@ -367,6 +367,7 @@ def run_fyers_batch_scan(fyers, ref_df: pd.DataFrame, prev_dt: dt.date, active_d
                     r["TckrSymb"],
                     r["Near_Expiry"],
                     r.get("Next_Expiry", pd.NaT),
+                    r.get("Lot_Size", 1.0),
                     prev_dt,
                     active_dt,
                     mode
@@ -382,7 +383,7 @@ def run_fyers_batch_scan(fyers, ref_df: pd.DataFrame, prev_dt: dt.date, active_d
     return pd.DataFrame(results)
 
 def color_pos_neg(val):
-    if pd.isna(val) or not isinstance(val, (int, float)):
+    if pd.isna(val) or not isinstance(val, (int, float, np.integer, np.floating)):
         return ""
     if val > 0:
         return "color: #22c55e; font-weight: 600;"
@@ -457,13 +458,15 @@ with st.sidebar:
     )
 
     st.divider()
-    st.header("3. Scanner Settings")
+    st.header("3. Scanner Settings (Contracts / Lots)")
     oi_mode = st.radio(
         "Futures OI Calculation Mode",
         ["Current Month Futures", "Combined (Near + Next Month)"],
         index=0
     )
-    min_oi_chg_filter = st.number_input("Min OI Chg Filter (in K)", value=0.5, step=0.5)
+    min_morn_oi_lots = st.number_input("Min Morning OI Chg (Lots)", value=1500, step=100)
+    morn_top_n = st.number_input("Morning Scanner Max Stocks", value=30, step=5)
+    min_eve_oi_lots = st.number_input("Min Evening Late OI Chg (Lots)", value=1300, step=100)
     min_deliv_pct = st.slider("Min Delivery % (Delivery Scanner)", 20, 80, 45)
 
 # ==========================================
@@ -503,7 +506,6 @@ with d_col1:
         help="Pick today for live market, or pick any past trading day (e.g. 18/12/2026) to backtest on holidays."
     )
 
-# Automatically find the closest uploaded Bhavcopy date strictly BEFORE active_date
 prior_bhav_dates = [d for d in available_dates if d < active_date]
 default_prev_date = prior_bhav_dates[-1] if prior_bhav_dates else latest_bhav_date
 
@@ -528,7 +530,6 @@ with d_col4:
         ["Live / Fyers Intraday Backtest", "EOD Bhavcopy Replay"]
     )
 
-# Pick the reference Bhavcopy snapshot on or immediately before prev_ref_date to get valid contract expiries
 valid_snap_dates = [d for d in available_dates if d <= prev_ref_date]
 snap_date_to_use = valid_snap_dates[-1] if valid_snap_dates else available_dates[0]
 
@@ -562,28 +563,31 @@ with tab1:
     else:
         oi_col = "Near_OI_Chg" if oi_mode == "Current Month Futures" else "Comb_OI_Chg"
         vol_col = "Near_Vol" if oi_mode == "Current Month Futures" else "Comb_Vol"
-        # Use active_date if present in Bhavcopy, else latest_bhav_date
         replay_act_dt = active_date if active_date in available_dates else latest_bhav_date
         act_snap = fo_df[(fo_df["TradDt"] == replay_act_dt) & (fo_df["FinInstrmTp"] == "STF")].copy()
         prev_snap = fo_df[fo_df["TradDt"] == snap_date_to_use][["TckrSymb", oi_col, vol_col]].rename(
             columns={oi_col: "Prev_OI_Chg", vol_col: "Prev_Vol"}
         )
         replay = act_snap.merge(prev_snap, on="TckrSymb", how="left")
+        lots = replay["Lot_Size"].replace(0, 1).fillna(1)
         scan_df = pd.DataFrame({
             "Symbol": replay["TckrSymb"],
             "Date": replay_act_dt.strftime("%d/%m/%Y"),
+            "Morn Price Chg %": replay["Price_Chg_Pct"].round(2),
             "Price Chg %": replay["Price_Chg_Pct"].round(2),
-            "Prev Late Vol (2-3:40)": (replay["Prev_Vol"].fillna(0) / 1000.0).round(3),
-            "Prev Late OI (2-3:40)": (replay["Prev_OI_Chg"].fillna(0) / 1000.0).round(3),
-            "Morning Vol Chg (9:15-2:00)": (replay[vol_col] / 1000.0).round(3),
-            "Morning OI Chg (9:15-2:00)": (replay[oi_col] / 1000.0).round(3),
-            "Late Vol Chg (2:00-3:40)": (replay[vol_col] * 0.35 / 1000.0).round(3),
-            "Late OI Chg (2:00-3:40)": (replay[oi_col] * 0.35 / 1000.0).round(3),
+            "Prev Late Vol (2-3:40)": (replay["Prev_Vol"].fillna(0) / lots).round().astype(int),
+            "Prev Late OI (2-3:40)": (replay["Prev_OI_Chg"].fillna(0) / lots).round().astype(int),
+            "Morning Vol Chg (9:15-2:00)": (replay[vol_col] / lots).round().astype(int),
+            "Morning OI Chg (9:15-2:00)": (replay[oi_col] / lots).round().astype(int),
+            "Late Vol Chg (2:00-3:40)": (replay[vol_col] * 0.35 / lots).round().astype(int),
+            "Late OI Chg (2:00-3:40)": (replay[oi_col] * 0.35 / lots).round().astype(int),
         })
 
     if not scan_df.empty:
-        morn_df = scan_df[scan_df["Morning OI Chg (9:15-2:00)"].abs() >= min_oi_chg_filter].copy()
-        morn_df = morn_df.sort_values(by="Morning OI Chg (9:15-2:00)", ascending=False)
+        # --- MORNING SCANNER (9:15 - 2:00 SESSION) ---
+        morn_df = scan_df[scan_df["Morning OI Chg (9:15-2:00)"] >= min_morn_oi_lots].copy()
+        morn_df = morn_df.sort_values(by="Morning OI Chg (9:15-2:00)", ascending=False).head(int(morn_top_n))
+        morn_df["Price Chg %"] = morn_df["Morn Price Chg %"]
 
         morn_cols = [
             "Symbol", "Date", "Price Chg %",
@@ -603,17 +607,18 @@ with tab1:
             .map(color_pos_neg, subset=["Price Chg %", "Prev Late OI (2-3:40)", "Morning OI Chg (9:15-2:00)"])
             .format({
                 "Price Chg %": "{:.2f}%",
-                "Prev Late Vol (2-3:40)": "{:,.3f}",
-                "Prev Late OI (2-3:40)": "{:,.3f}",
-                "Morning Vol Chg (9:15-2:00)": "{:,.3f}",
-                "Morning OI Chg (9:15-2:00)": "{:,.3f}",
+                "Prev Late Vol (2-3:40)": "{:,}",
+                "Prev Late OI (2-3:40)": "{:,}",
+                "Morning Vol Chg (9:15-2:00)": "{:,}",
+                "Morning OI Chg (9:15-2:00)": "{:,}",
             }),
             use_container_width=True,
             hide_index=True,
             height=380
         )
 
-        eve_df = scan_df[scan_df["Late OI Chg (2:00-3:40)"].abs() >= min_oi_chg_filter].copy()
+        # --- EVENING SCANNER (2:00 - 3:40 SESSION) ---
+        eve_df = scan_df[scan_df["Late OI Chg (2:00-3:40)"] >= min_eve_oi_lots].copy()
         eve_df = eve_df.sort_values(by="Late OI Chg (2:00-3:40)", ascending=False)
 
         eve_cols = [
@@ -634,10 +639,10 @@ with tab1:
             .map(color_pos_neg, subset=["Price Chg %", "Morning OI Chg (9:15-2:00)", "Late OI Chg (2:00-3:40)"])
             .format({
                 "Price Chg %": "{:.2f}%",
-                "Morning OI Chg (9:15-2:00)": "{:,.3f}",
-                "Late OI Chg (2:00-3:40)": "{:,.3f}",
-                "Morning Vol Chg (9:15-2:00)": "{:,.3f}",
-                "Late Vol Chg (2:00-3:40)": "{:,.3f}",
+                "Morning OI Chg (9:15-2:00)": "{:,}",
+                "Late OI Chg (2:00-3:40)": "{:,}",
+                "Morning Vol Chg (9:15-2:00)": "{:,}",
+                "Late Vol Chg (2:00-3:40)": "{:,}",
             }),
             use_container_width=True,
             hide_index=True,
