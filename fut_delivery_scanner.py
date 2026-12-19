@@ -1067,7 +1067,7 @@ with tab2:
             render_watchlist_buttons(out_df["Symbol"], "delivery_ai", active_date)  # <-- ADD HERE (12 spaces)
 
 # ==========================================
-# TAB 3: DELIVERY SCANNER (CUSTOM FILTERS)
+# TAB 3: DELIVERY SCANNER (PRESETS + CUSTOM FILTERS + 200-EMA PLAYBOOK)
 # ==========================================
 with tab3:
     if cm_df.empty:
@@ -1075,22 +1075,62 @@ with tab3:
     else:
         deliv_all = build_delivery_analytics(fo_df, cm_df, oi_mode, active_date)
         if not deliv_all.empty:
+            # 1-Click Institutional Preset Selector
+            preset_mode = st.radio(
+                "⚡ Quick Institutional Scanner Presets",
+                [
+                    "Custom Manual Filters",
+                    "🚀 Bullish Multi-Day Accumulation (2D+ Surge & Long/Covering)",
+                    "🔻 Bearish Institutional Distribution (2D+ Surge & Short Buildup)",
+                    "💎 High-Conviction Cash Delivery (Deliv % ≥ 55% & Spike ≥ 1.8x)"
+                ],
+                horizontal=True
+            )
+
+            all_available_setups = deliv_all["AI_Signal"].unique().tolist()
+
+            if preset_mode == "🚀 Bullish Multi-Day Accumulation (2D+ Surge & Long/Covering)":
+                def_spike, def_streak, eff_deliv_pct = 1.3, 2, min_deliv_pct
+                def_setups = [s for s in ["Strong Long + Cash Accumulation", "Long Buildup", "Short Covering"] if s in all_available_setups]
+                def_sort = "Surge Streak (Days)"
+            elif preset_mode == "🔻 Bearish Institutional Distribution (2D+ Surge & Short Buildup)":
+                def_spike, def_streak, eff_deliv_pct = 1.3, 2, min_deliv_pct
+                def_setups = [s for s in ["Heavy Short + Cash Distribution", "Short Buildup"] if s in all_available_setups]
+                def_sort = "Surge Streak (Days)"
+            elif preset_mode == "💎 High-Conviction Cash Delivery (Deliv % ≥ 55% & Spike ≥ 1.8x)":
+                def_spike, def_streak, eff_deliv_pct = 1.8, 1, max(min_deliv_pct, 55)
+                def_setups = all_available_setups
+                def_sort = "Deliv Vol Spike (x)"
+            else:
+                def_spike, def_streak, eff_deliv_pct = 1.4, 1, min_deliv_pct
+                def_setups = all_available_setups
+                def_sort = "Deliv Vol Spike (x)"
+
             c1, c2, c3, c4 = st.columns(4)
             with c1:
-                min_spike = st.slider("Min Delivery Vol Spike (x)", 1.0, 5.0, 1.4, 0.1)
+                min_spike = st.slider("Min Delivery Vol Spike (x)", 1.0, 5.0, float(def_spike), 0.1)
             with c2:
-                min_streak = st.number_input("Min Consecutive Surge Days", min_value=0, max_value=10, value=1, step=1)
+                min_streak = st.number_input("Min Consecutive Surge Days", min_value=0, max_value=10, value=int(def_streak), step=1)
             with c3:
                 setup_filter = st.multiselect(
                     "Filter by AI Setup",
-                    options=deliv_all["AI_Signal"].unique().tolist(),
-                    default=deliv_all["AI_Signal"].unique().tolist()
+                    options=all_available_setups,
+                    default=def_setups if def_setups else all_available_setups
                 )
             with c4:
-                sort_col = st.selectbox("Sort By", ["Deliv Vol Spike (x)", "Surge Streak (Days)", "Deliv %", "Price Chg %", "Fut OI Chg %"])
+                sort_options = ["Deliv Vol Spike (x)", "Surge Streak (Days)", "Deliv %", "Price Chg %", "Fut OI Chg %"]
+                sort_col = st.selectbox("Sort By", sort_options, index=sort_options.index(def_sort))
+
+            # Next-Morning 200-EMA Opening Execution Rule Note
+            st.info(
+                "**📌 Next-Morning 200-EMA Opening Filter (5m / 15m Execution Rule):**\n"
+                "- **Bullish Accumulation (`Long Buildup` / `2D+ Surge`):** Enter **Long** only if price opens and holds **above the 5m/15m 200-EMA** (e.g., *BAJAJ-AUTO, MPHASIS, LODHA*).\n"
+                "- **Short Covering (`-Fut OI %`):** Book profits early on the morning gap-up; exit immediately if price breaks back **below the 200-EMA** (e.g., *AUBANK*).\n"
+                "- **Heavy Short + Distribution:** Enter **Short** only if price opens and stays rejected **below the falling 200-EMA** (e.g., *TATAELXSI*)."
+            )
 
             filtered = deliv_all[
-                (deliv_all["Deliv_Pct"] >= min_deliv_pct) &
+                (deliv_all["Deliv_Pct"] >= eff_deliv_pct) &
                 (deliv_all["Deliv_Spike_X"] >= min_spike) &
                 (deliv_all["Surge_Days"] >= min_streak) &
                 (deliv_all["AI_Signal"].isin(setup_filter))
@@ -1136,4 +1176,5 @@ with tab3:
                 hide_index=True,
                 height=500
             )
-            render_watchlist_buttons(scanner_table["Symbol"], "delivery_scan", active_date)  # <-- ADD HERE (12 spaces)
+            render_watchlist_buttons(scanner_table["Symbol"], "delivery_scan", active_date)
+
