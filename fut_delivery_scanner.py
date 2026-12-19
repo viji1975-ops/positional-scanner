@@ -52,14 +52,29 @@ if "fyers_jwt_token" not in st.session_state:
     st.session_state["fyers_jwt_token"] = ""
 
 # ==========================================
-# HELPER: LAST TRADING WEEKDAY (SKIPS SAT/SUN)
+# HELPER: LAST TRADING WEEKDAY & FYERS LOT SIZES
 # ==========================================
 def get_default_active_date(today_dt: dt.date) -> dt.date:
-    if today_dt.weekday() == 5:    # Saturday -> Friday
+    if today_dt.weekday() == 5:
         return today_dt - dt.timedelta(days=1)
-    elif today_dt.weekday() == 6:  # Sunday -> Friday
+    elif today_dt.weekday() == 6:
         return today_dt - dt.timedelta(days=2)
     return today_dt
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_fyers_lot_sizes() -> dict:
+    """Fetches exact NSE F&O lot sizes from Fyers public symbol master."""
+    try:
+        url = "https://fyers.in"
+        df_sym = pd.read_csv(url, header=None, low_memory=False)
+        # Col 3 = Lot Size, Col 9 = Fyers Ticker (e.g., NSE:HDFCBANK26DECFUT), Col 13 = Underlying Symbol
+        fut_rows = df_sym[df_sym[9].astype(str).str.endswith("FUT", na=False)].copy()
+        fut_rows["sym"] = fut_rows[13].astype(str).str.strip()
+        fut_rows["lot"] = pd.to_numeric(fut_rows[3], errors="coerce").fillna(1.0)
+        fut_rows = fut_rows[fut_rows["lot"] > 1]
+        return fut_rows.groupby("sym")["lot"].first().to_dict()
+    except Exception:
+        return {}
 
 # ==========================================
 # FILE PARSERS (F&O UDiFF + CM DELIVERY)
@@ -166,7 +181,6 @@ def parse_cm_delivery(raw_bytes: bytes, filename: str) -> pd.DataFrame:
     if not lines:
         return pd.DataFrame()
 
-    # Format 1: sec_bhavdata_full_DDMMYYYY.csv
     if "SYMBOL" in lines[0].upper() and "DELIV_QTY" in lines[0].upper():
         df = pd.read_csv(io.BytesIO(raw_bytes), low_memory=False)
         df.columns = [c.strip().upper() for c in df.columns]
@@ -191,7 +205,6 @@ def parse_cm_delivery(raw_bytes: bytes, filename: str) -> pd.DataFrame:
         )
         return df[["TradDt", "TckrSymb", "CM_Close", "CM_Price_Chg_Pct", "CM_Traded_Qty", "Deliv_Qty", "Deliv_Pct"]].dropna(subset=["TradDt"])
 
-    # Format 2: MTO_DDMMYYYY.DAT
     file_dt = extract_date_from_filename(filename)
     records = []
     for line in lines:
@@ -264,7 +277,7 @@ def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: d
     if mode == "Combined (Near + Next Month)" and pd.notna(next_exp):
         symbols_to_fetch.append(build_fyers_fut_symbol(sym, next_exp))
 
-    divisor = float(lot_size) if (pd.notna(lot_size) and float(lot_size) > 0) else 1.0
+    divisor = float(lot_size) if (pd.notna(lot_size) and float(lot_size) > 1) else 1.0
 
     range_from = (prev_dt - dt.timedelta(days=4)).strftime("%Y-%m-%d")
     range_to = active_dt.strftime("%Y-%m-%d")
@@ -340,6 +353,7 @@ def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: d
     return {
         "Symbol": sym,
         "Date": active_dt.strftime("%d/%m/%Y"),
+        "Lot_Size": int(divisor),
         "Morn Price Chg %": round(morn_price_chg, 2) if pd.notna(morn_price_chg) else np.nan,
         "Price Chg %": round(eod_price_chg, 2) if pd.notna(eod_price_chg) else np.nan,
         "Prev Late Vol (2-3:40)": int(round(tot_prev_late_vol / divisor)),
@@ -490,6 +504,15 @@ if fo_df.empty:
     st.error("No valid NSE F&O UDiFF Bhavcopy files detected. Ensure files contain `FinInstrmTp` and `TckrSymb`.")
     st.stop()
 
+# Enrich missing Lot_Size from Fyers Symbol Master
+fyers_lots_map = fetch_fyers_lot_sizes()
+if fyers_lots_map:
+    fo_df["Lot_Size"] = np.where(
+        fo_df["Lot_Size"] > 1,
+        fo_df["Lot_Size"],
+        fo_df["TckrSymb"].map(fyers_lots_map).fillna(1.0)
+    )
+
 available_dates = sorted(fo_df["TradDt"].unique())
 latest_bhav_date = available_dates[-1]
 
@@ -543,7 +566,7 @@ if auto_skip_expired:
 tab1, tab2, tab3 = st.tabs(["📊 Fut AI Summary", "📦 Delivery AI Summary", "🔍 Delivery Scanner"])
 
 # ==========================================
-# TAB 1: FUT AI SUMMARY (MORNING & EVENING SCANNERS)
+# TAB 1: FUT AI SUMMARY (SNIPER + MORNING & EVENING SCANNERS)
 # ==========================================
 with tab1:
     if data_source_mode == "Live / Fyers Intraday Backtest":
@@ -559,7 +582,19 @@ with tab1:
                 scan_df = run_fyers_batch_scan(fyers, latest_fo_snap, prev_ref_date, active_date, oi_mode)
                 st.session_state["live_scan_df"] = scan_df
 
-        scan_df = st.session_state.get("live_scan_df", pd.DataFrame())
+        scan_df = st.session_state.get("live_scan_df", pd.DataFrame()).copy()
+
+        # Retroactively normalize cached scan_df to Lots if it was cached before Lot_Size loaded
+        if not scan_df.empty and "Lot_Size" not in scan_df.columns and fyers_lots_map:
+            lot_series = scan_df["Symbol"].map(fyers_lots_map).fillna(1.0)
+            for col in [
+                "Prev Late Vol (2-3:40)", "Prev Late OI (2-3:40)",
+                "Morning Vol Chg (9:15-2:00)", "Morning OI Chg (9:15-2:00)",
+                "Late Vol Chg (2:00-3:40)", "Late OI Chg (2:00-3:40)"
+            ]:
+                scan_df[col] = (scan_df[col] / lot_series).round().astype(int)
+            scan_df["Lot_Size"] = lot_series.astype(int)
+            st.session_state["live_scan_df"] = scan_df
     else:
         oi_col = "Near_OI_Chg" if oi_mode == "Current Month Futures" else "Comb_OI_Chg"
         vol_col = "Near_Vol" if oi_mode == "Current Month Futures" else "Comb_Vol"
@@ -573,6 +608,7 @@ with tab1:
         scan_df = pd.DataFrame({
             "Symbol": replay["TckrSymb"],
             "Date": replay_act_dt.strftime("%d/%m/%Y"),
+            "Lot_Size": lots.astype(int),
             "Morn Price Chg %": replay["Price_Chg_Pct"].round(2),
             "Price Chg %": replay["Price_Chg_Pct"].round(2),
             "Prev Late Vol (2-3:40)": (replay["Prev_Vol"].fillna(0) / lots).round().astype(int),
@@ -584,18 +620,17 @@ with tab1:
         })
 
     if not scan_df.empty:
-        # --- LIVE INTRADAY SNIPER SCORING (INSERTED AT LINE 500) ---
+        # --- LIVE INTRADAY SNIPER SCORING ---
         eod_oi_col = "Near_OI" if oi_mode == "Current Month Futures" else "Comb_OI"
         eod_oi_map = latest_fo_snap.set_index("TckrSymb")[eod_oi_col].to_dict()
         eod_lot_map = latest_fo_snap.set_index("TckrSymb")["Lot_Size"].replace(0, 1).fillna(1).to_dict()
 
-        # Normalize EOD Total OI into the exact same unit (Lots vs Shares) as scan_df
-        scan_df["EOD_Total_OI"] = (
+        scan_df["EOD_Total_OI_Lots"] = (
             scan_df["Symbol"].map(eod_oi_map) / scan_df["Symbol"].map(eod_lot_map)
         ).replace(0, np.nan)
 
-        scan_df["Morn_OI_Pct"] = ((scan_df["Morning OI Chg (9:15-2:00)"] / scan_df["EOD_Total_OI"]) * 100).round(2)
-        scan_df["Late_OI_Pct"] = ((scan_df["Late OI Chg (2:00-3:40)"] / scan_df["EOD_Total_OI"]) * 100).round(2)
+        scan_df["Morn_OI_Pct"] = ((scan_df["Morning OI Chg (9:15-2:00)"] / scan_df["EOD_Total_OI_Lots"]) * 100).round(2)
+        scan_df["Late_OI_Pct"] = ((scan_df["Late OI Chg (2:00-3:40)"] / scan_df["EOD_Total_OI_Lots"]) * 100).round(2)
 
         def get_intraday_trade_setup(row):
             p = row["Price Chg %"]
@@ -663,7 +698,7 @@ with tab1:
         ]
 
         st.markdown(f"""
-        <div class="section-card">
+        <div class="section-card" style="margin-top: 20px;">
             <span class="badge-count">{len(morn_df)} Stocks Found</span>
             <h4 style="margin:0; color:#f8fafc;">Morning Scanner (9:15 - 2:00 Session)</h4>
         </div>
