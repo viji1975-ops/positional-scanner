@@ -53,7 +53,7 @@ if "fyers_jwt_token" not in st.session_state:
     st.session_state["fyers_jwt_token"] = ""
 
 # ==========================================
-# HELPER: LAST TRADING WEEKDAY & FYERS LOT SIZES
+# HELPER: DATES, MARKET HOURS & FYERS LOT SIZES
 # ==========================================
 def get_default_active_date(today_dt: dt.date) -> dt.date:
     if today_dt.weekday() == 5:
@@ -71,6 +71,13 @@ def is_eod_finalized(target_dt: dt.date) -> bool:
     if target_dt == today_ist and now_ist.time() >= dt.time(15, 30):
         return True
     return False
+
+def is_live_market_session(target_dt: dt.date) -> bool:
+    """Returns True if target_dt is today and IST time is between 09:15 and 15:30."""
+    now_ist = dt.datetime.now(ZoneInfo("Asia/Kolkata"))
+    if target_dt != now_ist.date():
+        return False
+    return dt.time(9, 15) <= now_ist.time() < dt.time(15, 30)
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_fyers_lot_sizes() -> dict:
@@ -408,9 +415,17 @@ def run_fyers_batch_scan(fyers, ref_df: pd.DataFrame, prev_dt: dt.date, active_d
     progress.empty()
     return pd.DataFrame(results)
 
+ACTIONABLE_SETUPS = [
+    "🚀 Strong Long Buildup",
+    "🔥 Short Covering Squeeze",
+    "🔻 Strong Short Buildup",
+    "⚠️ Long Unwinding"
+]
+ALL_SETUPS = ACTIONABLE_SETUPS + ["Watchlist / Choppy"]
+
 def classify_intraday_setup(price_pct, oi_pct):
     if pd.isna(price_pct) or pd.isna(oi_pct):
-        return "Neutral"
+        return "Watchlist / Choppy"
     if price_pct >= 1.2 and oi_pct >= 3.0:
         return "🚀 Strong Long Buildup"
     elif price_pct >= 1.5 and oi_pct <= -2.5:
@@ -585,9 +600,10 @@ latest_fo_snap = fo_df[(fo_df["TradDt"] == snap_date_to_use) & (fo_df["FinInstrm
 if auto_skip_expired:
     latest_fo_snap = latest_fo_snap[latest_fo_snap["Near_Expiry"] >= active_date].copy()
 
-# Dynamic EOD Price Column Headers & Lookup Maps
+# Dynamic EOD Price & Live Price Column Headers & Lookup Maps
 prev_eod_col_label = f"EOD Price ({prev_ref_date.strftime('%d/%m/%Y')})"
 act_eod_col_label = f"EOD Price ({active_date.strftime('%d/%m/%Y')})"
+live_ltp_col_label = "Live Price (LTP)"
 
 prev_bhav_close_map = fo_df[(fo_df["TradDt"] == prev_ref_date) & (fo_df["FinInstrmTp"] == "STF")].set_index("TckrSymb")["Near_Close"].to_dict()
 act_bhav_close_map = fo_df[(fo_df["TradDt"] == active_date) & (fo_df["FinInstrmTp"] == "STF")].set_index("TckrSymb")["Near_Close"].to_dict()
@@ -654,18 +670,30 @@ with tab1:
         })
 
     if not scan_df.empty:
-        # --- ATTACH DYNAMIC EOD PRICE COLUMNS ---
+        # --- ATTACH DYNAMIC EOD PRICE & LIVE PRICE (LTP) COLUMNS ---
         prev_from_bhav = scan_df["Symbol"].map(prev_bhav_close_map)
         prev_from_fyers = scan_df["Fyers_Prev_Close"] if "Fyers_Prev_Close" in scan_df.columns else np.nan
         scan_df[prev_eod_col_label] = prev_from_bhav.fillna(prev_from_fyers)
 
-        # Active Date EOD Price: populated ONLY if active_date EOD is finalized (past trading day or after 15:30 IST); blank otherwise
-        if is_eod_finalized(active_date):
+        eod_ready = is_eod_finalized(active_date)
+        live_session = is_live_market_session(active_date)
+
+        if eod_ready:
             act_from_bhav = scan_df["Symbol"].map(act_bhav_close_map)
             act_from_fyers = scan_df["Fyers_Act_Close"] if "Fyers_Act_Close" in scan_df.columns else np.nan
             scan_df[act_eod_col_label] = act_from_bhav.fillna(act_from_fyers)
+            scan_df[live_ltp_col_label] = np.nan
+        elif live_session:
+            scan_df[act_eod_col_label] = np.nan
+            scan_df[live_ltp_col_label] = scan_df["Fyers_Act_Close"] if "Fyers_Act_Close" in scan_df.columns else np.nan
         else:
             scan_df[act_eod_col_label] = np.nan
+            scan_df[live_ltp_col_label] = np.nan
+
+        # Show Live LTP column right beside EOD Price during live market hours (or if active EOD is blank)
+        price_cols_to_show = [prev_eod_col_label, act_eod_col_label]
+        if not eod_ready:
+            price_cols_to_show.append(live_ltp_col_label)
 
         # --- LIVE INTRADAY SNIPER & SESSION SETUP SCORING ---
         eod_oi_col = "Near_OI" if oi_mode == "Current Month Futures" else "Comb_OI"
@@ -679,7 +707,6 @@ with tab1:
         scan_df["Morn_OI_Pct"] = ((scan_df["Morning OI Chg (9:15-2:00)"] / scan_df["EOD_Total_OI_Lots"]) * 100).round(2)
         scan_df["Late_OI_Pct"] = ((scan_df["Late OI Chg (2:00-3:40)"] / scan_df["EOD_Total_OI_Lots"]) * 100).round(2)
 
-        # Separate Intraday Setup tags for Morning vs Evening sessions
         scan_df["Morning Setup"] = scan_df.apply(
             lambda r: classify_intraday_setup(r["Morn Price Chg %"], r["Morn_OI_Pct"]), axis=1
         )
@@ -692,7 +719,7 @@ with tab1:
         scan_df["Conviction Score"] = (scan_df["Price Chg %"].abs() * 15 + scan_df["Morn_OI_Pct"].abs() * 10).round(1)
 
         sniper_df = (
-            scan_df[scan_df["Intraday Setup"] != "Watchlist / Choppy"]
+            scan_df[scan_df["Intraday Setup"].isin(ACTIONABLE_SETUPS)]
             .sort_values("Conviction Score", ascending=False)
             .head(5)
         )
@@ -704,26 +731,31 @@ with tab1:
         </div>
         """, unsafe_allow_html=True)
 
+        base_price_fmt = {
+            prev_eod_col_label: "{:,.2f}",
+            act_eod_col_label: lambda x: f"{x:,.2f}" if pd.notna(x) else "",
+            live_ltp_col_label: lambda x: f"{x:,.2f}" if pd.notna(x) else "",
+        }
+
         if not sniper_df.empty:
-            sniper_cols = [
-                "Symbol", "Intraday Setup", "Conviction Score",
-                prev_eod_col_label, act_eod_col_label,
-                "Price Chg %", "Morn_OI_Pct", "Late_OI_Pct",
-                "Morning OI Chg (9:15-2:00)", "Late OI Chg (2:00-3:40)"
-            ]
+            sniper_cols = (
+                ["Symbol", "Intraday Setup", "Conviction Score"]
+                + price_cols_to_show
+                + ["Price Chg %", "Morn_OI_Pct", "Late_OI_Pct", "Morning OI Chg (9:15-2:00)", "Late OI Chg (2:00-3:40)"]
+            )
+            sniper_fmt = {
+                **base_price_fmt,
+                "Conviction Score": "{:.1f}",
+                "Price Chg %": "{:.2f}%",
+                "Morn_OI_Pct": "{:.2f}%",
+                "Late_OI_Pct": "{:.2f}%",
+                "Morning OI Chg (9:15-2:00)": "{:,}",
+                "Late OI Chg (2:00-3:40)": "{:,}",
+            }
             st.dataframe(
                 sniper_df[sniper_cols].style
                 .map(color_pos_neg, subset=["Price Chg %", "Morn_OI_Pct", "Late_OI_Pct"])
-                .format({
-                    "Conviction Score": "{:.1f}",
-                    prev_eod_col_label: "{:,.2f}",
-                    act_eod_col_label: lambda x: f"{x:,.2f}" if pd.notna(x) else "",
-                    "Price Chg %": "{:.2f}%",
-                    "Morn_OI_Pct": "{:.2f}%",
-                    "Late_OI_Pct": "{:.2f}%",
-                    "Morning OI Chg (9:15-2:00)": "{:,}",
-                    "Late OI Chg (2:00-3:40)": "{:,}",
-                }),
+                .format(sniper_fmt),
                 use_container_width=True,
                 hide_index=True
             )
@@ -737,22 +769,39 @@ with tab1:
         else:
             st.info("No stocks currently meet the strict ≥1.2% Price + ≥3.0% OI Surge Sniper threshold.")
 
+        # --- SETUP FILTER DROPDOWN FOR MORNING & EVENING SCANNERS ---
+        st.markdown("<div style='margin-top: 16px;'></div>", unsafe_allow_html=True)
+        selected_setups = st.multiselect(
+            "Filter Morning & Evening Scanners by Intraday Setup (Watchlist / Choppy hidden by default)",
+            options=ALL_SETUPS,
+            default=ACTIONABLE_SETUPS
+        )
+
         # --- MORNING SCANNER (9:15 - 2:00 SESSION) ---
-        morn_df = scan_df[scan_df["Morning OI Chg (9:15-2:00)"] >= min_morn_oi_lots].copy()
+        morn_df = scan_df[
+            (scan_df["Morning OI Chg (9:15-2:00)"] >= min_morn_oi_lots)
+            & (scan_df["Morning Setup"].isin(selected_setups))
+        ].copy()
         morn_df = morn_df.sort_values(by="Morning OI Chg (9:15-2:00)", ascending=False).head(int(morn_top_n))
         morn_df["Price Chg %"] = morn_df["Morn Price Chg %"]
         morn_df["Intraday Setup"] = morn_df["Morning Setup"]
 
-        morn_cols = [
-            "Symbol", "Date", "Intraday Setup",
-            prev_eod_col_label, act_eod_col_label,
-            "Price Chg %",
-            "Prev Late Vol (2-3:40)", "Prev Late OI (2-3:40)",
-            "Morning Vol Chg (9:15-2:00)", "Morning OI Chg (9:15-2:00)"
-        ]
+        morn_cols = (
+            ["Symbol", "Date", "Intraday Setup"]
+            + price_cols_to_show
+            + ["Price Chg %", "Prev Late Vol (2-3:40)", "Prev Late OI (2-3:40)", "Morning Vol Chg (9:15-2:00)", "Morning OI Chg (9:15-2:00)"]
+        )
+        morn_fmt = {
+            **base_price_fmt,
+            "Price Chg %": "{:.2f}%",
+            "Prev Late Vol (2-3:40)": "{:,}",
+            "Prev Late OI (2-3:40)": "{:,}",
+            "Morning Vol Chg (9:15-2:00)": "{:,}",
+            "Morning OI Chg (9:15-2:00)": "{:,}",
+        }
 
         st.markdown(f"""
-        <div class="section-card" style="margin-top: 20px;">
+        <div class="section-card" style="margin-top: 12px;">
             <span class="badge-count">{len(morn_df)} Stocks Found</span>
             <h4 style="margin:0; color:#f8fafc;">Morning Scanner (9:15 - 2:00 Session)</h4>
         </div>
@@ -761,32 +810,33 @@ with tab1:
         st.dataframe(
             morn_df[morn_cols].style
             .map(color_pos_neg, subset=["Price Chg %", "Prev Late OI (2-3:40)", "Morning OI Chg (9:15-2:00)"])
-            .format({
-                prev_eod_col_label: "{:,.2f}",
-                act_eod_col_label: lambda x: f"{x:,.2f}" if pd.notna(x) else "",
-                "Price Chg %": "{:.2f}%",
-                "Prev Late Vol (2-3:40)": "{:,}",
-                "Prev Late OI (2-3:40)": "{:,}",
-                "Morning Vol Chg (9:15-2:00)": "{:,}",
-                "Morning OI Chg (9:15-2:00)": "{:,}",
-            }),
+            .format(morn_fmt),
             use_container_width=True,
             hide_index=True,
             height=380
         )
 
         # --- EVENING SCANNER (2:00 - 3:40 SESSION) ---
-        eve_df = scan_df[scan_df["Late OI Chg (2:00-3:40)"] >= min_eve_oi_lots].copy()
+        eve_df = scan_df[
+            (scan_df["Late OI Chg (2:00-3:40)"] >= min_eve_oi_lots)
+            & (scan_df["Evening Setup"].isin(selected_setups))
+        ].copy()
         eve_df = eve_df.sort_values(by="Late OI Chg (2:00-3:40)", ascending=False)
         eve_df["Intraday Setup"] = eve_df["Evening Setup"]
 
-        eve_cols = [
-            "Symbol", "Date", "Intraday Setup",
-            prev_eod_col_label, act_eod_col_label,
-            "Price Chg %",
-            "Morning OI Chg (9:15-2:00)", "Late OI Chg (2:00-3:40)",
-            "Morning Vol Chg (9:15-2:00)", "Late Vol Chg (2:00-3:40)"
-        ]
+        eve_cols = (
+            ["Symbol", "Date", "Intraday Setup"]
+            + price_cols_to_show
+            + ["Price Chg %", "Morning OI Chg (9:15-2:00)", "Late OI Chg (2:00-3:40)", "Morning Vol Chg (9:15-2:00)", "Late Vol Chg (2:00-3:40)"]
+        )
+        eve_fmt = {
+            **base_price_fmt,
+            "Price Chg %": "{:.2f}%",
+            "Morning OI Chg (9:15-2:00)": "{:,}",
+            "Late OI Chg (2:00-3:40)": "{:,}",
+            "Morning Vol Chg (9:15-2:00)": "{:,}",
+            "Late Vol Chg (2:00-3:40)": "{:,}",
+        }
 
         st.markdown(f"""
         <div class="section-card" style="margin-top: 20px;">
@@ -798,15 +848,7 @@ with tab1:
         st.dataframe(
             eve_df[eve_cols].style
             .map(color_pos_neg, subset=["Price Chg %", "Morning OI Chg (9:15-2:00)", "Late OI Chg (2:00-3:40)"])
-            .format({
-                prev_eod_col_label: "{:,.2f}",
-                act_eod_col_label: lambda x: f"{x:,.2f}" if pd.notna(x) else "",
-                "Price Chg %": "{:.2f}%",
-                "Morning OI Chg (9:15-2:00)": "{:,}",
-                "Late OI Chg (2:00-3:40)": "{:,}",
-                "Morning Vol Chg (9:15-2:00)": "{:,}",
-                "Late Vol Chg (2:00-3:40)": "{:,}",
-            }),
+            .format(eve_fmt),
             use_container_width=True,
             hide_index=True,
             height=350
