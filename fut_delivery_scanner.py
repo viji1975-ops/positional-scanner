@@ -672,9 +672,26 @@ if auto_skip_expired:
 prev_eod_col_label = f"EOD Price ({prev_ref_date.strftime('%d/%m/%Y')})"
 act_eod_col_label = f"EOD Price ({active_date.strftime('%d/%m/%Y')})"
 live_ltp_col_label = "Live Price (LTP)"
-ref_price_col = live_ltp_col_label if (live_ltp_col_label in scan_df.columns and scan_df[live_ltp_col_label].notna().any()) else prev_eod_col_label
-sniper_df = attach_sl_target(sniper_df, ref_price_col, "Intraday Setup", intra_sl_pct, intra_tgt_pct)
-# Add "Stop Loss", "Target" to sniper_cols, morn_cols, and eve_cols, and format as "{:,.2f}"
+
+def attach_sl_target(df: pd.DataFrame, price_col: str, setup_col: str, sl_pct: float, tgt_pct: float) -> pd.DataFrame:
+    out = df.copy()
+    is_short = out[setup_col].astype(str).str.contains("Short Buildup|Distribution|Unwinding", case=False, na=False)
+    ref_p = pd.to_numeric(out[price_col], errors="coerce")
+
+    out["Stop Loss"] = np.where(
+        ref_p.isna(), np.nan,
+        np.where(is_short, ref_p * (1 + sl_pct / 100.0), ref_p * (1 - sl_pct / 100.0))
+    ).round(2)
+
+    out["Target"] = np.where(
+        ref_p.isna(), np.nan,
+        np.where(is_short, ref_p * (1 - tgt_pct / 100.0), ref_p * (1 + tgt_pct / 100.0))
+    ).round(2)
+    return out
+
+prev_bhav_close_map = fo_df[(fo_df["TradDt"] == prev_ref_date) & (fo_df["FinInstrmTp"] == "STF")].set_index("TckrSymb")["Near_Close"].to_dict()
+act_bhav_close_map = fo_df[(fo_df["TradDt"] == active_date) & (fo_df["FinInstrmTp"] == "STF")].set_index("TckrSymb")["Near_Close"].to_dict()
+
 prev_bhav_close_map = fo_df[(fo_df["TradDt"] == prev_ref_date) & (fo_df["FinInstrmTp"] == "STF")].set_index("TckrSymb")["Near_Close"].to_dict()
 act_bhav_close_map = fo_df[(fo_df["TradDt"] == active_date) & (fo_df["FinInstrmTp"] == "STF")].set_index("TckrSymb")["Near_Close"].to_dict()
 
