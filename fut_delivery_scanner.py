@@ -1,0 +1,745 @@
+import streamlit as st
+import pandas as pd
+import numpy as np
+import zipfile
+import io
+import re
+import time
+import datetime as dt
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from fyers_apiv3 import fyersModel
+
+# ==========================================
+# PAGE CONFIG & CUSTOM UI STYLING
+# ==========================================
+st.set_page_config(
+    page_title="Fut & Delivery AI Scanner",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+st.markdown("""
+<style>
+    .block-container { padding-top: 1.2rem; padding-bottom: 2rem; }
+    .status-bar {
+        background-color: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 8px;
+        padding: 10px 16px;
+        margin-bottom: 16px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 14px;
+    }
+    .section-card {
+        background-color: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+        padding: 16px;
+        margin-bottom: 20px;
+        box-shadow: 0 1px 3px rgba(0,0,0,0.04);
+    }
+    .badge-count {
+        background-color: #eff6ff;
+        color: #1d4ed8;
+        border: 1px solid #bfdbfe;
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 600;
+        float: right;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+# ==========================================
+# FILE PARSERS (F&O UDiFF + CM DELIVERY)
+# ==========================================
+def extract_date_from_filename(filename: str):
+    # Matches YYYYMMDD or DDMMYYYY
+    m_ymd = re.search(r'(20\d{2})(\d{2})(\d{2})', filename)
+    if m_ymd:
+        return pd.to_datetime(f"{m_ymd.group(1)}-{m_ymd.group(2)}-{m_ymd.group(3)}").date()
+    m_dmy = re.search(r'(\d{2})(\d{2})(20\d{2})', filename)
+    if m_dmy:
+        return pd.to_datetime(f"{m_dmy.group(3)}-{m_dmy.group(2)}-{m_dmy.group(1)}").date()
+    return None
+
+def read_uploaded_csv_or_zip(uploaded_file):
+    name = uploaded_file.name.lower()
+    raw_bytes = uploaded_file.read()
+    if name.endswith(".zip"):
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            csv_names = [f for f in zf.namelist() if f.lower().endswith((".csv", ".dat"))]
+            if not csv_names:
+                return None, uploaded_file.name
+            with zf.open(csv_names[0]) as f:
+                return f.read(), csv_names[0]
+    return raw_bytes, uploaded_file.name
+
+def parse_fo_udiff(raw_bytes: bytes, filename: str) -> pd.DataFrame:
+    df = pd.read_csv(io.BytesIO(raw_bytes), low_memory=False)
+    df.columns = [c.strip() for c in df.columns]
+
+    # Check if UDiFF F&O format
+    if "FinInstrmTp" not in df.columns or "TckrSymb" not in df.columns:
+        return pd.DataFrame()
+
+    # Keep Stock Futures (STF) and Index Futures (IDF)
+    fut = df[df["FinInstrmTp"].isin(["STF", "IDF"])].copy()
+    if fut.empty:
+        return pd.DataFrame()
+
+    fut["TradDt"] = pd.to_datetime(fut["TradDt"]).dt.date
+    fut["XpryDt"] = pd.to_datetime(fut["XpryDt"]).dt.date
+    fut["TckrSymb"] = fut["TckrSymb"].astype(str).str.strip()
+
+    for col in ["ClsPric", "PrvsClsgPric", "OpnIntrst", "ChngInOpnIntrst", "TtlTradgVol", "NewBrdLotSz"]:
+        if col in fut.columns:
+            fut[col] = pd.to_numeric(fut[col], errors="coerce").fillna(0.0)
+
+    # Sort by Expiry per Symbol & Date to identify Near (Current) and Next Month
+    fut = fut.sort_values(["TradDt", "TckrSymb", "XpryDt"])
+    fut["ExpRank"] = fut.groupby(["TradDt", "TckrSymb"]).cumcount() + 1
+
+    # Near Month (Rank 1)
+    near = fut[fut["ExpRank"] == 1].copy()
+    near["Price_Chg_Pct"] = np.where(
+        near["PrvsClsgPric"] > 0,
+        ((near["ClsPric"] - near["PrvsClsgPric"]) / near["PrvsClsgPric"]) * 100.0,
+        0.0
+    )
+    near_clean = near[[
+        "TradDt", "TckrSymb", "FinInstrmTp", "XpryDt", "ClsPric", "Price_Chg_Pct",
+        "OpnIntrst", "ChngInOpnIntrst", "TtlTradgVol", "NewBrdLotSz"
+    ]].rename(columns={
+        "XpryDt": "Near_Expiry",
+        "ClsPric": "Near_Close",
+        "OpnIntrst": "Near_OI",
+        "ChngInOpnIntrst": "Near_OI_Chg",
+        "TtlTradgVol": "Near_Vol",
+        "NewBrdLotSz": "Lot_Size"
+    })
+
+    # Combined Near + Next Month (Rank 1 & 2)
+    comb = fut[fut["ExpRank"].isin([1, 2])].groupby(["TradDt", "TckrSymb"], as_index=False).agg(
+        Comb_OI=("OpnIntrst", "sum"),
+        Comb_OI_Chg=("ChngInOpnIntrst", "sum"),
+        Comb_Vol=("TtlTradgVol", "sum")
+    )
+
+    # Capture Next Expiry symbol date for live Fyers symbol mapping
+    nxt = fut[fut["ExpRank"] == 2][["TradDt", "TckrSymb", "XpryDt"]].rename(columns={"XpryDt": "Next_Expiry"})
+
+    merged = near_clean.merge(comb, on=["TradDt", "TckrSymb"], how="left").merge(nxt, on=["TradDt", "TckrSymb"], how="left")
+    return merged
+
+def parse_cm_delivery(raw_bytes: bytes, filename: str) -> pd.DataFrame:
+    text = raw_bytes.decode("utf-8", errors="ignore")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return pd.DataFrame()
+
+    # Format 1: sec_bhavdata_full_DDMMYYYY.csv
+    if "SYMBOL" in lines[0].upper() and "DELIV_QTY" in lines[0].upper():
+        df = pd.read_csv(io.BytesIO(raw_bytes), low_memory=False)
+        df.columns = [c.strip().upper() for c in df.columns]
+        if "SERIES" in df.columns:
+            df = df[df["SERIES"].astype(str).str.strip().isin(["EQ", "BE"])].copy()
+
+        df["TckrSymb"] = df["SYMBOL"].astype(str).str.strip()
+        if "DATE1" in df.columns:
+            df["TradDt"] = pd.to_datetime(df["DATE1"].astype(str).str.strip(), errors="coerce").dt.date
+        else:
+            df["TradDt"] = extract_date_from_filename(filename)
+
+        df["CM_Close"] = pd.to_numeric(df.get("CLOSE_PRICE", 0), errors="coerce").fillna(0.0)
+        df["CM_PrevClose"] = pd.to_numeric(df.get("PREV_CLOSE", 0), errors="coerce").fillna(0.0)
+        df["CM_Traded_Qty"] = pd.to_numeric(df.get("TTL_TRD_QNTY", 0), errors="coerce").fillna(0.0)
+        df["Deliv_Qty"] = pd.to_numeric(df.get("DELIV_QTY", 0), errors="coerce").fillna(0.0)
+        df["Deliv_Pct"] = pd.to_numeric(df.get("DELIV_PER", 0), errors="coerce").fillna(0.0)
+        df["CM_Price_Chg_Pct"] = np.where(
+            df["CM_PrevClose"] > 0,
+            ((df["CM_Close"] - df["CM_PrevClose"]) / df["CM_PrevClose"]) * 100.0,
+            0.0
+        )
+        return df[["TradDt", "TckrSymb", "CM_Close", "CM_Price_Chg_Pct", "CM_Traded_Qty", "Deliv_Qty", "Deliv_Pct"]].dropna(subset=["TradDt"])
+
+    # Format 2: MTO_DDMMYYYY.DAT
+    file_dt = extract_date_from_filename(filename)
+    records = []
+    for line in lines:
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 7 and parts[0] == "20":
+            sym = parts[2]
+            series = parts[3]
+            if series not in ["EQ", "BE"]:
+                continue
+            try:
+                trd_qty = float(parts[4])
+                deliv_qty = float(parts[5])
+                deliv_pct = float(parts[6])
+                records.append({
+                    "TradDt": file_dt,
+                    "TckrSymb": sym,
+                    "CM_Close": np.nan,
+                    "CM_Price_Chg_Pct": np.nan,
+                    "CM_Traded_Qty": trd_qty,
+                    "Deliv_Qty": deliv_qty,
+                    "Deliv_Pct": deliv_pct
+                })
+            except ValueError:
+                continue
+    return pd.DataFrame(records)
+
+@st.cache_data(show_spinner=False)
+def process_all_uploaded_files(file_payloads):
+    fo_list = []
+    cm_list = []
+    for fname, fbytes in file_payloads:
+        df_fo = parse_fo_udiff(fbytes, fname)
+        if not df_fo.empty:
+            fo_list.append(df_fo)
+            continue
+        df_cm = parse_cm_delivery(fbytes, fname)
+        if not df_cm.empty:
+            cm_list.append(df_cm)
+
+    fo_all = pd.concat(fo_list, ignore_index=True).drop_duplicates(subset=["TradDt", "TckrSymb"]) if fo_list else pd.DataFrame()
+    cm_all = pd.concat(cm_list, ignore_index=True).drop_duplicates(subset=["TradDt", "TckrSymb"]) if cm_list else pd.DataFrame()
+    return fo_all, cm_all
+
+# ==========================================
+# FYERS SYMBOL FORMATTER & INTRADAY FETCH
+# ==========================================
+MONTH_MAP = {
+    1: "JAN", 2: "FEB", 3: "MAR", 4: "APR", 5: "MAY", 6: "JUN",
+    7: "JUL", 8: "AUG", 9: "SEP", 10: "OCT", 11: "NOV", 12: "DEC"
+}
+
+def build_fyers_fut_symbol(symbol: str, expiry_date: dt.date) -> str:
+    if pd.isna(expiry_date):
+        return ""
+    yy = str(expiry_date.year)[-2:]
+    mmm = MONTH_MAP[expiry_date.month]
+    return f"NSE:{symbol}{yy}{mmm}FUT"
+
+def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: dt.date, prev_dt: dt.date, active_dt: dt.date, mode: str):
+    """
+    Fetches 15-min intraday candles with OI (oi_flag=1) for prev_dt and active_dt.
+    Splits into Morning (09:15 to 14:00) and Late/Evening (14:00 to 15:40).
+    """
+    symbols_to_fetch = [build_fyers_fut_symbol(sym, near_exp)]
+    if mode == "Combined (Near + Next Month)" and pd.notna(next_exp):
+        symbols_to_fetch.append(build_fyers_fut_symbol(sym, next_exp))
+
+    range_from = (prev_dt - dt.timedelta(days=1)).strftime("%Y-%m-%d")
+    range_to = active_dt.strftime("%Y-%m-%d")
+
+    tot_prev_late_vol = 0.0
+    tot_prev_late_oi_chg = 0.0
+    tot_morn_vol = 0.0
+    tot_morn_oi_chg = 0.0
+    tot_eve_vol = 0.0
+    tot_eve_oi_chg = 0.0
+    latest_close = np.nan
+    prev_close = np.nan
+
+    for f_sym in symbols_to_fetch:
+        if not f_sym:
+            continue
+        payload = {
+            "symbol": f_sym,
+            "resolution": "15",
+            "date_format": "1",
+            "range_from": range_from,
+            "range_to": range_to,
+            "cont_flag": "1",
+            "oi_flag": "1"
+        }
+        try:
+            res = fyers.history(data=payload)
+            if res.get("s") != "ok" or not res.get("candles"):
+                continue
+
+            cols = ["ts", "open", "high", "low", "close", "volume", "oi"]
+            # Handle cases where Fyers returns 6 cols if oi_flag isn't populated
+            sample_len = len(res["candles"][0])
+            cdf = pd.DataFrame(res["candles"], columns=cols[:sample_len])
+            if "oi" not in cdf.columns:
+                cdf["oi"] = 0.0
+
+            cdf["dt_ist"] = pd.to_datetime(cdf["ts"], unit="s", utc=True).dt.tz_convert("Asia/Kolkata")
+            cdf["date"] = cdf["dt_ist"].dt.date
+            cdf["time"] = cdf["dt_ist"].dt.time
+            cdf = cdf.sort_values("dt_ist").reset_index(drop=True)
+            cdf["oi_chg"] = cdf["oi"].diff().fillna(0.0)
+
+            # Capture Near-Month price change
+            if f_sym == symbols_to_fetch[0]:
+                prev_day_df = cdf[cdf["date"] == prev_dt]
+                act_day_df = cdf[cdf["date"] == active_dt]
+                if not prev_day_df.empty:
+                    prev_close = prev_day_df["close"].iloc[-1]
+                if not act_day_df.empty:
+                    latest_close = act_day_df["close"].iloc[-1]
+
+            # 1. Prev Late Session (prev_dt, 14:00 to 15:40)
+            p_late = cdf[(cdf["date"] == prev_dt) & (cdf["time"] >= dt.time(14, 0)) & (cdf["time"] <= dt.time(15, 40))]
+            tot_prev_late_vol += p_late["volume"].sum()
+            tot_prev_late_oi_chg += p_late["oi_chg"].sum()
+
+            # 2. Active Morning Session (active_dt, 09:15 to 13:59)
+            a_morn = cdf[(cdf["date"] == active_dt) & (cdf["time"] >= dt.time(9, 15)) & (cdf["time"] < dt.time(14, 0))]
+            tot_morn_vol += a_morn["volume"].sum()
+            tot_morn_oi_chg += a_morn["oi_chg"].sum()
+
+            # 3. Active Evening Session (active_dt, 14:00 to 15:40)
+            a_eve = cdf[(cdf["date"] == active_dt) & (cdf["time"] >= dt.time(14, 0)) & (cdf["time"] <= dt.time(15, 40))]
+            tot_eve_vol += a_eve["volume"].sum()
+            tot_eve_oi_chg += a_eve["oi_chg"].sum()
+
+        except Exception:
+            continue
+
+    price_chg_pct = ((latest_close - prev_close) / prev_close * 100.0) if (pd.notna(latest_close) and pd.notna(prev_close) and prev_close > 0) else np.nan
+
+    return {
+        "Symbol": sym,
+        "Date": active_dt.strftime("%d/%m/%Y"),
+        "Price Chg %": round(price_chg_pct, 2) if pd.notna(price_chg_pct) else np.nan,
+        "Prev Late Vol (2-3:40)": round(tot_prev_late_vol / 1000.0, 3),  # Scaled in K like reference
+        "Prev Late OI (2-3:40)": round(tot_prev_late_oi_chg / 1000.0, 3),
+        "Morning Vol Chg (9:15-2:00)": round(tot_morn_vol / 1000.0, 3),
+        "Morning OI Chg (9:15-2:00)": round(tot_morn_oi_chg / 1000.0, 3),
+        "Late Vol Chg (2:00-3:40)": round(tot_eve_vol / 1000.0, 3),
+        "Late OI Chg (2:00-3:40)": round(tot_eve_oi_chg / 1000.0, 3),
+    }
+
+def run_fyers_batch_scan(fyers, ref_df: pd.DataFrame, prev_dt: dt.date, active_dt: dt.date, mode: str) -> pd.DataFrame:
+    results = []
+    progress = st.progress(0, text="Fetching live intraday session data from Fyers API...")
+    rows = ref_df.to_dict("records")
+    total = len(rows)
+
+    # Batch in chunks of 8 to respect Fyers rate limits
+    batch_size = 8
+    for i in range(0, total, batch_size):
+        batch = rows[i:i + batch_size]
+        with ThreadPoolExecutor(max_workers=batch_size) as executor:
+            futures = [
+                executor.submit(
+                    fetch_single_symbol_intraday,
+                    fyers,
+                    r["TckrSymb"],
+                    r["Near_Expiry"],
+                    r.get("Next_Expiry", pd.NaT),
+                    prev_dt,
+                    active_dt,
+                    mode
+                )
+                for r in batch
+            ]
+            for fut in as_completed(futures):
+                results.append(fut.result())
+        progress.progress(min((i + batch_size) / total, 1.0), text=f"Scanned {min(i + batch_size, total)}/{total} F&O symbols...")
+        time.sleep(0.35)
+
+    progress.empty()
+    return pd.DataFrame(results)
+
+# ==========================================
+# STYLING HELPERS FOR DATAFRAMES
+# ==========================================
+def color_pos_neg(val):
+    if pd.isna(val) or not isinstance(val, (int, float)):
+        return ""
+    if val > 0:
+        return "color: #16a34a; font-weight: 600;"
+    elif val < 0:
+        return "color: #dc2626; font-weight: 600;"
+    return "color: #64748b;"
+
+# ==========================================
+# SIDEBAR: BHAVCOPY UPLOADER & FYERS AUTH
+# ==========================================
+with st.sidebar:
+    st.header("1. Upload Bhavcopy Files")
+    st.caption("Upload 20–25 days of F&O UDiFF Bhavcopy + CM Delivery files (`sec_bhavdata_full` CSV or `MTO` DAT).")
+    uploaded_files = st.file_uploader(
+        "Drop F&O + CM Files (.csv, .zip, .dat)",
+        type=["csv", "zip", "dat"],
+        accept_multiple_files=True
+    )
+
+    st.divider()
+    st.header("2. Fyers API Connection")
+    fyers_client_id = st.text_input("Fyers App ID (Client ID)", placeholder="XXXXXXXXXX-100")
+    fyers_access_token = st.text_input("Fyers Access Token", type="password", placeholder="eyJ0eXAiOiJKV1QiLC...")
+
+    with st.expander("Need to generate Access Token?"):
+        secret_key = st.text_input("Secret Key", type="password")
+        redirect_uri = st.text_input("Redirect URI", value="https://fyers.in")
+        if fyers_client_id and secret_key and redirect_uri:
+            session_model = fyersModel.SessionModel(
+                client_id=fyers_client_id,
+                secret_key=secret_key,
+                redirect_uri=redirect_uri,
+                response_type="code",
+                grant_type="authorization_code"
+            )
+            st.markdown(f"[1. Click here to Login & Copy Auth Code]({session_model.generate_authcode()})")
+            auth_code = st.text_input("2. Paste Auth Code here")
+            if st.button("Generate Token") and auth_code:
+                session_model.set_token(auth_code)
+                resp = session_model.generate_token()
+                if "access_token" in resp:
+                    st.success("Token Generated! Copy below:")
+                    st.code(resp["access_token"])
+                else:
+                    st.error(f"Error: {resp}")
+
+    st.divider()
+    st.header("3. Scanner Settings")
+    oi_mode = st.radio(
+        "Futures OI Calculation Mode",
+        ["Current Month Futures", "Combined (Near + Next Month)"],
+        index=0
+    )
+    min_oi_chg_filter = st.number_input("Min OI Chg Filter (in K)", value=0.5, step=0.5)
+    min_deliv_pct = st.slider("Min Delivery % (Delivery Scanner)", 20, 80, 45)
+
+# ==========================================
+# PROCESS FILES & INITIALIZE STATE
+# ==========================================
+if not uploaded_files:
+    st.info("👈 Upload your 20–25 days of **NSE F&O UDiFF Bhavcopy** and **CM Delivery** files in the sidebar to begin.")
+    st.stop()
+
+file_payloads = []
+for uf in uploaded_files:
+    b, name = read_uploaded_csv_or_zip(uf)
+    if b:
+        file_payloads.append((name, b))
+
+fo_df, cm_df = process_all_uploaded_files(file_payloads)
+
+if fo_df.empty:
+    st.error("No valid NSE F&O UDiFF Bhavcopy files detected. Ensure files contain `FinInstrmTp` and `TckrSymb`.")
+    st.stop()
+
+available_dates = sorted(fo_df["TradDt"].unique())
+latest_bhav_date = available_dates[-1]
+prev_bhav_date = available_dates[-2] if len(available_dates) >= 2 else latest_bhav_date
+
+# ==========================================
+# TOP NAVIGATION TABS & STATUS HEADER
+# ==========================================
+tab1, tab2, tab3 = st.tabs(["📊 Fut AI Summary", "📦 Delivery AI Summary", "🔍 Delivery Scanner"])
+
+col_left, col_mid, col_right = st.columns([3, 2, 1.5])
+with col_right:
+    data_source_mode = st.selectbox("Data Mode", ["Live (Fyers API)", "EOD Bhavcopy Replay"], label_visibility="collapsed")
+
+if data_source_mode == "Live (Fyers API)":
+    active_date = dt.date.today()
+    prev_ref_date = latest_bhav_date
+else:
+    active_date = latest_bhav_date
+    prev_ref_date = prev_bhav_date
+
+with col_left:
+    st.markdown(
+        f"**Active Date:** `{active_date.strftime('%d/%m/%Y')}` &nbsp;|&nbsp; "
+        f"**Previous Reference Date:** `{prev_ref_date.strftime('%d/%m/%Y')}` &nbsp;|&nbsp; "
+        f"**Loaded Days:** `{len(available_dates)} F&O` / `{cm_df['TradDt'].nunique() if not cm_df.empty else 0} CM`"
+    )
+
+with col_mid:
+    st.caption(f"OI Mode: **{oi_mode}**")
+
+# Reference snapshot from latest Bhavcopy for expiry dates & lot sizes
+latest_fo_snap = fo_df[(fo_df["TradDt"] == latest_bhav_date) & (fo_df["FinInstrmTp"] == "STF")].copy()
+
+# ==========================================
+# TAB 1: FUT AI SUMMARY (MORNING & EVENING SCANNERS)
+# ==========================================
+with tab1:
+    if data_source_mode == "Live (Fyers API)":
+        run_btn = st.button("🚀 Run Live Fyers Morning & Evening Scan", type="primary")
+        if run_btn:
+            if not fyers_client_id or not fyers_access_token:
+                st.warning("Please enter your **Fyers App ID** and **Access Token** in the sidebar.")
+            else:
+                fyers = fyersModel.FyersModel(client_id=fyers_client_id, token=fyers_access_token, is_async=False, log_path="")
+                scan_df = run_fyers_batch_scan(fyers, latest_fo_snap, prev_ref_date, active_date, oi_mode)
+                st.session_state["live_scan_df"] = scan_df
+
+        scan_df = st.session_state.get("live_scan_df", pd.DataFrame())
+    else:
+        # EOD Bhavcopy Replay Fallback (uses Bhavcopy EOD changes when market is closed)
+        oi_col = "Near_OI_Chg" if oi_mode == "Current Month Futures" else "Comb_OI_Chg"
+        vol_col = "Near_Vol" if oi_mode == "Current Month Futures" else "Comb_Vol"
+        prev_snap = fo_df[fo_df["TradDt"] == prev_ref_date][["TckrSymb", oi_col, vol_col]].rename(
+            columns={oi_col: "Prev_OI_Chg", vol_col: "Prev_Vol"}
+        )
+        replay = latest_fo_snap.merge(prev_snap, on="TckrSymb", how="left")
+        scan_df = pd.DataFrame({
+            "Symbol": replay["TckrSymb"],
+            "Date": active_date.strftime("%d/%m/%Y"),
+            "Price Chg %": replay["Price_Chg_Pct"].round(2),
+            "Prev Late Vol (2-3:40)": (replay["Prev_Vol"].fillna(0) / 1000.0).round(3),
+            "Prev Late OI (2-3:40)": (replay["Prev_OI_Chg"].fillna(0) / 1000.0).round(3),
+            "Morning Vol Chg (9:15-2:00)": (replay[vol_col] / 1000.0).round(3),
+            "Morning OI Chg (9:15-2:00)": (replay[oi_col] / 1000.0).round(3),
+            "Late Vol Chg (2:00-3:40)": (replay[vol_col] * 0.35 / 1000.0).round(3),
+            "Late OI Chg (2:00-3:40)": (replay[oi_col] * 0.35 / 1000.0).round(3),
+        })
+
+    if not scan_df.empty:
+        # --- MORNING SCANNER (9:15 - 2:00 SESSION) ---
+        morn_df = scan_df[scan_df["Morning OI Chg (9:15-2:00)"].abs() >= min_oi_chg_filter].copy()
+        morn_df = morn_df.sort_values(by="Morning OI Chg (9:15-2:00)", ascending=False)
+
+        morn_cols = [
+            "Symbol", "Date", "Price Chg %",
+            "Prev Late Vol (2-3:40)", "Prev Late OI (2-3:40)",
+            "Morning Vol Chg (9:15-2:00)", "Morning OI Chg (9:15-2:00)"
+        ]
+
+        st.markdown(f"""
+        <div class="section-card">
+            <span class="badge-count">{len(morn_df)} Stocks Found</span>
+            <h4 style="margin:0;">Morning Scanner (9:15 - 2:00 Session)</h4>
+        </div>
+        """, unsafe_allow_html=True)
+
+        st.dataframe(
+            morn_df[morn_cols].style
+            .map(color_pos_neg, subset=["Price Chg %", "Prev Late OI (2-3:40)", "Morning OI Chg (9:15-2:00)"])
+            .format({
+                "Price Chg %": "{:.2f}%",
+                "Prev Late Vol (2-3:40)": "{:,.3f}",
+                "Prev Late OI (2-3:40)": "{:,.3f}",
+                "Morning Vol Chg (9:15-2:00)": "{:,.3f}",
+                "Morning OI Chg (9:15-2:00)": "{:,.3f}",
+            }),
+            use_container_width=True,
+            hide_index=True,
+            height=380
+        )
+
+        # --- EVENING SCANNER (2:00 - 3:40 SESSION) ---
+        eve_df = scan_df[scan_df["Late OI Chg (2:00-3:40)"].abs() >= min_oi_chg_filter].copy()
+        eve_df = eve_df.sort_values(by="Late OI Chg (2:00-3:40)", ascending=False)
+
+        eve_cols = [
+            "Symbol", "Date", "Price Chg %",
+            "Morning OI Chg (9:15-2:00)", "Late OI Chg (2:00-3:40)",
+            "Morning Vol Chg (9:15-2:00)", "Late Vol Chg (2:00-3:40)"
+        ]
+
+        st.markdown(f"""
+        <div class="section-card" style="margin-top: 20px;">
+            <span class="badge-count">{len(eve_df)} Stocks Found</span>
+            <h4 style="margin:0;">Evening Scanner (2:00 - 3:40 Session)</h4>
+        </div>
+        """, unsafe_allow_html=True)
+
+        st.dataframe(
+            eve_df[eve_cols].style
+            .map(color_pos_neg, subset=["Price Chg %", "Morning OI Chg (9:15-2:00)", "Late OI Chg (2:00-3:40)"])
+            .format({
+                "Price Chg %": "{:.2f}%",
+                "Morning OI Chg (9:15-2:00)": "{:,.3f}",
+                "Late OI Chg (2:00-3:40)": "{:,.3f}",
+                "Morning Vol Chg (9:15-2:00)": "{:,.3f}",
+                "Late Vol Chg (2:00-3:40)": "{:,.3f}",
+            }),
+            use_container_width=True,
+            hide_index=True,
+            height=350
+        )
+    else:
+        st.info("Click **Run Live Fyers Morning & Evening Scan** above to fetch intraday `9:15–2:00` and `2:00–3:40` data.")
+
+# ==========================================
+# HELPER: MERGE 20-25 DAY F&O + CM DELIVERY BASELINE
+# ==========================================
+def build_delivery_analytics(fo_data: pd.DataFrame, cm_data: pd.DataFrame, mode: str) -> pd.DataFrame:
+    if cm_data.empty:
+        return pd.DataFrame()
+
+    oi_col = "Near_OI_Chg" if mode == "Current Month Futures" else "Comb_OI_Chg"
+    tot_oi_col = "Near_OI" if mode == "Current Month Futures" else "Comb_OI"
+
+    fo_stf = fo_data[fo_data["FinInstrmTp"] == "STF"].copy()
+    merged = fo_stf.merge(cm_data, on=["TradDt", "TckrSymb"], how="inner")
+    if merged.empty:
+        return pd.DataFrame()
+
+    merged = merged.sort_values(["TckrSymb", "TradDt"])
+
+    # Rolling 20-day averages per stock
+    merged["Avg_20D_Deliv_Qty"] = merged.groupby("TckrSymb")["Deliv_Qty"].transform(lambda s: s.rolling(20, min_periods=1).mean())
+    merged["Avg_20D_Deliv_Pct"] = merged.groupby("TckrSymb")["Deliv_Pct"].transform(lambda s: s.rolling(20, min_periods=1).mean())
+    merged["Deliv_Spike_X"] = np.where(merged["Avg_20D_Deliv_Qty"] > 0, merged["Deliv_Qty"] / merged["Avg_20D_Deliv_Qty"], 1.0)
+    merged["OI_Chg_Pct"] = np.where((merged[tot_oi_col] - merged[oi_col]) > 0, (merged[oi_col] / (merged[tot_oi_col] - merged[oi_col])) * 100.0, 0.0)
+
+    # AI Setup Classification
+    def classify_setup(row):
+        p = row["Price_Chg_Pct"]
+        oi = row[oi_col]
+        dspk = row["Deliv_Spike_X"]
+        if p > 0.5 and oi > 0 and dspk >= 1.3:
+            return "Strong Long + Cash Accumulation"
+        elif p > 0.5 and oi > 0:
+            return "Long Buildup"
+        elif p > 0.5 and oi < 0:
+            return "Short Covering"
+        elif p < -0.5 and oi > 0 and dspk >= 1.3:
+            return "Heavy Short + Cash Distribution"
+        elif p < -0.5 and oi > 0:
+            return "Short Buildup"
+        elif p < -0.5 and oi < 0:
+            return "Long Unwinding"
+        return "Neutral / Consolidation"
+
+    merged["AI_Signal"] = merged.apply(classify_setup, axis=1)
+
+    # Composite AI Score (0-100)
+    merged["AI_Score"] = (
+        merged["Deliv_Spike_X"].clip(0, 4) * 15
+        + (merged["Deliv_Pct"] / 100.0) * 25
+        + merged["OI_Chg_Pct"].abs().clip(0, 15) * 1.5
+    ).round(1)
+
+    latest_dt = merged["TradDt"].max()
+    return merged[merged["TradDt"] == latest_dt].copy()
+
+# ==========================================
+# TAB 2: DELIVERY AI SUMMARY
+# ==========================================
+with tab2:
+    if cm_df.empty:
+        st.warning("Upload **CM Delivery files** (`sec_bhavdata_full_*.csv` or `MTO_*.DAT`) alongside F&O Bhavcopy files to unlock Delivery AI Summary.")
+    else:
+        deliv_summary = build_delivery_analytics(fo_df, cm_df, oi_mode)
+        if deliv_summary.empty:
+            st.warning("No overlapping dates found between your F&O Bhavcopy files and CM Delivery files.")
+        else:
+            oi_col = "Near_OI_Chg" if oi_mode == "Current Month Futures" else "Comb_OI_Chg"
+            top_ai = deliv_summary.sort_values(by="AI_Score", ascending=False).head(30)
+
+            disp_cols = [
+                "TckrSymb", "TradDt", "AI_Signal", "AI_Score",
+                "Price_Chg_Pct", "OI_Chg_Pct", oi_col,
+                "Deliv_Pct", "Avg_20D_Deliv_Pct", "Deliv_Spike_X"
+            ]
+            rename_map = {
+                "TckrSymb": "Symbol",
+                "TradDt": "Date",
+                "AI_Signal": "AI Institutional Setup",
+                "AI_Score": "AI Score",
+                "Price_Chg_Pct": "Price Chg %",
+                "OI_Chg_Pct": "Fut OI Chg %",
+                oi_col: "Fut OI Chg",
+                "Deliv_Pct": "Deliv %",
+                "Avg_20D_Deliv_Pct": "20D Avg Deliv %",
+                "Deliv_Spike_X": "Deliv Vol Spike (x)"
+            }
+            out_df = top_ai[disp_cols].rename(columns=rename_map)
+
+            st.markdown(f"""
+            <div class="section-card">
+                <span class="badge-count">{len(out_df)} High-Conviction Stocks</span>
+                <h4 style="margin:0;">Delivery + Futures AI Institutional Summary</h4>
+            </div>
+            """, unsafe_allow_html=True)
+
+            st.dataframe(
+                out_df.style
+                .map(color_pos_neg, subset=["Price Chg %", "Fut OI Chg %", "Fut OI Chg"])
+                .format({
+                    "AI Score": "{:.1f}",
+                    "Price Chg %": "{:.2f}%",
+                    "Fut OI Chg %": "{:.2f}%",
+                    "Fut OI Chg": "{:,.0f}",
+                    "Deliv %": "{:.2f}%",
+                    "20D Avg Deliv %": "{:.2f}%",
+                    "Deliv Vol Spike (x)": "{:.2f}x",
+                }),
+                use_container_width=True,
+                hide_index=True,
+                height=500
+            )
+
+# ==========================================
+# TAB 3: DELIVERY SCANNER (CUSTOM FILTERS)
+# ==========================================
+with tab3:
+    if cm_df.empty:
+        st.warning("Upload **CM Delivery files** (`sec_bhavdata_full_*.csv` or `MTO_*.DAT`) to use the Delivery Scanner.")
+    else:
+        deliv_all = build_delivery_analytics(fo_df, cm_df, oi_mode)
+        if not deliv_all.empty:
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                min_spike = st.slider("Min Delivery Volume Spike vs 20D Avg (x)", 1.0, 5.0, 1.5, 0.1)
+            with c2:
+                setup_filter = st.multiselect(
+                    "Filter by AI Setup",
+                    options=deliv_all["AI_Signal"].unique().tolist(),
+                    default=deliv_all["AI_Signal"].unique().tolist()
+                )
+            with c3:
+                sort_col = st.selectbox("Sort By", ["Deliv Vol Spike (x)", "Deliv %", "Price Chg %", "Fut OI Chg %"])
+
+            filtered = deliv_all[
+                (deliv_all["Deliv_Pct"] >= min_deliv_pct) &
+                (deliv_all["Deliv_Spike_X"] >= min_spike) &
+                (deliv_all["AI_Signal"].isin(setup_filter))
+            ].copy()
+
+            oi_col = "Near_OI_Chg" if oi_mode == "Current Month Futures" else "Comb_OI_Chg"
+            scanner_table = filtered[[
+                "TckrSymb", "TradDt", "Price_Chg_Pct", "Deliv_Qty", "Avg_20D_Deliv_Qty",
+                "Deliv_Spike_X", "Deliv_Pct", "Avg_20D_Deliv_Pct", "OI_Chg_Pct", "AI_Signal"
+            ]].rename(columns={
+                "TckrSymb": "Symbol",
+                "TradDt": "Date",
+                "Price_Chg_Pct": "Price Chg %",
+                "Deliv_Qty": "Deliverable Qty",
+                "Avg_20D_Deliv_Qty": "20D Avg Deliv Qty",
+                "Deliv_Spike_X": "Deliv Vol Spike (x)",
+                "Deliv_Pct": "Deliv %",
+                "Avg_20D_Deliv_Pct": "20D Avg Deliv %",
+                "OI_Chg_Pct": "Fut OI Chg %",
+                "AI_Signal": "Setup"
+            }).sort_values(by=sort_col, ascending=False)
+
+            st.markdown(f"""
+            <div class="section-card">
+                <span class="badge-count">{len(scanner_table)} Stocks Matched</span>
+                <h4 style="margin:0;">20-Day Delivery & Futures Breakout Scanner</h4>
+            </div>
+            """, unsafe_allow_html=True)
+
+            st.dataframe(
+                scanner_table.style
+                .map(color_pos_neg, subset=["Price Chg %", "Fut OI Chg %"])
+                .format({
+                    "Price Chg %": "{:.2f}%",
+                    "Deliverable Qty": "{:,.0f}",
+                    "20D Avg Deliv Qty": "{:,.0f}",
+                    "Deliv Vol Spike (x)": "{:.2f}x",
+                    "Deliv %": "{:.2f}%",
+                    "20D Avg Deliv %": "{:.2f}%",
+                    "Fut OI Chg %": "{:.2f}%",
+                }),
+                use_container_width=True,
+                hide_index=True,
+                height=500
+            )
