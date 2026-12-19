@@ -582,6 +582,13 @@ with st.sidebar:
     morn_top_n = st.number_input("Morning Scanner Max Stocks", value=30, step=5)
     min_eve_oi_lots = st.number_input("Min Evening Late OI Chg (Lots)", value=1300, step=100)
     min_deliv_pct = st.slider("Min Delivery % (Delivery Scanner)", 20, 80, 45)
+    
+    st.divider()
+    st.header("4. Stop-Loss & Target %")
+    intra_sl_pct = st.number_input("Intraday SL % (Tab 1)", value=1.0, step=0.25, format="%.2f")
+    intra_tgt_pct = st.number_input("Intraday Target % (Tab 1)", value=2.0, step=0.5, format="%.2f")
+    swing_sl_pct = st.number_input("Swing SL % (Tabs 2 & 3)", value=2.5, step=0.5, format="%.2f")
+    swing_tgt_pct = st.number_input("Swing Target % (Tabs 2 & 3)", value=5.0, step=0.5, format="%.2f")
 
 # ==========================================
 # TOP BANNER & FILE PROCESSING
@@ -697,6 +704,22 @@ def render_watchlist_buttons(symbols_series, prefix: str, date_obj: dt.date):
             use_container_width=True,
             key=f"fy_btn_{prefix}_{date_obj}"
         )
+
+def attach_sl_target(df: pd.DataFrame, price_col: str, setup_col: str, sl_pct: float, tgt_pct: float) -> pd.DataFrame:
+    out = df.copy()
+    is_short = out[setup_col].astype(str).str.contains("Short Buildup|Distribution|Unwinding", case=False, na=False)
+    ref_p = pd.to_numeric(out[price_col], errors="coerce")
+
+    out["Stop Loss"] = np.where(
+        ref_p.isna(), np.nan,
+        np.where(is_short, ref_p * (1 + sl_pct / 100.0), ref_p * (1 - sl_pct / 100.0))
+    ).round(2)
+
+    out["Target"] = np.where(
+        ref_p.isna(), np.nan,
+        np.where(is_short, ref_p * (1 - tgt_pct / 100.0), ref_p * (1 + tgt_pct / 100.0))
+    ).round(2)
+    return out
        
 # ==========================================
 # TAB NAVIGATION
