@@ -70,6 +70,7 @@ def is_live_market_session(target_dt: dt.date) -> bool:
     return dt.time(9, 15) <= now_ist.time() < dt.time(15, 30)
 
 @st.cache_data(ttl=86400, show_spinner=False)
+@st.cache_data(ttl=86400, show_spinner=False)
 def fetch_fyers_lot_sizes() -> dict:
     try:
         url = "https://fyers.in"
@@ -319,6 +320,28 @@ def compute_ema_supertrend_status(cdf: pd.DataFrame) -> str:
         return "🔴 Bearish (Below ST & 200EMA)"
     return "🟡 Mixed / Pullback"
 
+def fetch_dual_tf_trend(fyers, f_sym: str, active_dt: dt.date, trend_15m: str) -> str:
+    """Combines 15-min ST+200EMA with 5-min ST+200EMA on the active session."""
+    if "Bullish" not in trend_15m and "Bearish" not in trend_15m:
+        return trend_15m
+    try:
+        r_from = (active_dt - dt.timedelta(days=5)).strftime("%Y-%m-%d")
+        r_to = active_dt.strftime("%Y-%m-%d")
+        res5 = fyers.history(data={
+            "symbol": f_sym, "resolution": "5", "date_format": "1",
+            "range_from": r_from, "range_to": r_to, "cont_flag": "1"
+        })
+        if res5.get("s") == "ok" and res5.get("candles"):
+            c5 = pd.DataFrame(res5["candles"], columns=["ts", "open", "high", "low", "close", "volume"])
+            t5 = compute_ema_supertrend_status(c5)
+            if "Bullish" in trend_15m and "Bullish" in t5:
+                return "🟢 5m+15m Bullish (ST+200EMA)"
+            elif "Bearish" in trend_15m and "Bearish" in t5:
+                return "🔴 5m+15m Bearish (ST+200EMA)"
+    except Exception:
+        pass
+    return trend_15m
+
 def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: dt.date, lot_size: float, prev_dt: dt.date, active_dt: dt.date, mode: str):
     symbols_to_fetch = [build_fyers_fut_symbol(sym, near_exp)]
     if mode == "Combined (Near + Next Month)" and pd.notna(next_exp):
@@ -386,6 +409,7 @@ def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: d
                 if not act_day_df.empty:
                     day_end_close = act_day_df["close"].iloc[-1]
                 trend_status = compute_ema_supertrend_status(cdf[cdf["date"] <= active_dt])
+                trend_status = fetch_dual_tf_trend(fyers, f_sym, active_dt, trend_status)
         except Exception:
             continue
 
@@ -644,6 +668,35 @@ live_ltp_col_label = "Live Price (LTP)"
 prev_bhav_close_map = fo_df[(fo_df["TradDt"] == prev_ref_date) & (fo_df["FinInstrmTp"] == "STF")].set_index("TckrSymb")["Near_Close"].to_dict()
 act_bhav_close_map = fo_df[(fo_df["TradDt"] == active_date) & (fo_df["FinInstrmTp"] == "STF")].set_index("TckrSymb")["Near_Close"].to_dict()
 
+def render_watchlist_buttons(symbols_series, prefix: str, date_obj: dt.date):
+    syms = symbols_series.dropna().unique().tolist()
+    if not syms:
+        return
+    c1, c2 = st.columns(2)
+    with c1:
+        txt_data = ",".join([f"NSE:{s}-EQ" for s in syms])
+        st.download_button(
+            label=f"📥 TradingView Watchlist (.txt) [{len(syms)}]",
+            data=txt_data,
+            file_name=f"tv_{prefix}_{date_obj.strftime('%Y%m%d')}.txt",
+            mime="text/plain",
+            use_container_width=True,
+            key=f"tv_btn_{prefix}_{date_obj}"
+        )
+    with c2:
+        json_data = json.dumps({
+            "name": f"{prefix.upper()}_{date_obj.strftime('%d_%b')}",
+            "symbols": [f"NSE:{s}-EQ" for s in syms]
+        }, indent=2)
+        st.download_button(
+            label=f"📥 Fyers Watchlist (.json) [{len(syms)}]",
+            data=json_data,
+            file_name=f"fyers_{prefix}_{date_obj.strftime('%Y%m%d')}.json",
+            mime="application/json",
+            use_container_width=True,
+            key=f"fy_btn_{prefix}_{date_obj}"
+        )
+       
 # ==========================================
 # TAB NAVIGATION
 # ==========================================
@@ -1011,6 +1064,7 @@ with tab2:
                 hide_index=True,
                 height=500
             )
+            render_watchlist_buttons(out_df["Symbol"], "delivery_ai", active_date)  # <-- ADD HERE (12 spaces)
 
 # ==========================================
 # TAB 3: DELIVERY SCANNER (CUSTOM FILTERS)
@@ -1082,3 +1136,4 @@ with tab3:
                 hide_index=True,
                 height=500
             )
+            render_watchlist_buttons(scanner_table["Symbol"], "delivery_scan", active_date)  # <-- ADD HERE (12 spaces)
