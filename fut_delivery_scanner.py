@@ -672,7 +672,9 @@ if auto_skip_expired:
 prev_eod_col_label = f"EOD Price ({prev_ref_date.strftime('%d/%m/%Y')})"
 act_eod_col_label = f"EOD Price ({active_date.strftime('%d/%m/%Y')})"
 live_ltp_col_label = "Live Price (LTP)"
-
+ref_price_col = live_ltp_col_label if (live_ltp_col_label in scan_df.columns and scan_df[live_ltp_col_label].notna().any()) else prev_eod_col_label
+sniper_df = attach_sl_target(sniper_df, ref_price_col, "Intraday Setup", intra_sl_pct, intra_tgt_pct)
+# Add "Stop Loss", "Target" to sniper_cols, morn_cols, and eve_cols, and format as "{:,.2f}"
 prev_bhav_close_map = fo_df[(fo_df["TradDt"] == prev_ref_date) & (fo_df["FinInstrmTp"] == "STF")].set_index("TckrSymb")["Near_Close"].to_dict()
 act_bhav_close_map = fo_df[(fo_df["TradDt"] == active_date) & (fo_df["FinInstrmTp"] == "STF")].set_index("TckrSymb")["Near_Close"].to_dict()
 
@@ -1046,7 +1048,7 @@ with tab2:
             top_ai = deliv_summary.sort_values(by="AI_Score", ascending=False).head(30)
 
             disp_cols = [
-                "TckrSymb", "TradDt", "AI_Signal", "AI_Score", "Surge_Days",
+                "TckrSymb", "TradDt", "AI_Signal", "AI_Score", "Near_Close", "Surge_Days",
                 "Price_Chg_Pct", "OI_Chg_Pct", oi_col,
                 "Deliv_Pct", "Avg_20D_Deliv_Pct", "Deliv_Spike_X"
             ]
@@ -1055,6 +1057,7 @@ with tab2:
                 "TradDt": "Date",
                 "AI_Signal": "AI Institutional Setup",
                 "AI_Score": "AI Score",
+                "Near_Close": "EOD Close",
                 "Surge_Days": "Surge Streak (Days)",
                 "Price_Chg_Pct": "Price Chg %",
                 "OI_Chg_Pct": "Fut OI Chg %",
@@ -1064,6 +1067,14 @@ with tab2:
                 "Deliv_Spike_X": "Deliv Vol Spike (x)"
             }
             out_df = top_ai[disp_cols].rename(columns=rename_map)
+            out_df = attach_sl_target(out_df, "EOD Close", "AI Institutional Setup", swing_sl_pct, swing_tgt_pct)
+
+            ordered_tab2_cols = [
+                "Symbol", "Date", "AI Institutional Setup", "AI Score",
+                "EOD Close", "Stop Loss", "Target", "Surge Streak (Days)",
+                "Price Chg %", "Fut OI Chg %", "Fut OI Chg",
+                "Deliv %", "20D Avg Deliv %", "Deliv Vol Spike (x)"
+            ]
 
             st.markdown(f"""
             <div class="section-card">
@@ -1073,10 +1084,13 @@ with tab2:
             """, unsafe_allow_html=True)
 
             st.dataframe(
-                out_df.style
+                out_df[ordered_tab2_cols].style
                 .map(color_pos_neg, subset=["Price Chg %", "Fut OI Chg %", "Fut OI Chg"])
                 .format({
                     "AI Score": "{:.1f}",
+                    "EOD Close": "{:,.2f}",
+                    "Stop Loss": "{:,.2f}",
+                    "Target": "{:,.2f}",
                     "Price Chg %": "{:.2f}%",
                     "Fut OI Chg %": "{:.2f}%",
                     "Fut OI Chg": "{:,.0f}",
@@ -1161,11 +1175,12 @@ with tab3:
             ].copy()
 
             scanner_table = filtered[[
-                "TckrSymb", "TradDt", "Price_Chg_Pct", "Surge_Days", "Deliv_Qty", "Avg_20D_Deliv_Qty",
+                "TckrSymb", "TradDt", "Near_Close", "Price_Chg_Pct", "Surge_Days", "Deliv_Qty", "Avg_20D_Deliv_Qty",
                 "Deliv_Spike_X", "Deliv_Pct", "Avg_20D_Deliv_Pct", "OI_Chg_Pct", "AI_Signal"
             ]].rename(columns={
                 "TckrSymb": "Symbol",
                 "TradDt": "Date",
+                "Near_Close": "EOD Close",
                 "Price_Chg_Pct": "Price Chg %",
                 "Surge_Days": "Surge Streak (Days)",
                 "Deliv_Qty": "Deliverable Qty",
@@ -1177,6 +1192,14 @@ with tab3:
                 "AI_Signal": "Setup"
             }).sort_values(by=sort_col, ascending=False)
 
+            scanner_table = attach_sl_target(scanner_table, "EOD Close", "Setup", swing_sl_pct, swing_tgt_pct)
+
+            ordered_tab3_cols = [
+                "Symbol", "Date", "Setup", "EOD Close", "Stop Loss", "Target",
+                "Price Chg %", "Surge Streak (Days)", "Deliverable Qty", "20D Avg Deliv Qty",
+                "Deliv Vol Spike (x)", "Deliv %", "20D Avg Deliv %", "Fut OI Chg %"
+            ]
+
             st.markdown(f"""
             <div class="section-card">
                 <span class="badge-count">{len(scanner_table)} Stocks Matched</span>
@@ -1185,9 +1208,12 @@ with tab3:
             """, unsafe_allow_html=True)
 
             st.dataframe(
-                scanner_table.style
+                scanner_table[ordered_tab3_cols].style
                 .map(color_pos_neg, subset=["Price Chg %", "Fut OI Chg %"])
                 .format({
+                    "EOD Close": "{:,.2f}",
+                    "Stop Loss": "{:,.2f}",
+                    "Target": "{:,.2f}",
                     "Price Chg %": "{:.2f}%",
                     "Deliverable Qty": "{:,.0f}",
                     "20D Avg Deliv Qty": "{:,.0f}",
