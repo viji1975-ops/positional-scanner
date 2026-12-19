@@ -5,6 +5,7 @@ import zipfile
 import io
 import re
 import time
+import urllib.parse
 import datetime as dt
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from fyers_apiv3 import fyersModel
@@ -22,17 +23,6 @@ st.set_page_config(
 st.markdown("""
 <style>
     .block-container { padding-top: 1.2rem; padding-bottom: 2rem; }
-    .status-bar {
-        background-color: #f8fafc;
-        border: 1px solid #e2e8f0;
-        border-radius: 8px;
-        padding: 10px 16px;
-        margin-bottom: 16px;
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        font-size: 14px;
-    }
     .section-card {
         background-color: #ffffff;
         border: 1px solid #e2e8f0;
@@ -55,10 +45,15 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ==========================================
+# SESSION STATE INITIALIZATION
+# ==========================================
+if "fyers_jwt_token" not in st.session_state:
+    st.session_state["fyers_jwt_token"] = ""
+
+# ==========================================
 # FILE PARSERS (F&O UDiFF + CM DELIVERY)
 # ==========================================
 def extract_date_from_filename(filename: str):
-    # Matches YYYYMMDD or DDMMYYYY
     m_ymd = re.search(r'(20\d{2})(\d{2})(\d{2})', filename)
     if m_ymd:
         return pd.to_datetime(f"{m_ymd.group(1)}-{m_ymd.group(2)}-{m_ymd.group(3)}").date()
@@ -83,11 +78,9 @@ def parse_fo_udiff(raw_bytes: bytes, filename: str) -> pd.DataFrame:
     df = pd.read_csv(io.BytesIO(raw_bytes), low_memory=False)
     df.columns = [c.strip() for c in df.columns]
 
-    # Check if UDiFF F&O format
     if "FinInstrmTp" not in df.columns or "TckrSymb" not in df.columns:
         return pd.DataFrame()
 
-    # Keep Stock Futures (STF) and Index Futures (IDF)
     fut = df[df["FinInstrmTp"].isin(["STF", "IDF"])].copy()
     if fut.empty:
         return pd.DataFrame()
@@ -100,11 +93,9 @@ def parse_fo_udiff(raw_bytes: bytes, filename: str) -> pd.DataFrame:
         if col in fut.columns:
             fut[col] = pd.to_numeric(fut[col], errors="coerce").fillna(0.0)
 
-    # Sort by Expiry per Symbol & Date to identify Near (Current) and Next Month
     fut = fut.sort_values(["TradDt", "TckrSymb", "XpryDt"])
     fut["ExpRank"] = fut.groupby(["TradDt", "TckrSymb"]).cumcount() + 1
 
-    # Near Month (Rank 1)
     near = fut[fut["ExpRank"] == 1].copy()
     near["Price_Chg_Pct"] = np.where(
         near["PrvsClsgPric"] > 0,
@@ -123,14 +114,12 @@ def parse_fo_udiff(raw_bytes: bytes, filename: str) -> pd.DataFrame:
         "NewBrdLotSz": "Lot_Size"
     })
 
-    # Combined Near + Next Month (Rank 1 & 2)
     comb = fut[fut["ExpRank"].isin([1, 2])].groupby(["TradDt", "TckrSymb"], as_index=False).agg(
         Comb_OI=("OpnIntrst", "sum"),
         Comb_OI_Chg=("ChngInOpnIntrst", "sum"),
         Comb_Vol=("TtlTradgVol", "sum")
     )
 
-    # Capture Next Expiry symbol date for live Fyers symbol mapping
     nxt = fut[fut["ExpRank"] == 2][["TradDt", "TckrSymb", "XpryDt"]].rename(columns={"XpryDt": "Next_Expiry"})
 
     merged = near_clean.merge(comb, on=["TradDt", "TckrSymb"], how="left").merge(nxt, on=["TradDt", "TckrSymb"], how="left")
@@ -226,11 +215,17 @@ def build_fyers_fut_symbol(symbol: str, expiry_date: dt.date) -> str:
     mmm = MONTH_MAP[expiry_date.month]
     return f"NSE:{symbol}{yy}{mmm}FUT"
 
+def extract_auth_code(raw_input: str) -> str:
+    """Allows pasting either the raw auth_code OR the entire redirected URL."""
+    val = raw_input.strip()
+    if "auth_code=" in val:
+        parsed = urllib.parse.urlparse(val)
+        qs = urllib.parse.parse_qs(parsed.query)
+        if "auth_code" in qs:
+            return qs["auth_code"][0]
+    return val
+
 def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: dt.date, prev_dt: dt.date, active_dt: dt.date, mode: str):
-    """
-    Fetches 15-min intraday candles with OI (oi_flag=1) for prev_dt and active_dt.
-    Splits into Morning (09:15 to 14:00) and Late/Evening (14:00 to 15:40).
-    """
     symbols_to_fetch = [build_fyers_fut_symbol(sym, near_exp)]
     if mode == "Combined (Near + Next Month)" and pd.notna(next_exp):
         symbols_to_fetch.append(build_fyers_fut_symbol(sym, next_exp))
@@ -265,7 +260,6 @@ def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: d
                 continue
 
             cols = ["ts", "open", "high", "low", "close", "volume", "oi"]
-            # Handle cases where Fyers returns 6 cols if oi_flag isn't populated
             sample_len = len(res["candles"][0])
             cdf = pd.DataFrame(res["candles"], columns=cols[:sample_len])
             if "oi" not in cdf.columns:
@@ -277,7 +271,6 @@ def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: d
             cdf = cdf.sort_values("dt_ist").reset_index(drop=True)
             cdf["oi_chg"] = cdf["oi"].diff().fillna(0.0)
 
-            # Capture Near-Month price change
             if f_sym == symbols_to_fetch[0]:
                 prev_day_df = cdf[cdf["date"] == prev_dt]
                 act_day_df = cdf[cdf["date"] == active_dt]
@@ -286,17 +279,14 @@ def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: d
                 if not act_day_df.empty:
                     latest_close = act_day_df["close"].iloc[-1]
 
-            # 1. Prev Late Session (prev_dt, 14:00 to 15:40)
             p_late = cdf[(cdf["date"] == prev_dt) & (cdf["time"] >= dt.time(14, 0)) & (cdf["time"] <= dt.time(15, 40))]
             tot_prev_late_vol += p_late["volume"].sum()
             tot_prev_late_oi_chg += p_late["oi_chg"].sum()
 
-            # 2. Active Morning Session (active_dt, 09:15 to 13:59)
             a_morn = cdf[(cdf["date"] == active_dt) & (cdf["time"] >= dt.time(9, 15)) & (cdf["time"] < dt.time(14, 0))]
             tot_morn_vol += a_morn["volume"].sum()
             tot_morn_oi_chg += a_morn["oi_chg"].sum()
 
-            # 3. Active Evening Session (active_dt, 14:00 to 15:40)
             a_eve = cdf[(cdf["date"] == active_dt) & (cdf["time"] >= dt.time(14, 0)) & (cdf["time"] <= dt.time(15, 40))]
             tot_eve_vol += a_eve["volume"].sum()
             tot_eve_oi_chg += a_eve["oi_chg"].sum()
@@ -310,7 +300,7 @@ def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: d
         "Symbol": sym,
         "Date": active_dt.strftime("%d/%m/%Y"),
         "Price Chg %": round(price_chg_pct, 2) if pd.notna(price_chg_pct) else np.nan,
-        "Prev Late Vol (2-3:40)": round(tot_prev_late_vol / 1000.0, 3),  # Scaled in K like reference
+        "Prev Late Vol (2-3:40)": round(tot_prev_late_vol / 1000.0, 3),
         "Prev Late OI (2-3:40)": round(tot_prev_late_oi_chg / 1000.0, 3),
         "Morning Vol Chg (9:15-2:00)": round(tot_morn_vol / 1000.0, 3),
         "Morning OI Chg (9:15-2:00)": round(tot_morn_oi_chg / 1000.0, 3),
@@ -324,7 +314,6 @@ def run_fyers_batch_scan(fyers, ref_df: pd.DataFrame, prev_dt: dt.date, active_d
     rows = ref_df.to_dict("records")
     total = len(rows)
 
-    # Batch in chunks of 8 to respect Fyers rate limits
     batch_size = 8
     for i in range(0, total, batch_size):
         batch = rows[i:i + batch_size]
@@ -350,9 +339,6 @@ def run_fyers_batch_scan(fyers, ref_df: pd.DataFrame, prev_dt: dt.date, active_d
     progress.empty()
     return pd.DataFrame(results)
 
-# ==========================================
-# STYLING HELPERS FOR DATAFRAMES
-# ==========================================
 def color_pos_neg(val):
     if pd.isna(val) or not isinstance(val, (int, float)):
         return ""
@@ -363,43 +349,70 @@ def color_pos_neg(val):
     return "color: #64748b;"
 
 # ==========================================
-# SIDEBAR: BHAVCOPY UPLOADER & FYERS AUTH
+# SIDEBAR: FYERS AUTH (MATCHING 1ST IMAGE) & UPLOADER
 # ==========================================
 with st.sidebar:
-    st.header("1. Upload Bhavcopy Files")
+    st.header("1. Fyers API Connection")
+
+    fyers_client_id = st.text_input(
+        "Fyers App ID (Client ID)",
+        placeholder="e.g. XC4XXXXM-100"
+    )
+
+    with st.expander("🔑 Generate Today's Fyers Access Token", expanded=True):
+        fyers_secret_id = st.text_input("Fyers Secret ID", type="password")
+        redirect_uri = st.text_input("Redirect URI", value="https://127.0.0.1")
+
+        if fyers_client_id and fyers_secret_id and redirect_uri:
+            try:
+                session_model = fyersModel.SessionModel(
+                    client_id=fyers_client_id.strip(),
+                    secret_key=fyers_secret_id.strip(),
+                    redirect_uri=redirect_uri.strip(),
+                    response_type="code",
+                    grant_type="authorization_code"
+                )
+                login_url = session_model.generate_authcode()
+                st.link_button("1. Login to Fyers & Get Auth Code", login_url, use_container_width=True)
+
+                pasted_auth = st.text_input(
+                    "2. Paste Redirect URL or Auth Code",
+                    placeholder="Paste full redirected URL or auth_code..."
+                )
+                if st.button("3. Generate & Apply Access Token", type="primary", use_container_width=True):
+                    clean_code = extract_auth_code(pasted_auth)
+                    if not clean_code:
+                        st.error("Please paste the redirected URL or auth code first.")
+                    else:
+                        session_model.set_token(clean_code)
+                        resp = session_model.generate_token()
+                        if resp.get("s") == "ok" and "access_token" in resp:
+                            st.session_state["fyers_jwt_token"] = resp["access_token"]
+                            st.success("Access Token generated and applied!")
+                        else:
+                            st.error(f"Token Error: {resp.get('message', resp)}")
+            except Exception as e:
+                st.error(f"Auth setup error: {e}")
+        else:
+            st.caption("Enter **App ID**, **Secret ID**, and **Redirect URI** to get the Fyers login link.")
+
+    fyers_access_token = st.text_input(
+        "Fyers Access Token (Daily JWT)",
+        value=st.session_state["fyers_jwt_token"],
+        type="password"
+    )
+    st.session_state["fyers_jwt_token"] = fyers_access_token
+
+    auto_skip_expired = st.checkbox("Auto-Skip Expired Contracts (Bhavcopy)", value=True)
+
+    st.divider()
+    st.header("2. Upload Bhavcopy Files")
     st.caption("Upload 20–25 days of F&O UDiFF Bhavcopy + CM Delivery files (`sec_bhavdata_full` CSV or `MTO` DAT).")
     uploaded_files = st.file_uploader(
         "Drop F&O + CM Files (.csv, .zip, .dat)",
         type=["csv", "zip", "dat"],
         accept_multiple_files=True
     )
-
-    st.divider()
-    st.header("2. Fyers API Connection")
-    fyers_client_id = st.text_input("Fyers App ID (Client ID)", placeholder="XXXXXXXXXX-100")
-    fyers_access_token = st.text_input("Fyers Access Token", type="password", placeholder="eyJ0eXAiOiJKV1QiLC...")
-
-    with st.expander("Need to generate Access Token?"):
-        secret_key = st.text_input("Secret Key", type="password")
-        redirect_uri = st.text_input("Redirect URI", value="https://fyers.in")
-        if fyers_client_id and secret_key and redirect_uri:
-            session_model = fyersModel.SessionModel(
-                client_id=fyers_client_id,
-                secret_key=secret_key,
-                redirect_uri=redirect_uri,
-                response_type="code",
-                grant_type="authorization_code"
-            )
-            st.markdown(f"[1. Click here to Login & Copy Auth Code]({session_model.generate_authcode()})")
-            auth_code = st.text_input("2. Paste Auth Code here")
-            if st.button("Generate Token") and auth_code:
-                session_model.set_token(auth_code)
-                resp = session_model.generate_token()
-                if "access_token" in resp:
-                    st.success("Token Generated! Copy below:")
-                    st.code(resp["access_token"])
-                else:
-                    st.error(f"Error: {resp}")
 
     st.divider()
     st.header("3. Scanner Settings")
@@ -415,7 +428,7 @@ with st.sidebar:
 # PROCESS FILES & INITIALIZE STATE
 # ==========================================
 if not uploaded_files:
-    st.info("👈 Upload your 20–25 days of **NSE F&O UDiFF Bhavcopy** and **CM Delivery** files in the sidebar to begin.")
+    st.info("👈 Complete your **Fyers API Connection** and upload your 20–25 days of **NSE F&O UDiFF Bhavcopy** & **CM Delivery** files in the sidebar to begin.")
     st.stop()
 
 file_payloads = []
@@ -462,6 +475,8 @@ with col_mid:
 
 # Reference snapshot from latest Bhavcopy for expiry dates & lot sizes
 latest_fo_snap = fo_df[(fo_df["TradDt"] == latest_bhav_date) & (fo_df["FinInstrmTp"] == "STF")].copy()
+if auto_skip_expired:
+    latest_fo_snap = latest_fo_snap[latest_fo_snap["Near_Expiry"] >= active_date].copy()
 
 # ==========================================
 # TAB 1: FUT AI SUMMARY (MORNING & EVENING SCANNERS)
@@ -471,15 +486,14 @@ with tab1:
         run_btn = st.button("🚀 Run Live Fyers Morning & Evening Scan", type="primary")
         if run_btn:
             if not fyers_client_id or not fyers_access_token:
-                st.warning("Please enter your **Fyers App ID** and **Access Token** in the sidebar.")
+                st.warning("Please enter your **Fyers App ID** and **Access Token (Daily JWT)** in the sidebar.")
             else:
-                fyers = fyersModel.FyersModel(client_id=fyers_client_id, token=fyers_access_token, is_async=False, log_path="")
+                fyers = fyersModel.FyersModel(client_id=fyers_client_id.strip(), token=fyers_access_token.strip(), is_async=False, log_path="")
                 scan_df = run_fyers_batch_scan(fyers, latest_fo_snap, prev_ref_date, active_date, oi_mode)
                 st.session_state["live_scan_df"] = scan_df
 
         scan_df = st.session_state.get("live_scan_df", pd.DataFrame())
     else:
-        # EOD Bhavcopy Replay Fallback (uses Bhavcopy EOD changes when market is closed)
         oi_col = "Near_OI_Chg" if oi_mode == "Current Month Futures" else "Comb_OI_Chg"
         vol_col = "Near_Vol" if oi_mode == "Current Month Futures" else "Comb_Vol"
         prev_snap = fo_df[fo_df["TradDt"] == prev_ref_date][["TckrSymb", oi_col, vol_col]].rename(
@@ -499,7 +513,6 @@ with tab1:
         })
 
     if not scan_df.empty:
-        # --- MORNING SCANNER (9:15 - 2:00 SESSION) ---
         morn_df = scan_df[scan_df["Morning OI Chg (9:15-2:00)"].abs() >= min_oi_chg_filter].copy()
         morn_df = morn_df.sort_values(by="Morning OI Chg (9:15-2:00)", ascending=False)
 
@@ -531,7 +544,6 @@ with tab1:
             height=380
         )
 
-        # --- EVENING SCANNER (2:00 - 3:40 SESSION) ---
         eve_df = scan_df[scan_df["Late OI Chg (2:00-3:40)"].abs() >= min_oi_chg_filter].copy()
         eve_df = eve_df.sort_values(by="Late OI Chg (2:00-3:40)", ascending=False)
 
@@ -582,13 +594,11 @@ def build_delivery_analytics(fo_data: pd.DataFrame, cm_data: pd.DataFrame, mode:
 
     merged = merged.sort_values(["TckrSymb", "TradDt"])
 
-    # Rolling 20-day averages per stock
     merged["Avg_20D_Deliv_Qty"] = merged.groupby("TckrSymb")["Deliv_Qty"].transform(lambda s: s.rolling(20, min_periods=1).mean())
     merged["Avg_20D_Deliv_Pct"] = merged.groupby("TckrSymb")["Deliv_Pct"].transform(lambda s: s.rolling(20, min_periods=1).mean())
     merged["Deliv_Spike_X"] = np.where(merged["Avg_20D_Deliv_Qty"] > 0, merged["Deliv_Qty"] / merged["Avg_20D_Deliv_Qty"], 1.0)
     merged["OI_Chg_Pct"] = np.where((merged[tot_oi_col] - merged[oi_col]) > 0, (merged[oi_col] / (merged[tot_oi_col] - merged[oi_col])) * 100.0, 0.0)
 
-    # AI Setup Classification
     def classify_setup(row):
         p = row["Price_Chg_Pct"]
         oi = row[oi_col]
@@ -609,7 +619,6 @@ def build_delivery_analytics(fo_data: pd.DataFrame, cm_data: pd.DataFrame, mode:
 
     merged["AI_Signal"] = merged.apply(classify_setup, axis=1)
 
-    # Composite AI Score (0-100)
     merged["AI_Score"] = (
         merged["Deliv_Spike_X"].clip(0, 4) * 15
         + (merged["Deliv_Pct"] / 100.0) * 25
@@ -703,7 +712,6 @@ with tab3:
                 (deliv_all["AI_Signal"].isin(setup_filter))
             ].copy()
 
-            oi_col = "Near_OI_Chg" if oi_mode == "Current Month Futures" else "Comb_OI_Chg"
             scanner_table = filtered[[
                 "TckrSymb", "TradDt", "Price_Chg_Pct", "Deliv_Qty", "Avg_20D_Deliv_Qty",
                 "Deliv_Spike_X", "Deliv_Pct", "Avg_20D_Deliv_Pct", "OI_Chg_Pct", "AI_Signal"
