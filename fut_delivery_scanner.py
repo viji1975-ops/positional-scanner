@@ -24,18 +24,19 @@ st.markdown("""
 <style>
     .block-container { padding-top: 1.2rem; padding-bottom: 2rem; }
     .section-card {
-        background-color: #ffffff;
-        border: 1px solid #e2e8f0;
+        background-color: #1e293b;
+        color: #f8fafc;
+        border: 1px solid #334155;
         border-radius: 10px;
-        padding: 16px;
-        margin-bottom: 20px;
-        box-shadow: 0 1px 3px rgba(0,0,0,0.04);
+        padding: 14px 18px;
+        margin-bottom: 12px;
+        box-shadow: 0 1px 3px rgba(0,0,0,0.2);
     }
     .badge-count {
-        background-color: #eff6ff;
-        color: #1d4ed8;
-        border: 1px solid #bfdbfe;
-        padding: 3px 10px;
+        background-color: #1d4ed8;
+        color: #ffffff;
+        border: 1px solid #3b82f6;
+        padding: 3px 12px;
         border-radius: 999px;
         font-size: 12px;
         font-weight: 600;
@@ -49,6 +50,16 @@ st.markdown("""
 # ==========================================
 if "fyers_jwt_token" not in st.session_state:
     st.session_state["fyers_jwt_token"] = ""
+
+# ==========================================
+# HELPER: LAST TRADING WEEKDAY (SKIPS SAT/SUN)
+# ==========================================
+def get_default_active_date(today_dt: dt.date) -> dt.date:
+    if today_dt.weekday() == 5:    # Saturday -> Friday
+        return today_dt - dt.timedelta(days=1)
+    elif today_dt.weekday() == 6:  # Sunday -> Friday
+        return today_dt - dt.timedelta(days=2)
+    return today_dt
 
 # ==========================================
 # FILE PARSERS (F&O UDiFF + CM DELIVERY)
@@ -78,7 +89,6 @@ def parse_fo_udiff(raw_bytes: bytes, filename: str) -> pd.DataFrame:
     df = pd.read_csv(io.BytesIO(raw_bytes), low_memory=False)
     df.columns = [c.strip() for c in df.columns]
 
-    # Map possible NSE UDiFF column aliases to standard names
     col_aliases = {
         "FinInstrmTp": ["FinInstrmTp", "INSTRUMENT"],
         "TckrSymb": ["TckrSymb", "SYMBOL"],
@@ -103,7 +113,6 @@ def parse_fo_udiff(raw_bytes: bytes, filename: str) -> pd.DataFrame:
     if "FinInstrmTp" not in df.columns or "TckrSymb" not in df.columns:
         return pd.DataFrame()
 
-    # Keep Stock Futures (STF/FUTSTK) and Index Futures (IDF/FUTIDX)
     fut = df[df["FinInstrmTp"].isin(["STF", "IDF", "FUTSTK", "FUTIDX"])].copy()
     if fut.empty:
         return pd.DataFrame()
@@ -242,7 +251,6 @@ def build_fyers_fut_symbol(symbol: str, expiry_date: dt.date) -> str:
     return f"NSE:{symbol}{yy}{mmm}FUT"
 
 def extract_auth_code(raw_input: str) -> str:
-    """Allows pasting either the raw auth_code OR the entire redirected URL."""
     val = raw_input.strip()
     if "auth_code=" in val:
         parsed = urllib.parse.urlparse(val)
@@ -256,7 +264,8 @@ def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: d
     if mode == "Combined (Near + Next Month)" and pd.notna(next_exp):
         symbols_to_fetch.append(build_fyers_fut_symbol(sym, next_exp))
 
-    range_from = (prev_dt - dt.timedelta(days=1)).strftime("%Y-%m-%d")
+    # Look back 4 calendar days from prev_dt to handle weekends/holidays cleanly
+    range_from = (prev_dt - dt.timedelta(days=4)).strftime("%Y-%m-%d")
     range_to = active_dt.strftime("%Y-%m-%d")
 
     tot_prev_late_vol = 0.0
@@ -336,7 +345,7 @@ def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: d
 
 def run_fyers_batch_scan(fyers, ref_df: pd.DataFrame, prev_dt: dt.date, active_dt: dt.date, mode: str) -> pd.DataFrame:
     results = []
-    progress = st.progress(0, text="Fetching live intraday session data from Fyers API...")
+    progress = st.progress(0, text=f"Fetching Fyers intraday data for {active_dt.strftime('%d/%m/%Y')} vs {prev_dt.strftime('%d/%m/%Y')}...")
     rows = ref_df.to_dict("records")
     total = len(rows)
 
@@ -369,13 +378,13 @@ def color_pos_neg(val):
     if pd.isna(val) or not isinstance(val, (int, float)):
         return ""
     if val > 0:
-        return "color: #16a34a; font-weight: 600;"
+        return "color: #22c55e; font-weight: 600;"
     elif val < 0:
-        return "color: #dc2626; font-weight: 600;"
-    return "color: #64748b;"
+        return "color: #ef4444; font-weight: 600;"
+    return "color: #94a3b8;"
 
 # ==========================================
-# SIDEBAR: FYERS AUTH (MATCHING 1ST IMAGE) & UPLOADER
+# SIDEBAR: FYERS AUTH & BHAVCOPY UPLOADER
 # ==========================================
 with st.sidebar:
     st.header("1. Fyers API Connection")
@@ -451,9 +460,10 @@ with st.sidebar:
     min_deliv_pct = st.slider("Min Delivery % (Delivery Scanner)", 20, 80, 45)
 
 # ==========================================
-# PROCESS FILES & INITIALIZE STATE
+# TOP BANNER & FILE PROCESSING
 # ==========================================
 st.markdown("## 📊 Fut & Delivery AI Scanner")
+
 if not uploaded_files:
     st.info("👈 Complete your **Fyers API Connection** and upload your 20–25 days of **NSE F&O UDiFF Bhavcopy** & **CM Delivery** files in the sidebar to begin.")
     st.stop()
@@ -472,48 +482,70 @@ if fo_df.empty:
 
 available_dates = sorted(fo_df["TradDt"].unique())
 latest_bhav_date = available_dates[-1]
-prev_bhav_date = available_dates[-2] if len(available_dates) >= 2 else latest_bhav_date
 
 # ==========================================
-# TOP NAVIGATION TABS & STATUS HEADER
+# TOP DATE PICKERS (SUPPORTS LIVE + HOLIDAY BACKTESTING)
 # ==========================================
-tab1, tab2, tab3 = st.tabs(["📊 Fut AI Summary", "📦 Delivery AI Summary", "🔍 Delivery Scanner"])
+d_col1, d_col2, d_col3, d_col4 = st.columns([1.4, 1.4, 1.6, 1.4])
 
-col_left, col_mid, col_right = st.columns([3, 2, 1.5])
-with col_right:
-    data_source_mode = st.selectbox("Data Mode", ["Live (Fyers API)", "EOD Bhavcopy Replay"], label_visibility="collapsed")
-
-if data_source_mode == "Live (Fyers API)":
-    active_date = dt.date.today()
-    prev_ref_date = latest_bhav_date
-else:
-    active_date = latest_bhav_date
-    prev_ref_date = prev_bhav_date
-
-with col_left:
-    st.markdown(
-        f"**Active Date:** `{active_date.strftime('%d/%m/%Y')}` &nbsp;|&nbsp; "
-        f"**Previous Reference Date:** `{prev_ref_date.strftime('%d/%m/%Y')}` &nbsp;|&nbsp; "
-        f"**Loaded Days:** `{len(available_dates)} F&O` / `{cm_df['TradDt'].nunique() if not cm_df.empty else 0} CM`"
+with d_col1:
+    default_act = get_default_active_date(dt.date.today())
+    active_date = st.date_input(
+        "Active Date (Live / Backtest Day)",
+        value=default_act,
+        help="Pick today for live market, or pick any past trading day (e.g. 18/12/2026) to backtest on holidays."
     )
 
-with col_mid:
-    st.caption(f"OI Mode: **{oi_mode}**")
+# Automatically find the closest uploaded Bhavcopy date strictly BEFORE active_date
+prior_bhav_dates = [d for d in available_dates if d < active_date]
+default_prev_date = prior_bhav_dates[-1] if prior_bhav_dates else latest_bhav_date
 
-# Reference snapshot from latest Bhavcopy for expiry dates & lot sizes
-latest_fo_snap = fo_df[(fo_df["TradDt"] == latest_bhav_date) & (fo_df["FinInstrmTp"] == "STF")].copy()
+with d_col2:
+    prev_ref_date = st.date_input(
+        "Previous Reference Date (EOD Base)",
+        value=default_prev_date,
+        help="The prior trading day's EOD baseline (e.g. 17/12/2026 when testing 18/12/2026)."
+    )
+
+with d_col3:
+    st.markdown(
+        f"<div style='padding-top:28px; font-size:14px;'>"
+        f"<b>Loaded Days:</b> <code>{len(available_dates)} F&O</code> / <code>{cm_df['TradDt'].nunique() if not cm_df.empty else 0} CM</code>"
+        f"</div>",
+        unsafe_allow_html=True
+    )
+
+with d_col4:
+    data_source_mode = st.selectbox(
+        "Data Mode",
+        ["Live / Fyers Intraday Backtest", "EOD Bhavcopy Replay"]
+    )
+
+# Pick the reference Bhavcopy snapshot on or immediately before prev_ref_date to get valid contract expiries
+valid_snap_dates = [d for d in available_dates if d <= prev_ref_date]
+snap_date_to_use = valid_snap_dates[-1] if valid_snap_dates else available_dates[0]
+
+latest_fo_snap = fo_df[(fo_df["TradDt"] == snap_date_to_use) & (fo_df["FinInstrmTp"] == "STF")].copy()
 if auto_skip_expired:
     latest_fo_snap = latest_fo_snap[latest_fo_snap["Near_Expiry"] >= active_date].copy()
+
+# ==========================================
+# TAB NAVIGATION
+# ==========================================
+tab1, tab2, tab3 = st.tabs(["📊 Fut AI Summary", "📦 Delivery AI Summary", "🔍 Delivery Scanner"])
 
 # ==========================================
 # TAB 1: FUT AI SUMMARY (MORNING & EVENING SCANNERS)
 # ==========================================
 with tab1:
-    if data_source_mode == "Live (Fyers API)":
-        run_btn = st.button("🚀 Run Live Fyers Morning & Evening Scan", type="primary")
+    if data_source_mode == "Live / Fyers Intraday Backtest":
+        btn_label = f"🚀 Run Fyers Intraday Scan ({active_date.strftime('%d/%m/%Y')} vs {prev_ref_date.strftime('%d/%m/%Y')})"
+        run_btn = st.button(btn_label, type="primary")
         if run_btn:
             if not fyers_client_id or not fyers_access_token:
                 st.warning("Please enter your **Fyers App ID** and **Access Token (Daily JWT)** in the sidebar.")
+            elif active_date <= prev_ref_date:
+                st.warning("**Active Date** must be after **Previous Reference Date** (e.g. Active: `18/12/2026`, Previous: `17/12/2026`).")
             else:
                 fyers = fyersModel.FyersModel(client_id=fyers_client_id.strip(), token=fyers_access_token.strip(), is_async=False, log_path="")
                 scan_df = run_fyers_batch_scan(fyers, latest_fo_snap, prev_ref_date, active_date, oi_mode)
@@ -523,13 +555,16 @@ with tab1:
     else:
         oi_col = "Near_OI_Chg" if oi_mode == "Current Month Futures" else "Comb_OI_Chg"
         vol_col = "Near_Vol" if oi_mode == "Current Month Futures" else "Comb_Vol"
-        prev_snap = fo_df[fo_df["TradDt"] == prev_ref_date][["TckrSymb", oi_col, vol_col]].rename(
+        # Use active_date if present in Bhavcopy, else latest_bhav_date
+        replay_act_dt = active_date if active_date in available_dates else latest_bhav_date
+        act_snap = fo_df[(fo_df["TradDt"] == replay_act_dt) & (fo_df["FinInstrmTp"] == "STF")].copy()
+        prev_snap = fo_df[fo_df["TradDt"] == snap_date_to_use][["TckrSymb", oi_col, vol_col]].rename(
             columns={oi_col: "Prev_OI_Chg", vol_col: "Prev_Vol"}
         )
-        replay = latest_fo_snap.merge(prev_snap, on="TckrSymb", how="left")
+        replay = act_snap.merge(prev_snap, on="TckrSymb", how="left")
         scan_df = pd.DataFrame({
             "Symbol": replay["TckrSymb"],
-            "Date": active_date.strftime("%d/%m/%Y"),
+            "Date": replay_act_dt.strftime("%d/%m/%Y"),
             "Price Chg %": replay["Price_Chg_Pct"].round(2),
             "Prev Late Vol (2-3:40)": (replay["Prev_Vol"].fillna(0) / 1000.0).round(3),
             "Prev Late OI (2-3:40)": (replay["Prev_OI_Chg"].fillna(0) / 1000.0).round(3),
@@ -552,7 +587,7 @@ with tab1:
         st.markdown(f"""
         <div class="section-card">
             <span class="badge-count">{len(morn_df)} Stocks Found</span>
-            <h4 style="margin:0;">Morning Scanner (9:15 - 2:00 Session)</h4>
+            <h4 style="margin:0; color:#f8fafc;">Morning Scanner (9:15 - 2:00 Session)</h4>
         </div>
         """, unsafe_allow_html=True)
 
@@ -583,7 +618,7 @@ with tab1:
         st.markdown(f"""
         <div class="section-card" style="margin-top: 20px;">
             <span class="badge-count">{len(eve_df)} Stocks Found</span>
-            <h4 style="margin:0;">Evening Scanner (2:00 - 3:40 Session)</h4>
+            <h4 style="margin:0; color:#f8fafc;">Evening Scanner (2:00 - 3:40 Session)</h4>
         </div>
         """, unsafe_allow_html=True)
 
@@ -602,7 +637,7 @@ with tab1:
             height=350
         )
     else:
-        st.info("Click **Run Live Fyers Morning & Evening Scan** above to fetch intraday `9:15–2:00` and `2:00–3:40` data.")
+        st.info(f"Click **Run Fyers Intraday Scan ({active_date.strftime('%d/%m/%Y')} vs {prev_ref_date.strftime('%d/%m/%Y')})** above to fetch the `9:15–2:00` and `2:00–3:40` sessions.")
 
 # ==========================================
 # HELPER: MERGE 20-25 DAY F&O + CM DELIVERY BASELINE
@@ -691,7 +726,7 @@ with tab2:
             st.markdown(f"""
             <div class="section-card">
                 <span class="badge-count">{len(out_df)} High-Conviction Stocks</span>
-                <h4 style="margin:0;">Delivery + Futures AI Institutional Summary</h4>
+                <h4 style="margin:0; color:#f8fafc;">Delivery + Futures AI Institutional Summary</h4>
             </div>
             """, unsafe_allow_html=True)
 
@@ -758,7 +793,7 @@ with tab3:
             st.markdown(f"""
             <div class="section-card">
                 <span class="badge-count">{len(scanner_table)} Stocks Matched</span>
-                <h4 style="margin:0;">20-Day Delivery & Futures Breakout Scanner</h4>
+                <h4 style="margin:0; color:#f8fafc;">20-Day Delivery & Futures Breakout Scanner</h4>
             </div>
             """, unsafe_allow_html=True)
 
