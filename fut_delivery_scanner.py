@@ -7,6 +7,7 @@ import re
 import time
 import urllib.parse
 import datetime as dt
+from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from fyers_apiv3 import fyersModel
 
@@ -60,6 +61,16 @@ def get_default_active_date(today_dt: dt.date) -> dt.date:
     elif today_dt.weekday() == 6:
         return today_dt - dt.timedelta(days=2)
     return today_dt
+
+def is_eod_finalized(target_dt: dt.date) -> bool:
+    """Returns True only if target_dt is in the past, or today after 15:30 IST."""
+    now_ist = dt.datetime.now(ZoneInfo("Asia/Kolkata"))
+    today_ist = now_ist.date()
+    if target_dt < today_ist:
+        return True
+    if target_dt == today_ist and now_ist.time() >= dt.time(15, 30):
+        return True
+    return False
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_fyers_lot_sizes() -> dict:
@@ -353,6 +364,8 @@ def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: d
         "Symbol": sym,
         "Date": active_dt.strftime("%d/%m/%Y"),
         "Lot_Size": int(divisor),
+        "Fyers_Prev_Close": round(prev_close, 2) if pd.notna(prev_close) else np.nan,
+        "Fyers_Act_Close": round(day_end_close, 2) if pd.notna(day_end_close) else np.nan,
         "Morn Price Chg %": round(morn_price_chg, 2) if pd.notna(morn_price_chg) else np.nan,
         "Price Chg %": round(eod_price_chg, 2) if pd.notna(eod_price_chg) else np.nan,
         "Prev Late Vol (2-3:40)": int(round(tot_prev_late_vol / divisor)),
@@ -394,6 +407,19 @@ def run_fyers_batch_scan(fyers, ref_df: pd.DataFrame, prev_dt: dt.date, active_d
 
     progress.empty()
     return pd.DataFrame(results)
+
+def classify_intraday_setup(price_pct, oi_pct):
+    if pd.isna(price_pct) or pd.isna(oi_pct):
+        return "Neutral"
+    if price_pct >= 1.2 and oi_pct >= 3.0:
+        return "🚀 Strong Long Buildup"
+    elif price_pct >= 1.5 and oi_pct <= -2.5:
+        return "🔥 Short Covering Squeeze"
+    elif price_pct <= -1.2 and oi_pct >= 3.0:
+        return "🔻 Strong Short Buildup"
+    elif price_pct <= -1.5 and oi_pct <= -2.5:
+        return "⚠️ Long Unwinding"
+    return "Watchlist / Choppy"
 
 def color_pos_neg(val):
     if pd.isna(val) or not isinstance(val, (int, float, np.integer, np.floating)):
@@ -525,7 +551,7 @@ with d_col1:
     active_date = st.date_input(
         "Active Date (Live / Backtest Day)",
         value=default_act,
-        help="Pick today for live market, or pick any past trading day (e.g. 18/12/2026) to backtest on holidays."
+        help="Pick today/next trading day for live prep, or pick any past trading day (e.g. 16/12/2026) to backtest."
     )
 
 prior_bhav_dates = [d for d in available_dates if d < active_date]
@@ -535,7 +561,7 @@ with d_col2:
     prev_ref_date = st.date_input(
         "Previous Reference Date (EOD Base)",
         value=default_prev_date,
-        help="The prior trading day's EOD baseline (e.g. 17/12/2026 when testing 18/12/2026)."
+        help="The prior trading day's EOD baseline (e.g. 15/12/2026 when testing 16/12/2026)."
     )
 
 with d_col3:
@@ -559,6 +585,13 @@ latest_fo_snap = fo_df[(fo_df["TradDt"] == snap_date_to_use) & (fo_df["FinInstrm
 if auto_skip_expired:
     latest_fo_snap = latest_fo_snap[latest_fo_snap["Near_Expiry"] >= active_date].copy()
 
+# Dynamic EOD Price Column Headers & Lookup Maps
+prev_eod_col_label = f"EOD Price ({prev_ref_date.strftime('%d/%m/%Y')})"
+act_eod_col_label = f"EOD Price ({active_date.strftime('%d/%m/%Y')})"
+
+prev_bhav_close_map = fo_df[(fo_df["TradDt"] == prev_ref_date) & (fo_df["FinInstrmTp"] == "STF")].set_index("TckrSymb")["Near_Close"].to_dict()
+act_bhav_close_map = fo_df[(fo_df["TradDt"] == active_date) & (fo_df["FinInstrmTp"] == "STF")].set_index("TckrSymb")["Near_Close"].to_dict()
+
 # ==========================================
 # TAB NAVIGATION
 # ==========================================
@@ -575,7 +608,7 @@ with tab1:
             if not fyers_client_id or not fyers_access_token:
                 st.warning("Please enter your **Fyers App ID** and **Access Token (Daily JWT)** in the sidebar.")
             elif active_date <= prev_ref_date:
-                st.warning("**Active Date** must be after **Previous Reference Date** (e.g. Active: `18/12/2026`, Previous: `17/12/2026`).")
+                st.warning("**Active Date** must be after **Previous Reference Date** (e.g. Active: `16/12/2026`, Previous: `15/12/2026`).")
             else:
                 fyers = fyersModel.FyersModel(client_id=fyers_client_id.strip(), token=fyers_access_token.strip(), is_async=False, log_path="")
                 scan_df = run_fyers_batch_scan(fyers, latest_fo_snap, prev_ref_date, active_date, oi_mode)
@@ -599,8 +632,8 @@ with tab1:
         vol_col = "Near_Vol" if oi_mode == "Current Month Futures" else "Comb_Vol"
         replay_act_dt = active_date if active_date in available_dates else latest_bhav_date
         act_snap = fo_df[(fo_df["TradDt"] == replay_act_dt) & (fo_df["FinInstrmTp"] == "STF")].copy()
-        prev_snap = fo_df[fo_df["TradDt"] == snap_date_to_use][["TckrSymb", oi_col, vol_col]].rename(
-            columns={oi_col: "Prev_OI_Chg", vol_col: "Prev_Vol"}
+        prev_snap = fo_df[fo_df["TradDt"] == snap_date_to_use][["TckrSymb", oi_col, vol_col, "Near_Close"]].rename(
+            columns={oi_col: "Prev_OI_Chg", vol_col: "Prev_Vol", "Near_Close": "Prev_Close_Val"}
         )
         replay = act_snap.merge(prev_snap, on="TckrSymb", how="left")
         lots = replay["Lot_Size"].replace(0, 1).fillna(1)
@@ -608,6 +641,8 @@ with tab1:
             "Symbol": replay["TckrSymb"],
             "Date": replay_act_dt.strftime("%d/%m/%Y"),
             "Lot_Size": lots.astype(int),
+            "Fyers_Prev_Close": replay["Prev_Close_Val"],
+            "Fyers_Act_Close": replay["Near_Close"],
             "Morn Price Chg %": replay["Price_Chg_Pct"].round(2),
             "Price Chg %": replay["Price_Chg_Pct"].round(2),
             "Prev Late Vol (2-3:40)": (replay["Prev_Vol"].fillna(0) / lots).round().astype(int),
@@ -619,7 +654,20 @@ with tab1:
         })
 
     if not scan_df.empty:
-        # --- LIVE INTRADAY SNIPER SCORING ---
+        # --- ATTACH DYNAMIC EOD PRICE COLUMNS ---
+        prev_from_bhav = scan_df["Symbol"].map(prev_bhav_close_map)
+        prev_from_fyers = scan_df["Fyers_Prev_Close"] if "Fyers_Prev_Close" in scan_df.columns else np.nan
+        scan_df[prev_eod_col_label] = prev_from_bhav.fillna(prev_from_fyers)
+
+        # Active Date EOD Price: populated ONLY if active_date EOD is finalized (past trading day or after 15:30 IST); blank otherwise
+        if is_eod_finalized(active_date):
+            act_from_bhav = scan_df["Symbol"].map(act_bhav_close_map)
+            act_from_fyers = scan_df["Fyers_Act_Close"] if "Fyers_Act_Close" in scan_df.columns else np.nan
+            scan_df[act_eod_col_label] = act_from_bhav.fillna(act_from_fyers)
+        else:
+            scan_df[act_eod_col_label] = np.nan
+
+        # --- LIVE INTRADAY SNIPER & SESSION SETUP SCORING ---
         eod_oi_col = "Near_OI" if oi_mode == "Current Month Futures" else "Comb_OI"
         eod_oi_map = latest_fo_snap.set_index("TckrSymb")[eod_oi_col].to_dict()
         eod_lot_map = latest_fo_snap.set_index("TckrSymb")["Lot_Size"].replace(0, 1).fillna(1).to_dict()
@@ -631,22 +679,16 @@ with tab1:
         scan_df["Morn_OI_Pct"] = ((scan_df["Morning OI Chg (9:15-2:00)"] / scan_df["EOD_Total_OI_Lots"]) * 100).round(2)
         scan_df["Late_OI_Pct"] = ((scan_df["Late OI Chg (2:00-3:40)"] / scan_df["EOD_Total_OI_Lots"]) * 100).round(2)
 
-        def get_intraday_trade_setup(row):
-            p = row["Price Chg %"]
-            oi_pct = row["Morn_OI_Pct"]
-            if pd.isna(p) or pd.isna(oi_pct):
-                return "Neutral"
-            if p >= 1.2 and oi_pct >= 3.0:
-                return "🚀 Strong Long Buildup"
-            elif p >= 1.5 and oi_pct <= -2.5:
-                return "🔥 Short Covering Squeeze"
-            elif p <= -1.2 and oi_pct >= 3.0:
-                return "🔻 Strong Short Buildup"
-            elif p <= -1.5 and oi_pct <= -2.5:
-                return "⚠️ Long Unwinding"
-            return "Watchlist / Choppy"
-
-        scan_df["Intraday Setup"] = scan_df.apply(get_intraday_trade_setup, axis=1)
+        # Separate Intraday Setup tags for Morning vs Evening sessions
+        scan_df["Morning Setup"] = scan_df.apply(
+            lambda r: classify_intraday_setup(r["Morn Price Chg %"], r["Morn_OI_Pct"]), axis=1
+        )
+        scan_df["Evening Setup"] = scan_df.apply(
+            lambda r: classify_intraday_setup(r["Price Chg %"], r["Late_OI_Pct"]), axis=1
+        )
+        scan_df["Intraday Setup"] = scan_df.apply(
+            lambda r: classify_intraday_setup(r["Price Chg %"], r["Morn_OI_Pct"]), axis=1
+        )
         scan_df["Conviction Score"] = (scan_df["Price Chg %"].abs() * 15 + scan_df["Morn_OI_Pct"].abs() * 10).round(1)
 
         sniper_df = (
@@ -664,8 +706,9 @@ with tab1:
 
         if not sniper_df.empty:
             sniper_cols = [
-                "Symbol", "Intraday Setup", "Conviction Score", "Price Chg %",
-                "Morn_OI_Pct", "Late_OI_Pct",
+                "Symbol", "Intraday Setup", "Conviction Score",
+                prev_eod_col_label, act_eod_col_label,
+                "Price Chg %", "Morn_OI_Pct", "Late_OI_Pct",
                 "Morning OI Chg (9:15-2:00)", "Late OI Chg (2:00-3:40)"
             ]
             st.dataframe(
@@ -673,6 +716,8 @@ with tab1:
                 .map(color_pos_neg, subset=["Price Chg %", "Morn_OI_Pct", "Late_OI_Pct"])
                 .format({
                     "Conviction Score": "{:.1f}",
+                    prev_eod_col_label: "{:,.2f}",
+                    act_eod_col_label: lambda x: f"{x:,.2f}" if pd.notna(x) else "",
                     "Price Chg %": "{:.2f}%",
                     "Morn_OI_Pct": "{:.2f}%",
                     "Late_OI_Pct": "{:.2f}%",
@@ -696,9 +741,12 @@ with tab1:
         morn_df = scan_df[scan_df["Morning OI Chg (9:15-2:00)"] >= min_morn_oi_lots].copy()
         morn_df = morn_df.sort_values(by="Morning OI Chg (9:15-2:00)", ascending=False).head(int(morn_top_n))
         morn_df["Price Chg %"] = morn_df["Morn Price Chg %"]
+        morn_df["Intraday Setup"] = morn_df["Morning Setup"]
 
         morn_cols = [
-            "Symbol", "Date", "Price Chg %",
+            "Symbol", "Date", "Intraday Setup",
+            prev_eod_col_label, act_eod_col_label,
+            "Price Chg %",
             "Prev Late Vol (2-3:40)", "Prev Late OI (2-3:40)",
             "Morning Vol Chg (9:15-2:00)", "Morning OI Chg (9:15-2:00)"
         ]
@@ -714,6 +762,8 @@ with tab1:
             morn_df[morn_cols].style
             .map(color_pos_neg, subset=["Price Chg %", "Prev Late OI (2-3:40)", "Morning OI Chg (9:15-2:00)"])
             .format({
+                prev_eod_col_label: "{:,.2f}",
+                act_eod_col_label: lambda x: f"{x:,.2f}" if pd.notna(x) else "",
                 "Price Chg %": "{:.2f}%",
                 "Prev Late Vol (2-3:40)": "{:,}",
                 "Prev Late OI (2-3:40)": "{:,}",
@@ -728,9 +778,12 @@ with tab1:
         # --- EVENING SCANNER (2:00 - 3:40 SESSION) ---
         eve_df = scan_df[scan_df["Late OI Chg (2:00-3:40)"] >= min_eve_oi_lots].copy()
         eve_df = eve_df.sort_values(by="Late OI Chg (2:00-3:40)", ascending=False)
+        eve_df["Intraday Setup"] = eve_df["Evening Setup"]
 
         eve_cols = [
-            "Symbol", "Date", "Price Chg %",
+            "Symbol", "Date", "Intraday Setup",
+            prev_eod_col_label, act_eod_col_label,
+            "Price Chg %",
             "Morning OI Chg (9:15-2:00)", "Late OI Chg (2:00-3:40)",
             "Morning Vol Chg (9:15-2:00)", "Late Vol Chg (2:00-3:40)"
         ]
@@ -746,6 +799,8 @@ with tab1:
             eve_df[eve_cols].style
             .map(color_pos_neg, subset=["Price Chg %", "Morning OI Chg (9:15-2:00)", "Late OI Chg (2:00-3:40)"])
             .format({
+                prev_eod_col_label: "{:,.2f}",
+                act_eod_col_label: lambda x: f"{x:,.2f}" if pd.notna(x) else "",
                 "Price Chg %": "{:.2f}%",
                 "Morning OI Chg (9:15-2:00)": "{:,}",
                 "Late OI Chg (2:00-3:40)": "{:,}",
