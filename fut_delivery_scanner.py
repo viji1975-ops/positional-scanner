@@ -584,6 +584,73 @@ with tab1:
         })
 
     if not scan_df.empty:
+        # --- LIVE INTRADAY SNIPER SCORING (INSERTED AT LINE 500) ---
+        eod_oi_col = "Near_OI" if oi_mode == "Current Month Futures" else "Comb_OI"
+        eod_oi_map = latest_fo_snap.set_index("TckrSymb")[eod_oi_col].to_dict()
+        eod_lot_map = latest_fo_snap.set_index("TckrSymb")["Lot_Size"].replace(0, 1).fillna(1).to_dict()
+
+        # Normalize EOD Total OI into the exact same unit (Lots vs Shares) as scan_df
+        scan_df["EOD_Total_OI"] = (
+            scan_df["Symbol"].map(eod_oi_map) / scan_df["Symbol"].map(eod_lot_map)
+        ).replace(0, np.nan)
+
+        scan_df["Morn_OI_Pct"] = ((scan_df["Morning OI Chg (9:15-2:00)"] / scan_df["EOD_Total_OI"]) * 100).round(2)
+        scan_df["Late_OI_Pct"] = ((scan_df["Late OI Chg (2:00-3:40)"] / scan_df["EOD_Total_OI"]) * 100).round(2)
+
+        def get_intraday_trade_setup(row):
+            p = row["Price Chg %"]
+            oi_pct = row["Morn_OI_Pct"]
+            if pd.isna(p) or pd.isna(oi_pct):
+                return "Neutral"
+            if p >= 1.2 and oi_pct >= 3.0:
+                return "🚀 Strong Long Buildup"
+            elif p >= 1.5 and oi_pct <= -2.5:
+                return "🔥 Short Covering Squeeze"
+            elif p <= -1.2 and oi_pct >= 3.0:
+                return "🔻 Strong Short Buildup"
+            elif p <= -1.5 and oi_pct <= -2.5:
+                return "⚠️ Long Unwinding"
+            return "Watchlist / Choppy"
+
+        scan_df["Intraday Setup"] = scan_df.apply(get_intraday_trade_setup, axis=1)
+        scan_df["Conviction Score"] = (scan_df["Price Chg %"].abs() * 15 + scan_df["Morn_OI_Pct"].abs() * 10).round(1)
+
+        sniper_df = (
+            scan_df[scan_df["Intraday Setup"] != "Watchlist / Choppy"]
+            .sort_values("Conviction Score", ascending=False)
+            .head(5)
+        )
+
+        st.markdown(f"""
+        <div class="section-card">
+            <span class="badge-count">Top {len(sniper_df)} High-Conviction Trades</span>
+            <h4 style="margin:0; color:#f8fafc;">🎯 Live Intraday Sniper Picks (Price + OI % Surge)</h4>
+        </div>
+        """, unsafe_allow_html=True)
+
+        if not sniper_df.empty:
+            sniper_cols = [
+                "Symbol", "Intraday Setup", "Conviction Score", "Price Chg %",
+                "Morn_OI_Pct", "Late_OI_Pct",
+                "Morning OI Chg (9:15-2:00)", "Late OI Chg (2:00-3:40)"
+            ]
+            st.dataframe(
+                sniper_df[sniper_cols].style
+                .map(color_pos_neg, subset=["Price Chg %", "Morn_OI_Pct", "Late_OI_Pct"])
+                .format({
+                    "Conviction Score": "{:.1f}",
+                    "Price Chg %": "{:.2f}%",
+                    "Morn_OI_Pct": "{:.2f}%",
+                    "Late_OI_Pct": "{:.2f}%",
+                    "Morning OI Chg (9:15-2:00)": "{:,}",
+                    "Late OI Chg (2:00-3:40)": "{:,}",
+                }),
+                use_container_width=True,
+                hide_index=True
+            )
+        else:
+            st.info("No stocks currently meet the strict ≥1.2% Price + ≥3.0% OI Surge Sniper threshold.")
+
         # --- MORNING SCANNER (9:15 - 2:00 SESSION) ---
         morn_df = scan_df[scan_df["Morning OI Chg (9:15-2:00)"] >= min_morn_oi_lots].copy()
         morn_df = morn_df.sort_values(by="Morning OI Chg (9:15-2:00)", ascending=False).head(int(morn_top_n))
