@@ -1,4 +1,5 @@
 import streamlit as st
+import os
 import pandas as pd
 import numpy as np
 import zipfile
@@ -700,7 +701,7 @@ def render_watchlist_buttons(symbols_series, prefix: str, date_obj: dt.date):
 # ==========================================
 # TAB NAVIGATION
 # ==========================================
-tab1, tab2, tab3 = st.tabs(["📊 Fut AI Summary", "📦 Delivery AI Summary", "🔍 Delivery Scanner"])
+tab1, tab2, tab3, tab4 = st.tabs(["📊 Fut AI Summary", "📦 Delivery AI Summary", "🔍 Delivery Scanner", "📒 Trade Journal & Backtest Log"])
 
 # ==========================================
 # TAB 1: FUT AI SUMMARY
@@ -1177,4 +1178,238 @@ with tab3:
                 height=500
             )
             render_watchlist_buttons(scanner_table["Symbol"], "delivery_scan", active_date)
+
+# ==========================================
+# TAB 4: DAILY TRADE JOURNAL & BACKTEST LOG
+# ==========================================
+JOURNAL_FILE = "trade_journal_log.csv"
+JOURNAL_COLS = [
+    "Signal Date", "Symbol", "Source Tab", "Setup", "Direction",
+    "Entry Price", "Exit Price (Manual)", "Notes"
+]
+
+def load_journal_df() -> pd.DataFrame:
+    if os.path.exists(JOURNAL_FILE):
+        try:
+            df = pd.read_csv(JOURNAL_FILE)
+            for c in JOURNAL_COLS:
+                if c not in df.columns:
+                    df[c] = ""
+            return df[JOURNAL_COLS]
+        except Exception:
+            pass
+    return pd.DataFrame(columns=JOURNAL_COLS)
+
+def save_journal_df(df: pd.DataFrame):
+    df.to_csv(JOURNAL_FILE, index=False)
+
+with tab4:
+    st.markdown("""
+    <div class="section-card">
+        <h4 style="margin:0; color:#f8fafc;">📒 Daily Trade Journal & Automated Bhavcopy Backtest Log</h4>
+    </div>
+    """, unsafe_allow_html=True)
+
+    if "trade_journal" not in st.session_state:
+        st.session_state["trade_journal"] = load_journal_df()
+
+    # Build quick-pick candidates from current Delivery & Intraday scans
+    quick_picks = {}
+    if not cm_df.empty:
+        d_snap = build_delivery_analytics(fo_df, cm_df, oi_mode, active_date)
+        if not d_snap.empty:
+            for _, r in d_snap.iterrows():
+                sym = r["TckrSymb"]
+                sig = r["AI_Signal"]
+                direction = "SHORT" if ("Short Buildup" in sig or "Distribution" in sig or "Unwinding" in sig) else "LONG"
+                quick_picks[f"{sym} — {sig} (Delivery)"] = {
+                    "Symbol": sym,
+                    "Signal Date": r["TradDt"],
+                    "Source Tab": "Delivery Scanner",
+                    "Setup": sig,
+                    "Direction": direction,
+                    "Entry Price": float(r["Near_Close"])
+                }
+
+    live_cached = st.session_state.get("live_scan_df", pd.DataFrame())
+    if not live_cached.empty and "Symbol" in live_cached.columns:
+        for _, r in live_cached.iterrows():
+            sym = r["Symbol"]
+            sig = r.get("Intraday Setup", "Intraday Setup")
+            if sig == "Watchlist / Choppy":
+                continue
+            direction = "SHORT" if ("Short Buildup" in sig or "Unwinding" in sig) else "LONG"
+            ep = r.get("Fyers_Act_Close", r.get("Fyers_Prev_Close", 0.0))
+            quick_picks[f"{sym} — {sig} (Intraday)"] = {
+                "Symbol": sym,
+                "Signal Date": active_date,
+                "Source Tab": "Fut AI Summary",
+                "Setup": sig,
+                "Direction": direction,
+                "Entry Price": float(ep) if pd.notna(ep) else 0.0
+            }
+
+    with st.expander("➕ Log a New Trade / Scanner Pick", expanded=True):
+        pick_choice = st.selectbox(
+            "Quick-Fill from Today's Scanner Signals (or choose Manual Entry)",
+            options=["Manual Entry"] + sorted(list(quick_picks.keys()))
+        )
+
+        if pick_choice != "Manual Entry":
+            preset = quick_picks[pick_choice]
+            def_sym = preset["Symbol"]
+            def_dt = preset["Signal Date"]
+            def_src = preset["Source Tab"]
+            def_setup = preset["Setup"]
+            def_dir = preset["Direction"]
+            def_entry = preset["Entry Price"]
+        else:
+            def_sym = "MPHASIS"
+            def_dt = active_date
+            def_src = "Delivery Scanner"
+            def_setup = "Strong Long + Cash Accumulation"
+            def_dir = "LONG"
+            def_entry = 0.0
+
+        f1, f2, f3, f4 = st.columns([1.2, 1.2, 1.2, 1.4])
+        with f1:
+            j_sym = st.text_input("Symbol", value=def_sym).strip().upper()
+        with f2:
+            j_date = st.date_input("Signal / Entry Date", value=def_dt, key="j_date_input")
+        with f3:
+            j_dir = st.selectbox("Direction", ["LONG", "SHORT"], index=0 if def_dir == "LONG" else 1)
+        with f4:
+            j_src = st.selectbox(
+                "Source Tab",
+                ["Delivery Scanner", "Delivery AI Summary", "Fut AI Summary (Morning)", "Fut AI Summary (Evening)", "Manual"],
+                index=0 if "Delivery" in def_src else 2
+            )
+
+        f5, f6, f7, f8 = st.columns([1.5, 1.1, 1.1, 1.5])
+        with f5:
+            j_setup = st.text_input("Setup Tag", value=def_setup)
+        with f6:
+            j_entry = st.number_input("Entry Price", min_value=0.0, value=float(def_entry), step=0.5, format="%.2f")
+        with f7:
+            j_exit = st.number_input("Manual Exit Price (0 = Auto Bhavcopy)", min_value=0.0, value=0.0, step=0.5, format="%.2f")
+        with f8:
+            j_notes = st.text_input("Notes (e.g. Above 200-EMA on 5m)", placeholder="Optional trade note...")
+
+        if st.button("✅ Save Trade to Journal", type="primary"):
+            if not j_sym or j_entry <= 0:
+                st.warning("Please enter a valid **Symbol** and **Entry Price > 0**.")
+            else:
+                new_row = pd.DataFrame([{
+                    "Signal Date": j_date.strftime("%Y-%m-%d"),
+                    "Symbol": j_sym,
+                    "Source Tab": j_src,
+                    "Setup": j_setup,
+                    "Direction": j_dir,
+                    "Entry Price": round(j_entry, 2),
+                    "Exit Price (Manual)": round(j_exit, 2) if j_exit > 0 else np.nan,
+                    "Notes": j_notes
+                }])
+                updated_j = pd.concat([st.session_state["trade_journal"], new_row], ignore_index=True)
+                st.session_state["trade_journal"] = updated_j
+                save_journal_df(updated_j)
+                st.success(f"Logged **{j_sym} ({j_dir})** at `₹{j_entry:,.2f}`!")
+
+    # Compute Automated T+1 & Latest Bhavcopy Returns for All Logged Trades
+    j_df = st.session_state["trade_journal"].copy()
+    if not j_df.empty:
+        fo_stf_lookup = fo_df[fo_df["FinInstrmTp"] == "STF"].sort_values("TradDt")
+
+        t1_prices, t1_returns, latest_prices, latest_returns, trade_outcomes = [], [], [], [], []
+        for _, row in j_df.iterrows():
+            sym = str(row["Symbol"]).strip().upper()
+            sig_dt = pd.to_datetime(row["Signal Date"]).date()
+            entry_p = float(row["Entry Price"])
+            man_exit = pd.to_numeric(row["Exit Price (Manual)"], errors="coerce")
+            mult = 1.0 if row["Direction"] == "LONG" else -1.0
+
+            sym_hist = fo_stf_lookup[(fo_stf_lookup["TckrSymb"] == sym) & (fo_stf_lookup["TradDt"] > sig_dt)]
+            t1_close = sym_hist["Near_Close"].iloc[0] if not sym_hist.empty else np.nan
+            lat_close = sym_hist["Near_Close"].iloc[-1] if not sym_hist.empty else np.nan
+
+            # If manual exit is provided, use it for realized return
+            eval_exit = man_exit if (pd.notna(man_exit) and man_exit > 0) else lat_close
+
+            t1_ret = ((t1_close - entry_p) / entry_p * 100.0 * mult) if (pd.notna(t1_close) and entry_p > 0) else np.nan
+            lat_ret = ((eval_exit - entry_p) / entry_p * 100.0 * mult) if (pd.notna(eval_exit) and entry_p > 0) else np.nan
+
+            t1_prices.append(t1_close)
+            t1_returns.append(round(t1_ret, 2) if pd.notna(t1_ret) else np.nan)
+            latest_prices.append(eval_exit)
+            latest_returns.append(round(lat_ret, 2) if pd.notna(lat_ret) else np.nan)
+
+            if pd.isna(lat_ret):
+                trade_outcomes.append("⏳ Open / Pending Next Day")
+            elif lat_ret > 0.3:
+                trade_outcomes.append("🏆 Winner")
+            elif lat_ret < -0.3:
+                trade_outcomes.append("❌ Stop / Loss")
+            else:
+                trade_outcomes.append("➖ Breakeven")
+
+        j_df["T+1 Close"] = t1_prices
+        j_df["T+1 Return %"] = t1_returns
+        j_df["Exit / Latest Close"] = latest_prices
+        j_df["Net Return %"] = latest_returns
+        j_df["Status"] = trade_outcomes
+
+        # Summary KPI Metrics
+        closed_rets = j_df["Net Return %"].dropna()
+        m1, m2, m3, m4 = st.columns(4)
+        with m1:
+            st.metric("Total Logged Trades", len(j_df))
+        with m2:
+            win_rate = ((closed_rets > 0).sum() / len(closed_rets) * 100.0) if len(closed_rets) > 0 else 0.0
+            st.metric("Win Rate", f"{win_rate:.1f}%")
+        with m3:
+            avg_ret = closed_rets.mean() if len(closed_rets) > 0 else 0.0
+            st.metric("Avg Return / Trade", f"{avg_ret:+.2f}%")
+        with m4:
+            cum_ret = closed_rets.sum() if len(closed_rets) > 0 else 0.0
+            st.metric("Cumulative Return %", f"{cum_ret:+.2f}%")
+
+        st.dataframe(
+            j_df.style
+            .map(color_pos_neg, subset=["T+1 Return %", "Net Return %"])
+            .format({
+                "Entry Price": "{:,.2f}",
+                "Exit Price (Manual)": lambda x: f"{x:,.2f}" if pd.notna(x) else "Auto",
+                "T+1 Close": lambda x: f"{x:,.2f}" if pd.notna(x) else "—",
+                "T+1 Return %": lambda x: f"{x:+.2f}%" if pd.notna(x) else "—",
+                "Exit / Latest Close": lambda x: f"{x:,.2f}" if pd.notna(x) else "—",
+                "Net Return %": lambda x: f"{x:+.2f}%" if pd.notna(x) else "—",
+            }),
+            use_container_width=True,
+            hide_index=True,
+            height=400
+        )
+
+        b1, b2, b3 = st.columns([1.5, 1.5, 1])
+        with b1:
+            st.download_button(
+                label="📥 Export Trade Journal (.csv)",
+                data=st.session_state["trade_journal"].to_csv(index=False),
+                file_name=f"trade_journal_{dt.date.today().strftime('%Y%m%d')}.csv",
+                mime="text/csv",
+                use_container_width=True
+            )
+        with b2:
+            restored_csv = st.file_uploader("Restore Journal Backup (.csv)", type=["csv"], label_visibility="collapsed")
+            if restored_csv is not None:
+                restored_df = pd.read_csv(restored_csv)
+                st.session_state["trade_journal"] = restored_df
+                save_journal_df(restored_df)
+                st.rerun()
+        with b3:
+            if st.button("🗑️ Clear Journal", use_container_width=True):
+                empty_j = pd.DataFrame(columns=JOURNAL_COLS)
+                st.session_state["trade_journal"] = empty_j
+                save_journal_df(empty_j)
+                st.rerun()
+    else:
+        st.info("No trades logged yet. Select a stock from **Quick-Fill from Today's Scanner Signals** above and click **Save Trade to Journal** to start tracking returns!")
 
