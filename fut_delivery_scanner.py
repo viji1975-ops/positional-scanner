@@ -78,19 +78,45 @@ def parse_fo_udiff(raw_bytes: bytes, filename: str) -> pd.DataFrame:
     df = pd.read_csv(io.BytesIO(raw_bytes), low_memory=False)
     df.columns = [c.strip() for c in df.columns]
 
+    # Map possible NSE UDiFF column aliases to standard names
+    col_aliases = {
+        "FinInstrmTp": ["FinInstrmTp", "INSTRUMENT"],
+        "TckrSymb": ["TckrSymb", "SYMBOL"],
+        "TradDt": ["TradDt", "TIMESTAMP"],
+        "XpryDt": ["XpryDt", "EXPIRY_DT"],
+        "ClsPric": ["ClsPric", "CLOSE"],
+        "PrvsClsgPric": ["PrvsClsgPric", "PREV_CL", "PRVS_CLSG_PRIC"],
+        "OpnIntrst": ["OpnIntrst", "OPEN_INT"],
+        "ChngInOpnIntrst": ["ChngInOpnIntrst", "CHG_IN_OI"],
+        "TtlTradgVol": ["TtlTradgVol", "CONTRACTS", "TTL_TRADG_VOL"],
+        "NewBrdLotSz": ["NewBrdLotSz", "BrdLotSz", "LOT_SIZE"]
+    }
+
+    rename_to_std = {}
+    for std_col, candidates in col_aliases.items():
+        for cand in candidates:
+            if cand in df.columns:
+                rename_to_std[cand] = std_col
+                break
+    df = df.rename(columns=rename_to_std)
+
     if "FinInstrmTp" not in df.columns or "TckrSymb" not in df.columns:
         return pd.DataFrame()
 
-    fut = df[df["FinInstrmTp"].isin(["STF", "IDF"])].copy()
+    # Keep Stock Futures (STF/FUTSTK) and Index Futures (IDF/FUTIDX)
+    fut = df[df["FinInstrmTp"].isin(["STF", "IDF", "FUTSTK", "FUTIDX"])].copy()
     if fut.empty:
         return pd.DataFrame()
 
+    fut["FinInstrmTp"] = fut["FinInstrmTp"].replace({"FUTSTK": "STF", "FUTIDX": "IDF"})
     fut["TradDt"] = pd.to_datetime(fut["TradDt"]).dt.date
     fut["XpryDt"] = pd.to_datetime(fut["XpryDt"]).dt.date
     fut["TckrSymb"] = fut["TckrSymb"].astype(str).str.strip()
 
     for col in ["ClsPric", "PrvsClsgPric", "OpnIntrst", "ChngInOpnIntrst", "TtlTradgVol", "NewBrdLotSz"]:
-        if col in fut.columns:
+        if col not in fut.columns:
+            fut[col] = 0.0
+        else:
             fut[col] = pd.to_numeric(fut[col], errors="coerce").fillna(0.0)
 
     fut = fut.sort_values(["TradDt", "TckrSymb", "XpryDt"])
@@ -102,6 +128,7 @@ def parse_fo_udiff(raw_bytes: bytes, filename: str) -> pd.DataFrame:
         ((near["ClsPric"] - near["PrvsClsgPric"]) / near["PrvsClsgPric"]) * 100.0,
         0.0
     )
+
     near_clean = near[[
         "TradDt", "TckrSymb", "FinInstrmTp", "XpryDt", "ClsPric", "Price_Chg_Pct",
         "OpnIntrst", "ChngInOpnIntrst", "TtlTradgVol", "NewBrdLotSz"
@@ -121,7 +148,6 @@ def parse_fo_udiff(raw_bytes: bytes, filename: str) -> pd.DataFrame:
     )
 
     nxt = fut[fut["ExpRank"] == 2][["TradDt", "TckrSymb", "XpryDt"]].rename(columns={"XpryDt": "Next_Expiry"})
-
     merged = near_clean.merge(comb, on=["TradDt", "TckrSymb"], how="left").merge(nxt, on=["TradDt", "TckrSymb"], how="left")
     return merged
 
@@ -427,6 +453,7 @@ with st.sidebar:
 # ==========================================
 # PROCESS FILES & INITIALIZE STATE
 # ==========================================
+st.markdown("## 📊 Fut & Delivery AI Scanner")
 if not uploaded_files:
     st.info("👈 Complete your **Fyers API Connection** and upload your 20–25 days of **NSE F&O UDiFF Bhavcopy** & **CM Delivery** files in the sidebar to begin.")
     st.stop()
