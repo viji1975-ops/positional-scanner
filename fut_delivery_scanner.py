@@ -4,6 +4,7 @@ import numpy as np
 import zipfile
 import io
 import re
+import json
 import time
 import urllib.parse
 import datetime as dt
@@ -11,9 +12,6 @@ from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from fyers_apiv3 import fyersModel
 
-# ==========================================
-# PAGE CONFIG & CUSTOM UI STYLING
-# ==========================================
 st.set_page_config(
     page_title="Fut & Delivery AI Scanner",
     page_icon="📊",
@@ -46,15 +44,9 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# ==========================================
-# SESSION STATE INITIALIZATION
-# ==========================================
 if "fyers_jwt_token" not in st.session_state:
     st.session_state["fyers_jwt_token"] = ""
 
-# ==========================================
-# HELPER: DATES, MARKET HOURS & FYERS LOT SIZES
-# ==========================================
 def get_default_active_date(today_dt: dt.date) -> dt.date:
     if today_dt.weekday() == 5:
         return today_dt - dt.timedelta(days=1)
@@ -63,7 +55,6 @@ def get_default_active_date(today_dt: dt.date) -> dt.date:
     return today_dt
 
 def is_eod_finalized(target_dt: dt.date) -> bool:
-    """Returns True only if target_dt is in the past, or today after 15:30 IST."""
     now_ist = dt.datetime.now(ZoneInfo("Asia/Kolkata"))
     today_ist = now_ist.date()
     if target_dt < today_ist:
@@ -73,7 +64,6 @@ def is_eod_finalized(target_dt: dt.date) -> bool:
     return False
 
 def is_live_market_session(target_dt: dt.date) -> bool:
-    """Returns True if target_dt is today and IST time is between 09:15 and 15:30."""
     now_ist = dt.datetime.now(ZoneInfo("Asia/Kolkata"))
     if target_dt != now_ist.date():
         return False
@@ -81,7 +71,6 @@ def is_live_market_session(target_dt: dt.date) -> bool:
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_fyers_lot_sizes() -> dict:
-    """Fetches exact NSE F&O lot sizes from Fyers public symbol master."""
     try:
         url = "https://fyers.in"
         df_sym = pd.read_csv(url, header=None, low_memory=False)
@@ -93,27 +82,19 @@ def fetch_fyers_lot_sizes() -> dict:
     except Exception:
         return {}
 
-# ==========================================
-# FILE PARSERS (F&O UDiFF + CM DELIVERY)
-# ==========================================
 def extract_date_from_filename(filename: str):
-    """Safely extracts DDMMYYYY or YYYYMMDD using non-digit boundaries."""
-    # Check DDMMYYYY first (e.g., CSQR_M_17112026.csv, MTO_17112026.DAT, sec_bhavdata_full_17112026.csv)
     m_dmy = re.search(r'(?<!\d)(\d{2})(\d{2})(20\d{2})(?!\d)', filename)
     if m_dmy:
         try:
             return dt.date(int(m_dmy.group(3)), int(m_dmy.group(2)), int(m_dmy.group(1)))
         except ValueError:
             pass
-
-    # Check YYYYMMDD (e.g., BhavCopy_NSE_FO_0_0_0_20261218_F_0000.csv)
     m_ymd = re.search(r'(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)', filename)
     if m_ymd:
         try:
             return dt.date(int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3)))
         except ValueError:
             pass
-
     return None
 
 def read_uploaded_csv_or_zip(uploaded_file):
@@ -200,63 +181,48 @@ def parse_fo_udiff(raw_bytes: bytes, filename: str) -> pd.DataFrame:
     )
 
     nxt = fut[fut["ExpRank"] == 2][["TradDt", "TckrSymb", "XpryDt"]].rename(columns={"XpryDt": "Next_Expiry"})
-    merged = near_clean.merge(comb, on=["TradDt", "TckrSymb"], how="left").merge(nxt, on=["TradDt", "TckrSymb"], how="left")
-    return merged
+    return near_clean.merge(comb, on=["TradDt", "TckrSymb"], how="left").merge(nxt, on=["TradDt", "TckrSymb"], how="left")
 
 def parse_cm_delivery(raw_bytes: bytes, filename: str) -> pd.DataFrame:
-    """Supports sec_bhavdata_full_*.csv, CSQR_M_*.csv, and MTO_*.DAT formats."""
+    """Parses sec_bhavdata_full_*.csv and MTO_*.DAT deliverable position files."""
     text = raw_bytes.decode("utf-8", errors="ignore")
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
         return pd.DataFrame()
 
     file_dt = extract_date_from_filename(filename)
-
-    # Check if CSV has headers (sec_bhavdata_full or CSQR_M)
     header_upper = lines[0].upper()
-    if "SYMBOL" in header_upper or "SECURITY" in header_upper or "DELIV" in header_upper or "QTY" in header_upper:
+
+    if "SYMBOL" in header_upper and ("DELIV_QTY" in header_upper or "DELIV_PER" in header_upper):
         try:
             df = pd.read_csv(io.BytesIO(raw_bytes), low_memory=False)
             df.columns = [c.strip().upper() for c in df.columns]
 
-            # Filter EQ / BE series if series column exists
-            series_col = next((c for c in ["SERIES", "SERIES_CODE", "SCTY_SRS"] if c in df.columns), None)
-            if series_col:
-                df = df[df[series_col].astype(str).str.strip().isin(["EQ", "BE"])].copy()
+            if "SERIES" in df.columns:
+                df = df[df["SERIES"].astype(str).str.strip().isin(["EQ", "BE"])].copy()
 
-            sym_col = next((c for c in ["SYMBOL", "TCKRSYMB", "SECURITY_SYMBOL", "SECURITY"] if c in df.columns), None)
-            trd_col = next((c for c in ["TTL_TRD_QNTY", "TRADED_QTY", "QTY_TRADED", "TOTTRDQTY"] if c in df.columns), None)
-            deliv_qty_col = next((c for c in ["DELIV_QTY", "DELIVERABLE_QTY", "DLV_QTY"] if c in df.columns), None)
-            deliv_pct_col = next((c for c in ["DELIV_PER", "DELIVERABLE_PER", "PCT_DELIV", "%_DLV_TO_TRADED_QTY"] if c in df.columns), None)
+            df["TckrSymb"] = df["SYMBOL"].astype(str).str.strip()
+            if "DATE1" in df.columns:
+                df["TradDt"] = pd.to_datetime(df["DATE1"].astype(str).str.strip(), dayfirst=True, errors="coerce").dt.date
+                df["TradDt"] = df["TradDt"].fillna(file_dt)
+            else:
+                df["TradDt"] = file_dt
 
-            if sym_col and deliv_qty_col:
-                df["TckrSymb"] = df[sym_col].astype(str).str.strip()
-                date_col = next((c for c in ["DATE1", "TRADDT", "DATE", "TIMESTAMP"] if c in df.columns), None)
-                if date_col:
-                    df["TradDt"] = pd.to_datetime(df[date_col].astype(str).str.strip(), dayfirst=True, errors="coerce").dt.date
-                    df["TradDt"] = df["TradDt"].fillna(file_dt)
-                else:
-                    df["TradDt"] = file_dt
-
-                df["CM_Close"] = pd.to_numeric(df.get("CLOSE_PRICE", df.get("CLOSE", np.nan)), errors="coerce")
-                df["CM_PrevClose"] = pd.to_numeric(df.get("PREV_CLOSE", df.get("PREVCLOSE", np.nan)), errors="coerce")
-                df["CM_Traded_Qty"] = pd.to_numeric(df[trd_col], errors="coerce").fillna(0.0) if trd_col else 0.0
-                df["Deliv_Qty"] = pd.to_numeric(df[deliv_qty_col], errors="coerce").fillna(0.0)
-                if deliv_pct_col:
-                    df["Deliv_Pct"] = pd.to_numeric(df[deliv_pct_col], errors="coerce").fillna(0.0)
-                else:
-                    df["Deliv_Pct"] = np.where(df["CM_Traded_Qty"] > 0, (df["Deliv_Qty"] / df["CM_Traded_Qty"]) * 100.0, 0.0)
-
-                df["CM_Price_Chg_Pct"] = np.where(
-                    df["CM_PrevClose"].notna() & (df["CM_PrevClose"] > 0),
-                    ((df["CM_Close"] - df["CM_PrevClose"]) / df["CM_PrevClose"]) * 100.0,
-                    np.nan
-                )
-                return df[["TradDt", "TckrSymb", "CM_Close", "CM_Price_Chg_Pct", "CM_Traded_Qty", "Deliv_Qty", "Deliv_Pct"]].dropna(subset=["TradDt"])
+            df["CM_Close"] = pd.to_numeric(df.get("CLOSE_PRICE", np.nan), errors="coerce")
+            df["CM_PrevClose"] = pd.to_numeric(df.get("PREV_CLOSE", np.nan), errors="coerce")
+            df["CM_Traded_Qty"] = pd.to_numeric(df.get("TTL_TRD_QNTY", 0), errors="coerce").fillna(0.0)
+            df["Deliv_Qty"] = pd.to_numeric(df.get("DELIV_QTY", 0), errors="coerce").fillna(0.0)
+            df["Deliv_Pct"] = pd.to_numeric(df.get("DELIV_PER", 0), errors="coerce").fillna(0.0)
+            df["CM_Price_Chg_Pct"] = np.where(
+                df["CM_PrevClose"].notna() & (df["CM_PrevClose"] > 0),
+                ((df["CM_Close"] - df["CM_PrevClose"]) / df["CM_PrevClose"]) * 100.0,
+                np.nan
+            )
+            return df[["TradDt", "TckrSymb", "CM_Close", "CM_Price_Chg_Pct", "CM_Traded_Qty", "Deliv_Qty", "Deliv_Pct"]].dropna(subset=["TradDt"])
         except Exception:
             pass
 
-    # Fallback: Headerless MTO / CSQR record-20 format (e.g., 20,SrNo,SYMBOL,EQ,TradedQty,DelivQty,DelivPct)
+    # MTO_DDMMYYYY.DAT format (Record Type 20)
     records = []
     for line in lines:
         parts = [p.strip() for p in line.split(",")]
@@ -284,25 +250,16 @@ def parse_cm_delivery(raw_bytes: bytes, filename: str) -> pd.DataFrame:
 
 @st.cache_data(show_spinner=False)
 def process_fo_files(file_payloads):
-    fo_list = []
-    for fname, fbytes in file_payloads:
-        df_fo = parse_fo_udiff(fbytes, fname)
-        if not df_fo.empty:
-            fo_list.append(df_fo)
+    fo_list = [parse_fo_udiff(b, n) for n, b in file_payloads]
+    fo_list = [d for d in fo_list if not d.empty]
     return pd.concat(fo_list, ignore_index=True).drop_duplicates(subset=["TradDt", "TckrSymb"]) if fo_list else pd.DataFrame()
 
 @st.cache_data(show_spinner=False)
 def process_cm_files(file_payloads):
-    cm_list = []
-    for fname, fbytes in file_payloads:
-        df_cm = parse_cm_delivery(fbytes, fname)
-        if not df_cm.empty:
-            cm_list.append(df_cm)
+    cm_list = [parse_cm_delivery(b, n) for n, b in file_payloads]
+    cm_list = [d for d in cm_list if not d.empty]
     return pd.concat(cm_list, ignore_index=True).drop_duplicates(subset=["TradDt", "TckrSymb"]) if cm_list else pd.DataFrame()
 
-# ==========================================
-# FYERS SYMBOL FORMATTER & INTRADAY FETCH (IN LOTS)
-# ==========================================
 MONTH_MAP = {
     1: "JAN", 2: "FEB", 3: "MAR", 4: "APR", 5: "MAY", 6: "JUN",
     7: "JUL", 8: "AUG", 9: "SEP", 10: "OCT", 11: "NOV", 12: "DEC"
@@ -324,26 +281,59 @@ def extract_auth_code(raw_input: str) -> str:
             return qs["auth_code"][0]
     return val
 
+def compute_ema_supertrend_status(cdf: pd.DataFrame) -> str:
+    """Computes 200-EMA & SuperTrend (10, 3) alignment on 15-min candles."""
+    if len(cdf) < 20:
+        return "Insufficient Bars"
+    df = cdf.copy()
+    df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
+
+    high, low, close = df["high"], df["low"], df["close"]
+    tr = pd.concat([
+        high - low,
+        (high - close.shift(1)).abs(),
+        (low - close.shift(1)).abs()
+    ], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1/10, adjust=False).mean()
+    hl2 = (high + low) / 2.0
+    upper = hl2 + 3.0 * atr
+    lower = hl2 - 3.0 * atr
+
+    in_uptrend = True
+    for i in range(1, len(df)):
+        if close.iloc[i] > upper.iloc[i - 1]:
+            in_uptrend = True
+        elif close.iloc[i] < lower.iloc[i - 1]:
+            in_uptrend = False
+        else:
+            if in_uptrend and lower.iloc[i] < lower.iloc[i - 1]:
+                lower.iloc[i] = lower.iloc[i - 1]
+            if not in_uptrend and upper.iloc[i] > upper.iloc[i - 1]:
+                upper.iloc[i] = upper.iloc[i - 1]
+
+    last_close = close.iloc[-1]
+    last_ema = df["ema200"].iloc[-1]
+    if in_uptrend and last_close > last_ema:
+        return "🟢 Bullish (Above ST & 200EMA)"
+    elif not in_uptrend and last_close < last_ema:
+        return "🔴 Bearish (Below ST & 200EMA)"
+    return "🟡 Mixed / Pullback"
+
 def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: dt.date, lot_size: float, prev_dt: dt.date, active_dt: dt.date, mode: str):
     symbols_to_fetch = [build_fyers_fut_symbol(sym, near_exp)]
     if mode == "Combined (Near + Next Month)" and pd.notna(next_exp):
         symbols_to_fetch.append(build_fyers_fut_symbol(sym, next_exp))
 
     divisor = float(lot_size) if (pd.notna(lot_size) and float(lot_size) > 1) else 1.0
-
-    range_from = (prev_dt - dt.timedelta(days=4)).strftime("%Y-%m-%d")
+    # Fetch 12 calendar days so 200-EMA on 15-min candles is well-warmed
+    range_from = (prev_dt - dt.timedelta(days=12)).strftime("%Y-%m-%d")
     range_to = active_dt.strftime("%Y-%m-%d")
 
-    tot_prev_late_vol = 0.0
-    tot_prev_late_oi_chg = 0.0
-    tot_morn_vol = 0.0
-    tot_morn_oi_chg = 0.0
-    tot_eve_vol = 0.0
-    tot_eve_oi_chg = 0.0
-
-    prev_close = np.nan
-    morn_end_close = np.nan
-    day_end_close = np.nan
+    tot_prev_late_vol = tot_prev_late_oi_chg = 0.0
+    tot_morn_vol = tot_morn_oi_chg = 0.0
+    tot_eve_vol = tot_eve_oi_chg = 0.0
+    prev_close = morn_end_close = day_end_close = np.nan
+    trend_status = "—"
 
     for f_sym in symbols_to_fetch:
         if not f_sym:
@@ -395,7 +385,7 @@ def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: d
                     morn_end_close = a_morn["close"].iloc[-1]
                 if not act_day_df.empty:
                     day_end_close = act_day_df["close"].iloc[-1]
-
+                trend_status = compute_ema_supertrend_status(cdf[cdf["date"] <= active_dt])
         except Exception:
             continue
 
@@ -406,6 +396,7 @@ def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: d
         "Symbol": sym,
         "Date": active_dt.strftime("%d/%m/%Y"),
         "Lot_Size": int(divisor),
+        "Trend (ST+200EMA)": trend_status,
         "Fyers_Prev_Close": round(prev_close, 2) if pd.notna(prev_close) else np.nan,
         "Fyers_Act_Close": round(day_end_close, 2) if pd.notna(day_end_close) else np.nan,
         "Morn Price Chg %": round(morn_price_chg, 2) if pd.notna(morn_price_chg) else np.nan,
@@ -449,7 +440,6 @@ def run_fyers_batch_scan(fyers, ref_df: pd.DataFrame, prev_dt: dt.date, active_d
 
     progress.empty()
     return pd.DataFrame(results)
-
 ACTIONABLE_SETUPS = [
     "🚀 Strong Long Buildup",
     "🔥 Short Covering Squeeze",
@@ -548,7 +538,7 @@ with st.sidebar:
     )
 
     st.header("2B. Upload CM Delivery Files")
-    st.caption("Upload `CSQR_M_*.csv`, `sec_bhavdata_full_*.csv`, or `MTO_*.DAT` for Delivery AI & Scanner.")
+    st.caption("Upload `sec_bhavdata_full_*.csv` (**Full Bhavcopy and Security Deliverable data**) or `MTO_*.DAT`.")
     uploaded_cm_files = st.file_uploader(
         "Drop CM Delivery Files (.csv, .dat, .zip)",
         type=["csv", "dat", "zip"],
@@ -574,21 +564,16 @@ with st.sidebar:
 st.markdown("## 📊 Fut & Delivery AI Scanner")
 
 if not uploaded_fo_files:
-    st.info("👈 Upload your 20–25 days of **NSE F&O UDiFF Bhavcopy** files in **2A** (and optionally CM Delivery files in **2B**) in the sidebar to begin.")
+    st.info("👈 Upload your 20–25 days of **NSE F&O UDiFF Bhavcopy** files in **2A** (and **Full Bhavcopy and Security Deliverable data** in **2B**) in the sidebar to begin.")
     st.stop()
 
-fo_payloads = []
-for uf in uploaded_fo_files:
-    b, name = read_uploaded_csv_or_zip(uf)
-    if b:
-        fo_payloads.append((name, b))
+fo_payloads = [read_uploaded_csv_or_zip(uf) for uf in uploaded_fo_files]
+fo_payloads = [(n, b) for b, n in fo_payloads if b]
 
 cm_payloads = []
 if uploaded_cm_files:
-    for uf in uploaded_cm_files:
-        b, name = read_uploaded_csv_or_zip(uf)
-        if b:
-            cm_payloads.append((name, b))
+    raw_cm = [read_uploaded_csv_or_zip(uf) for uf in uploaded_cm_files]
+    cm_payloads = [(n, b) for b, n in raw_cm if b]
 
 fo_df = process_fo_files(fo_payloads)
 cm_df = process_cm_files(cm_payloads) if cm_payloads else pd.DataFrame()
@@ -597,7 +582,6 @@ if fo_df.empty:
     st.error("No valid NSE F&O UDiFF Bhavcopy files detected in **2A**. Ensure files contain `FinInstrmTp` and `TckrSymb`.")
     st.stop()
 
-# Enrich missing Lot_Size from Fyers Symbol Master
 fyers_lots_map = fetch_fyers_lot_sizes()
 if fyers_lots_map:
     fo_df["Lot_Size"] = np.where(
@@ -610,7 +594,7 @@ available_dates = sorted(fo_df["TradDt"].unique())
 latest_bhav_date = available_dates[-1]
 
 # ==========================================
-# TOP DATE PICKERS (SUPPORTS LIVE + HOLIDAY BACKTESTING)
+# TOP DATE PICKERS (LIVE + HOLIDAY BACKTESTING)
 # ==========================================
 d_col1, d_col2, d_col3, d_col4 = st.columns([1.4, 1.4, 1.6, 1.4])
 
@@ -619,7 +603,7 @@ with d_col1:
     active_date = st.date_input(
         "Active Date (Live / Backtest Day)",
         value=default_act,
-        help="Pick today/next trading day for live prep, or pick any past trading day (e.g. 16/12/2026) to backtest."
+        help="Pick today/next trading day for live prep, or pick any past trading day to backtest."
     )
 
 prior_bhav_dates = [d for d in available_dates if d < active_date]
@@ -629,7 +613,7 @@ with d_col2:
     prev_ref_date = st.date_input(
         "Previous Reference Date (EOD Base)",
         value=default_prev_date,
-        help="The prior trading day's EOD baseline (e.g. 15/12/2026 when testing 16/12/2026)."
+        help="The prior trading day's EOD baseline."
     )
 
 with d_col3:
@@ -653,7 +637,6 @@ latest_fo_snap = fo_df[(fo_df["TradDt"] == snap_date_to_use) & (fo_df["FinInstrm
 if auto_skip_expired:
     latest_fo_snap = latest_fo_snap[latest_fo_snap["Near_Expiry"] >= active_date].copy()
 
-# Dynamic EOD Price & Live Price Column Headers & Lookup Maps
 prev_eod_col_label = f"EOD Price ({prev_ref_date.strftime('%d/%m/%Y')})"
 act_eod_col_label = f"EOD Price ({active_date.strftime('%d/%m/%Y')})"
 live_ltp_col_label = "Live Price (LTP)"
@@ -667,7 +650,7 @@ act_bhav_close_map = fo_df[(fo_df["TradDt"] == active_date) & (fo_df["FinInstrmT
 tab1, tab2, tab3 = st.tabs(["📊 Fut AI Summary", "📦 Delivery AI Summary", "🔍 Delivery Scanner"])
 
 # ==========================================
-# TAB 1: FUT AI SUMMARY (SNIPER + MORNING & EVENING SCANNERS)
+# TAB 1: FUT AI SUMMARY
 # ==========================================
 with tab1:
     if data_source_mode == "Live / Fyers Intraday Backtest":
@@ -677,24 +660,15 @@ with tab1:
             if not fyers_client_id or not fyers_access_token:
                 st.warning("Please enter your **Fyers App ID** and **Access Token (Daily JWT)** in the sidebar.")
             elif active_date <= prev_ref_date:
-                st.warning("**Active Date** must be after **Previous Reference Date** (e.g. Active: `16/12/2026`, Previous: `15/12/2026`).")
+                st.warning("**Active Date** must be after **Previous Reference Date**.")
             else:
                 fyers = fyersModel.FyersModel(client_id=fyers_client_id.strip(), token=fyers_access_token.strip(), is_async=False, log_path="")
                 scan_df = run_fyers_batch_scan(fyers, latest_fo_snap, prev_ref_date, active_date, oi_mode)
                 st.session_state["live_scan_df"] = scan_df
 
         scan_df = st.session_state.get("live_scan_df", pd.DataFrame()).copy()
-
-        if not scan_df.empty and "Lot_Size" not in scan_df.columns and fyers_lots_map:
-            lot_series = scan_df["Symbol"].map(fyers_lots_map).fillna(1.0)
-            for col in [
-                "Prev Late Vol (2-3:40)", "Prev Late OI (2-3:40)",
-                "Morning Vol Chg (9:15-2:00)", "Morning OI Chg (9:15-2:00)",
-                "Late Vol Chg (2:00-3:40)", "Late OI Chg (2:00-3:40)"
-            ]:
-                scan_df[col] = (scan_df[col] / lot_series).round().astype(int)
-            scan_df["Lot_Size"] = lot_series.astype(int)
-            st.session_state["live_scan_df"] = scan_df
+        if not scan_df.empty and "Trend (ST+200EMA)" not in scan_df.columns:
+            scan_df["Trend (ST+200EMA)"] = "—"
     else:
         oi_col = "Near_OI_Chg" if oi_mode == "Current Month Futures" else "Comb_OI_Chg"
         vol_col = "Near_Vol" if oi_mode == "Current Month Futures" else "Comb_Vol"
@@ -709,6 +683,7 @@ with tab1:
             "Symbol": replay["TckrSymb"],
             "Date": replay_act_dt.strftime("%d/%m/%Y"),
             "Lot_Size": lots.astype(int),
+            "Trend (ST+200EMA)": "EOD Mode",
             "Fyers_Prev_Close": replay["Prev_Close_Val"],
             "Fyers_Act_Close": replay["Near_Close"],
             "Morn Price Chg %": replay["Price_Chg_Pct"].round(2),
@@ -756,15 +731,9 @@ with tab1:
         scan_df["Morn_OI_Pct"] = ((scan_df["Morning OI Chg (9:15-2:00)"] / scan_df["EOD_Total_OI_Lots"]) * 100).round(2)
         scan_df["Late_OI_Pct"] = ((scan_df["Late OI Chg (2:00-3:40)"] / scan_df["EOD_Total_OI_Lots"]) * 100).round(2)
 
-        scan_df["Morning Setup"] = scan_df.apply(
-            lambda r: classify_intraday_setup(r["Morn Price Chg %"], r["Morn_OI_Pct"]), axis=1
-        )
-        scan_df["Evening Setup"] = scan_df.apply(
-            lambda r: classify_intraday_setup(r["Price Chg %"], r["Late_OI_Pct"]), axis=1
-        )
-        scan_df["Intraday Setup"] = scan_df.apply(
-            lambda r: classify_intraday_setup(r["Price Chg %"], r["Morn_OI_Pct"]), axis=1
-        )
+        scan_df["Morning Setup"] = scan_df.apply(lambda r: classify_intraday_setup(r["Morn Price Chg %"], r["Morn_OI_Pct"]), axis=1)
+        scan_df["Evening Setup"] = scan_df.apply(lambda r: classify_intraday_setup(r["Price Chg %"], r["Late_OI_Pct"]), axis=1)
+        scan_df["Intraday Setup"] = scan_df.apply(lambda r: classify_intraday_setup(r["Price Chg %"], r["Morn_OI_Pct"]), axis=1)
         scan_df["Conviction Score"] = (scan_df["Price Chg %"].abs() * 15 + scan_df["Morn_OI_Pct"].abs() * 10).round(1)
 
         sniper_df = (
@@ -776,7 +745,7 @@ with tab1:
         st.markdown(f"""
         <div class="section-card">
             <span class="badge-count">Top {len(sniper_df)} High-Conviction Trades</span>
-            <h4 style="margin:0; color:#f8fafc;">🎯 Live Intraday Sniper Picks (Price + OI % Surge)</h4>
+            <h4 style="margin:0; color:#f8fafc;">🎯 Live Intraday Sniper Picks (Price + OI % Surge + 15m ST/200EMA)</h4>
         </div>
         """, unsafe_allow_html=True)
 
@@ -788,7 +757,7 @@ with tab1:
 
         if not sniper_df.empty:
             sniper_cols = (
-                ["Symbol", "Intraday Setup", "Conviction Score"]
+                ["Symbol", "Intraday Setup", "Trend (ST+200EMA)", "Conviction Score"]
                 + price_cols_to_show
                 + ["Price Chg %", "Morn_OI_Pct", "Late_OI_Pct", "Morning OI Chg (9:15-2:00)", "Late OI Chg (2:00-3:40)"]
             )
@@ -808,13 +777,28 @@ with tab1:
                 use_container_width=True,
                 hide_index=True
             )
-            watchlist_str = ",".join([f"NSE:{s}-EQ" for s in sniper_df["Symbol"]])
-            st.download_button(
-                label="📥 Download Top 5 Sniper Watchlist (Fyers / TradingView CSV)",
-                data=watchlist_str,
-                file_name=f"sniper_watchlist_{active_date.strftime('%Y%m%d')}.txt",
-                mime="text/plain"
-            )
+            w_col1, w_col2 = st.columns(2)
+            with w_col1:
+                watchlist_txt = ",".join([f"NSE:{s}-EQ" for s in sniper_df["Symbol"]])
+                st.download_button(
+                    label="📥 Download TradingView Watchlist (.txt)",
+                    data=watchlist_txt,
+                    file_name=f"tv_sniper_{active_date.strftime('%Y%m%d')}.txt",
+                    mime="text/plain",
+                    use_container_width=True
+                )
+            with w_col2:
+                fyers_json = json.dumps({
+                    "name": f"Sniper_{active_date.strftime('%d_%b')}",
+                    "symbols": [f"NSE:{s}-EQ" for s in sniper_df["Symbol"]]
+                }, indent=2)
+                st.download_button(
+                    label="📥 Download Fyers Watchlist (.json)",
+                    data=fyers_json,
+                    file_name=f"fyers_sniper_{active_date.strftime('%Y%m%d')}.json",
+                    mime="application/json",
+                    use_container_width=True
+                )
         else:
             st.info("No stocks currently meet the strict ≥1.2% Price + ≥3.0% OI Surge Sniper threshold.")
 
@@ -825,7 +809,7 @@ with tab1:
             default=ACTIONABLE_SETUPS
         )
 
-        # --- MORNING SCANNER (9:15 - 2:00 SESSION) ---
+        # MORNING SCANNER
         morn_df = scan_df[
             (scan_df["Morning OI Chg (9:15-2:00)"] >= min_morn_oi_lots)
             & (scan_df["Morning Setup"].isin(selected_setups))
@@ -864,7 +848,7 @@ with tab1:
             height=380
         )
 
-        # --- EVENING SCANNER (2:00 - 3:40 SESSION) ---
+        # EVENING SCANNER
         eve_df = scan_df[
             (scan_df["Late OI Chg (2:00-3:40)"] >= min_eve_oi_lots)
             & (scan_df["Evening Setup"].isin(selected_setups))
@@ -905,9 +889,9 @@ with tab1:
         st.info(f"Click **Run Fyers Intraday Scan ({active_date.strftime('%d/%m/%Y')} vs {prev_ref_date.strftime('%d/%m/%Y')})** above to fetch the `9:15–2:00` and `2:00–3:40` sessions.")
 
 # ==========================================
-# HELPER: MERGE 20-25 DAY F&O + CM DELIVERY BASELINE
+# HELPER: DELIVERY ANALYTICS (SYNCED TO ACTIVE DATE + CONSECUTIVE SURGE)
 # ==========================================
-def build_delivery_analytics(fo_data: pd.DataFrame, cm_data: pd.DataFrame, mode: str) -> pd.DataFrame:
+def build_delivery_analytics(fo_data: pd.DataFrame, cm_data: pd.DataFrame, mode: str, target_date: dt.date) -> pd.DataFrame:
     if cm_data.empty:
         return pd.DataFrame()
 
@@ -919,12 +903,24 @@ def build_delivery_analytics(fo_data: pd.DataFrame, cm_data: pd.DataFrame, mode:
     if merged.empty:
         return pd.DataFrame()
 
-    merged = merged.sort_values(["TckrSymb", "TradDt"])
+    merged = merged.sort_values(["TckrSymb", "TradDt"]).reset_index(drop=True)
 
+    # 20-day rolling baseline
     merged["Avg_20D_Deliv_Qty"] = merged.groupby("TckrSymb")["Deliv_Qty"].transform(lambda s: s.rolling(20, min_periods=1).mean())
     merged["Avg_20D_Deliv_Pct"] = merged.groupby("TckrSymb")["Deliv_Pct"].transform(lambda s: s.rolling(20, min_periods=1).mean())
     merged["Deliv_Spike_X"] = np.where(merged["Avg_20D_Deliv_Qty"] > 0, merged["Deliv_Qty"] / merged["Avg_20D_Deliv_Qty"], 1.0)
     merged["OI_Chg_Pct"] = np.where((merged[tot_oi_col] - merged[oi_col]) > 0, (merged[oi_col] / (merged[tot_oi_col] - merged[oi_col])) * 100.0, 0.0)
+
+    # Consecutive Days Delivery Volume > 1.2x 20D Avg
+    merged["Is_Surge"] = (merged["Deliv_Spike_X"] >= 1.2).astype(int)
+    def calc_streak(s):
+        streak = []
+        cnt = 0
+        for v in s:
+            cnt = cnt + 1 if v == 1 else 0
+            streak.append(cnt)
+        return streak
+    merged["Surge_Days"] = merged.groupby("TckrSymb")["Is_Surge"].transform(calc_streak)
 
     def classify_setup(row):
         p = row["Price_Chg_Pct"]
@@ -950,19 +946,22 @@ def build_delivery_analytics(fo_data: pd.DataFrame, cm_data: pd.DataFrame, mode:
         merged["Deliv_Spike_X"].clip(0, 4) * 15
         + (merged["Deliv_Pct"] / 100.0) * 25
         + merged["OI_Chg_Pct"].abs().clip(0, 15) * 1.5
+        + merged["Surge_Days"].clip(0, 5) * 4
     ).round(1)
 
-    latest_dt = merged["TradDt"].max()
-    return merged[merged["TradDt"] == latest_dt].copy()
+    # Sync to target_date (or latest available date <= target_date)
+    valid_dts = [d for d in merged["TradDt"].unique() if d <= target_date]
+    eval_dt = max(valid_dts) if valid_dts else merged["TradDt"].max()
+    return merged[merged["TradDt"] == eval_dt].copy()
 
 # ==========================================
 # TAB 2: DELIVERY AI SUMMARY
 # ==========================================
 with tab2:
     if cm_df.empty:
-        st.warning("Upload **CM Delivery files** (`CSQR_M_*.csv`, `sec_bhavdata_full_*.csv`, or `MTO_*.DAT`) in **2B** in the sidebar to unlock Delivery AI Summary.")
+        st.warning("Upload **Full Bhavcopy and Security Deliverable data** (`sec_bhavdata_full_*.csv`) or `MTO_*.DAT` in **2B** to unlock Delivery AI Summary.")
     else:
-        deliv_summary = build_delivery_analytics(fo_df, cm_df, oi_mode)
+        deliv_summary = build_delivery_analytics(fo_df, cm_df, oi_mode, active_date)
         if deliv_summary.empty:
             st.warning("No overlapping dates found between your F&O Bhavcopy files (2A) and CM Delivery files (2B).")
         else:
@@ -970,7 +969,7 @@ with tab2:
             top_ai = deliv_summary.sort_values(by="AI_Score", ascending=False).head(30)
 
             disp_cols = [
-                "TckrSymb", "TradDt", "AI_Signal", "AI_Score",
+                "TckrSymb", "TradDt", "AI_Signal", "AI_Score", "Surge_Days",
                 "Price_Chg_Pct", "OI_Chg_Pct", oi_col,
                 "Deliv_Pct", "Avg_20D_Deliv_Pct", "Deliv_Spike_X"
             ]
@@ -979,6 +978,7 @@ with tab2:
                 "TradDt": "Date",
                 "AI_Signal": "AI Institutional Setup",
                 "AI_Score": "AI Score",
+                "Surge_Days": "Surge Streak (Days)",
                 "Price_Chg_Pct": "Price Chg %",
                 "OI_Chg_Pct": "Fut OI Chg %",
                 oi_col: "Fut OI Chg",
@@ -991,7 +991,7 @@ with tab2:
             st.markdown(f"""
             <div class="section-card">
                 <span class="badge-count">{len(out_df)} High-Conviction Stocks</span>
-                <h4 style="margin:0; color:#f8fafc;">Delivery + Futures AI Institutional Summary</h4>
+                <h4 style="margin:0; color:#f8fafc;">Delivery + Futures AI Institutional Summary (Synced to {out_df['Date'].iloc[0]})</h4>
             </div>
             """, unsafe_allow_html=True)
 
@@ -1017,35 +1017,39 @@ with tab2:
 # ==========================================
 with tab3:
     if cm_df.empty:
-        st.warning("Upload **CM Delivery files** (`CSQR_M_*.csv`, `sec_bhavdata_full_*.csv`, or `MTO_*.DAT`) in **2B** in the sidebar to use the Delivery Scanner.")
+        st.warning("Upload **Full Bhavcopy and Security Deliverable data** (`sec_bhavdata_full_*.csv`) or `MTO_*.DAT` in **2B** to use the Delivery Scanner.")
     else:
-        deliv_all = build_delivery_analytics(fo_df, cm_df, oi_mode)
+        deliv_all = build_delivery_analytics(fo_df, cm_df, oi_mode, active_date)
         if not deliv_all.empty:
-            c1, c2, c3 = st.columns(3)
+            c1, c2, c3, c4 = st.columns(4)
             with c1:
-                min_spike = st.slider("Min Delivery Volume Spike vs 20D Avg (x)", 1.0, 5.0, 1.5, 0.1)
+                min_spike = st.slider("Min Delivery Vol Spike (x)", 1.0, 5.0, 1.4, 0.1)
             with c2:
+                min_streak = st.number_input("Min Consecutive Surge Days", min_value=0, max_value=10, value=1, step=1)
+            with c3:
                 setup_filter = st.multiselect(
                     "Filter by AI Setup",
                     options=deliv_all["AI_Signal"].unique().tolist(),
                     default=deliv_all["AI_Signal"].unique().tolist()
                 )
-            with c3:
-                sort_col = st.selectbox("Sort By", ["Deliv Vol Spike (x)", "Deliv %", "Price Chg %", "Fut OI Chg %"])
+            with c4:
+                sort_col = st.selectbox("Sort By", ["Deliv Vol Spike (x)", "Surge Streak (Days)", "Deliv %", "Price Chg %", "Fut OI Chg %"])
 
             filtered = deliv_all[
                 (deliv_all["Deliv_Pct"] >= min_deliv_pct) &
                 (deliv_all["Deliv_Spike_X"] >= min_spike) &
+                (deliv_all["Surge_Days"] >= min_streak) &
                 (deliv_all["AI_Signal"].isin(setup_filter))
             ].copy()
 
             scanner_table = filtered[[
-                "TckrSymb", "TradDt", "Price_Chg_Pct", "Deliv_Qty", "Avg_20D_Deliv_Qty",
+                "TckrSymb", "TradDt", "Price_Chg_Pct", "Surge_Days", "Deliv_Qty", "Avg_20D_Deliv_Qty",
                 "Deliv_Spike_X", "Deliv_Pct", "Avg_20D_Deliv_Pct", "OI_Chg_Pct", "AI_Signal"
             ]].rename(columns={
                 "TckrSymb": "Symbol",
                 "TradDt": "Date",
                 "Price_Chg_Pct": "Price Chg %",
+                "Surge_Days": "Surge Streak (Days)",
                 "Deliv_Qty": "Deliverable Qty",
                 "Avg_20D_Deliv_Qty": "20D Avg Deliv Qty",
                 "Deliv_Spike_X": "Deliv Vol Spike (x)",
@@ -1058,7 +1062,7 @@ with tab3:
             st.markdown(f"""
             <div class="section-card">
                 <span class="badge-count">{len(scanner_table)} Stocks Matched</span>
-                <h4 style="margin:0; color:#f8fafc;">20-Day Delivery & Futures Breakout Scanner</h4>
+                <h4 style="margin:0; color:#f8fafc;">20-Day Delivery & Futures Breakout Scanner (Synced to {deliv_all['TradDt'].iloc[0]})</h4>
             </div>
             """, unsafe_allow_html=True)
 
