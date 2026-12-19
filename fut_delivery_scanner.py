@@ -148,7 +148,7 @@ def parse_fo_udiff(raw_bytes: bytes, filename: str) -> pd.DataFrame:
     fut["XpryDt"] = pd.to_datetime(fut["XpryDt"]).dt.date
     fut["TckrSymb"] = fut["TckrSymb"].astype(str).str.strip()
 
-    for col in ["ClsPric", "PrvsClsgPric", "OpnIntrst", "ChngInOpnIntrst", "TtlTradgVol", "NewBrdLotSz"]:
+    for col in ["ClsPric", "PrvsClsgPric", "HghPric", "LwPric", "OpnIntrst", "ChngInOpnIntrst", "TtlTradgVol", "NewBrdLotSz"]:
         if col not in fut.columns:
             fut[col] = 0.0
         else:
@@ -165,11 +165,13 @@ def parse_fo_udiff(raw_bytes: bytes, filename: str) -> pd.DataFrame:
     )
 
     near_clean = near[[
-        "TradDt", "TckrSymb", "FinInstrmTp", "XpryDt", "ClsPric", "Price_Chg_Pct",
+        "TradDt", "TckrSymb", "FinInstrmTp", "XpryDt", "ClsPric", "HghPric", "LwPric", "Price_Chg_Pct",
         "OpnIntrst", "ChngInOpnIntrst", "TtlTradgVol", "NewBrdLotSz"
     ]].rename(columns={
         "XpryDt": "Near_Expiry",
         "ClsPric": "Near_Close",
+        "HghPric": "Near_High",
+        "LwPric": "Near_Low",
         "OpnIntrst": "Near_OI",
         "ChngInOpnIntrst": "Near_OI_Chg",
         "TtlTradgVol": "Near_Vol",
@@ -1386,26 +1388,75 @@ with tab4:
                 st.session_state["trade_journal"] = updated_j
                 save_journal_df(updated_j)
                 st.success(f"Logged **{j_sym} ({j_dir})** at `₹{j_entry:,.2f}`!")
-
-    # Compute Automated T+1 & Latest Bhavcopy Returns for All Logged Trades
+                
+    # Compute Automated SL, Target, High/Low Hit Check & Returns
     j_df = st.session_state["trade_journal"].copy()
     if not j_df.empty:
         fo_stf_lookup = fo_df[fo_df["FinInstrmTp"] == "STF"].sort_values("TradDt")
 
+        sl_prices, tgt_prices = [], []
         t1_prices, t1_returns, latest_prices, latest_returns, trade_outcomes = [], [], [], [], []
+
         for _, row in j_df.iterrows():
             sym = str(row["Symbol"]).strip().upper()
             sig_dt = pd.to_datetime(row["Signal Date"]).date()
             entry_p = float(row["Entry Price"])
             man_exit = pd.to_numeric(row["Exit Price (Manual)"], errors="coerce")
-            mult = 1.0 if row["Direction"] == "LONG" else -1.0
+            is_long = (row["Direction"] == "LONG")
+            mult = 1.0 if is_long else -1.0
+
+            # Pick Intraday vs Swing SL/Target % based on Source Tab
+            is_intraday = "Fut AI" in str(row["Source Tab"])
+            sl_p = intra_sl_pct if is_intraday else swing_sl_pct
+            tgt_p = intra_tgt_pct if is_intraday else swing_tgt_pct
+
+            sl_val = round(entry_p * (1 - sl_p / 100.0), 2) if is_long else round(entry_p * (1 + sl_p / 100.0), 2)
+            tgt_val = round(entry_p * (1 + tgt_p / 100.0), 2) if is_long else round(entry_p * (1 - tgt_p / 100.0), 2)
+            sl_prices.append(sl_val)
+            tgt_prices.append(tgt_val)
 
             sym_hist = fo_stf_lookup[(fo_stf_lookup["TckrSymb"] == sym) & (fo_stf_lookup["TradDt"] > sig_dt)]
             t1_close = sym_hist["Near_Close"].iloc[0] if not sym_hist.empty else np.nan
             lat_close = sym_hist["Near_Close"].iloc[-1] if not sym_hist.empty else np.nan
 
-            # If manual exit is provided, use it for realized return
-            eval_exit = man_exit if (pd.notna(man_exit) and man_exit > 0) else lat_close
+            # Check day-by-day High/Low after entry to detect 🎯 Target Hit vs 🛑 SL Hit
+            hit_badge = ""
+            hit_exit_price = np.nan
+            if not sym_hist.empty:
+                for _, h_row in sym_hist.iterrows():
+                    day_high = h_row.get("Near_High", h_row["Near_Close"])
+                    day_low = h_row.get("Near_Low", h_row["Near_Close"])
+                    if day_high <= 0:
+                        day_high = h_row["Near_Close"]
+                    if day_low <= 0:
+                        day_low = h_row["Near_Close"]
+
+                    if is_long:
+                        if day_low <= sl_val:
+                            hit_badge = f"🛑 SL Hit ({h_row['TradDt'].strftime('%d/%m')})"
+                            hit_exit_price = sl_val
+                            break
+                        elif day_high >= tgt_val:
+                            hit_badge = f"🎯 Target Hit ({h_row['TradDt'].strftime('%d/%m')})"
+                            hit_exit_price = tgt_val
+                            break
+                    else:
+                        if day_high >= sl_val:
+                            hit_badge = f"🛑 SL Hit ({h_row['TradDt'].strftime('%d/%m')})"
+                            hit_exit_price = sl_val
+                            break
+                        elif day_low <= tgt_val:
+                            hit_badge = f"🎯 Target Hit ({h_row['TradDt'].strftime('%d/%m')})"
+                            hit_exit_price = tgt_val
+                            break
+
+            # Priority for Exit Price: Manual Exit > SL/Target Hit Price > Latest Bhavcopy Close
+            if pd.notna(man_exit) and man_exit > 0:
+                eval_exit = man_exit
+            elif pd.notna(hit_exit_price):
+                eval_exit = hit_exit_price
+            else:
+                eval_exit = lat_close
 
             t1_ret = ((t1_close - entry_p) / entry_p * 100.0 * mult) if (pd.notna(t1_close) and entry_p > 0) else np.nan
             lat_ret = ((eval_exit - entry_p) / entry_p * 100.0 * mult) if (pd.notna(eval_exit) and entry_p > 0) else np.nan
@@ -1415,42 +1466,58 @@ with tab4:
             latest_prices.append(eval_exit)
             latest_returns.append(round(lat_ret, 2) if pd.notna(lat_ret) else np.nan)
 
-            if pd.isna(lat_ret):
-                trade_outcomes.append("⏳ Open / Pending Next Day")
+            if hit_badge:
+                trade_outcomes.append(hit_badge)
+            elif pd.isna(lat_ret):
+                trade_outcomes.append("⏳ Pending Next Day")
             elif lat_ret > 0.3:
-                trade_outcomes.append("🏆 Winner")
+                trade_outcomes.append("🟢 Running Profit")
             elif lat_ret < -0.3:
-                trade_outcomes.append("❌ Stop / Loss")
+                trade_outcomes.append("🔴 Running Loss")
             else:
-                trade_outcomes.append("➖ Breakeven")
+                trade_outcomes.append("➖ Flat / Open")
 
+        j_df["Stop Loss"] = sl_prices
+        j_df["Target"] = tgt_prices
         j_df["T+1 Close"] = t1_prices
         j_df["T+1 Return %"] = t1_returns
         j_df["Exit / Latest Close"] = latest_prices
         j_df["Net Return %"] = latest_returns
-        j_df["Status"] = trade_outcomes
+        j_df["Outcome"] = trade_outcomes
 
         # Summary KPI Metrics
         closed_rets = j_df["Net Return %"].dropna()
-        m1, m2, m3, m4 = st.columns(4)
+        tgt_hits = j_df["Outcome"].str.contains("Target Hit").sum()
+        sl_hits = j_df["Outcome"].str.contains("SL Hit").sum()
+
+        m1, m2, m3, m4, m5 = st.columns(5)
         with m1:
             st.metric("Total Logged Trades", len(j_df))
         with m2:
             win_rate = ((closed_rets > 0).sum() / len(closed_rets) * 100.0) if len(closed_rets) > 0 else 0.0
             st.metric("Win Rate", f"{win_rate:.1f}%")
         with m3:
+            st.metric("🎯 Target / 🛑 SL Hits", f"{tgt_hits} / {sl_hits}")
+        with m4:
             avg_ret = closed_rets.mean() if len(closed_rets) > 0 else 0.0
             st.metric("Avg Return / Trade", f"{avg_ret:+.2f}%")
-        with m4:
+        with m5:
             cum_ret = closed_rets.sum() if len(closed_rets) > 0 else 0.0
             st.metric("Cumulative Return %", f"{cum_ret:+.2f}%")
 
+        ordered_j_cols = [
+            "Signal Date", "Symbol", "Direction", "Source Tab", "Setup",
+            "Entry Price", "Stop Loss", "Target", "Outcome",
+            "T+1 Close", "T+1 Return %", "Exit / Latest Close", "Net Return %", "Notes"
+        ]
+
         st.dataframe(
-            j_df.style
+            j_df[ordered_j_cols].style
             .map(color_pos_neg, subset=["T+1 Return %", "Net Return %"])
             .format({
                 "Entry Price": "{:,.2f}",
-                "Exit Price (Manual)": lambda x: f"{x:,.2f}" if pd.notna(x) else "Auto",
+                "Stop Loss": "{:,.2f}",
+                "Target": "{:,.2f}",
                 "T+1 Close": lambda x: f"{x:,.2f}" if pd.notna(x) else "—",
                 "T+1 Return %": lambda x: f"{x:+.2f}%" if pd.notna(x) else "—",
                 "Exit / Latest Close": lambda x: f"{x:,.2f}" if pd.notna(x) else "—",
@@ -1460,7 +1527,7 @@ with tab4:
             hide_index=True,
             height=400
         )
-
+    
         b1, b2, b3 = st.columns([1.5, 1.5, 1])
         with b1:
             st.download_button(
