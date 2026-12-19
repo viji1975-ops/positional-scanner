@@ -837,6 +837,8 @@ with tab1:
             .sort_values("Conviction Score", ascending=False)
             .head(5)
         )
+        ref_price_col = live_ltp_col_label if (live_ltp_col_label in scan_df.columns and scan_df[live_ltp_col_label].notna().any()) else prev_eod_col_label
+        sniper_df = attach_sl_target(sniper_df, ref_price_col, "Intraday Setup", intra_sl_pct, intra_tgt_pct)
 
         st.markdown(f"""
         <div class="section-card">
@@ -849,14 +851,17 @@ with tab1:
             prev_eod_col_label: "{:,.2f}",
             act_eod_col_label: lambda x: f"{x:,.2f}" if pd.notna(x) else "",
             live_ltp_col_label: lambda x: f"{x:,.2f}" if pd.notna(x) else "",
+            "Stop Loss": lambda x: f"{x:,.2f}" if pd.notna(x) else "",
+            "Target": lambda x: f"{x:,.2f}" if pd.notna(x) else "",
         }
 
         if not sniper_df.empty:
             sniper_cols = (
                 ["Symbol", "Intraday Setup", "Trend (ST+200EMA)", "Conviction Score"]
                 + price_cols_to_show
-                + ["Price Chg %", "Morn_OI_Pct", "Late_OI_Pct", "Morning OI Chg (9:15-2:00)", "Late OI Chg (2:00-3:40)"]
+                + ["Stop Loss", "Target", "Price Chg %", "Morn_OI_Pct", "Late_OI_Pct", "Morning OI Chg (9:15-2:00)", "Late OI Chg (2:00-3:40)"]
             )
+
             sniper_fmt = {
                 **base_price_fmt,
                 "Conviction Score": "{:.1f}",
@@ -912,13 +917,14 @@ with tab1:
         ].copy()
         morn_df = morn_df.sort_values(by="Morning OI Chg (9:15-2:00)", ascending=False).head(int(morn_top_n))
         morn_df["Price Chg %"] = morn_df["Morn Price Chg %"]
-        morn_df["Intraday Setup"] = morn_df["Morning Setup"]
+        morn_df = attach_sl_target(morn_df, ref_price_col, "Intraday Setup", intra_sl_pct, intra_tgt_pct)
 
         morn_cols = (
             ["Symbol", "Date", "Intraday Setup"]
             + price_cols_to_show
-            + ["Price Chg %", "Prev Late Vol (2-3:40)", "Prev Late OI (2-3:40)", "Morning Vol Chg (9:15-2:00)", "Morning OI Chg (9:15-2:00)"]
+            + ["Stop Loss", "Target", "Price Chg %", "Prev Late Vol (2-3:40)", "Prev Late OI (2-3:40)", "Morning Vol Chg (9:15-2:00)", "Morning OI Chg (9:15-2:00)"]
         )
+
         morn_fmt = {
             **base_price_fmt,
             "Price Chg %": "{:.2f}%",
@@ -950,13 +956,14 @@ with tab1:
             & (scan_df["Evening Setup"].isin(selected_setups))
         ].copy()
         eve_df = eve_df.sort_values(by="Late OI Chg (2:00-3:40)", ascending=False)
-        eve_df["Intraday Setup"] = eve_df["Evening Setup"]
+        eve_df = attach_sl_target(eve_df, ref_price_col, "Intraday Setup", intra_sl_pct, intra_tgt_pct)
 
         eve_cols = (
             ["Symbol", "Date", "Intraday Setup"]
             + price_cols_to_show
-            + ["Price Chg %", "Morning OI Chg (9:15-2:00)", "Late OI Chg (2:00-3:40)", "Morning Vol Chg (9:15-2:00)", "Late Vol Chg (2:00-3:40)"]
+            + ["Stop Loss", "Target", "Price Chg %", "Morning OI Chg (9:15-2:00)", "Late OI Chg (2:00-3:40)", "Morning Vol Chg (9:15-2:00)", "Late Vol Chg (2:00-3:40)"]
         )
+
         eve_fmt = {
             **base_price_fmt,
             "Price Chg %": "{:.2f}%",
