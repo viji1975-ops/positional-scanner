@@ -259,12 +259,13 @@ def extract_auth_code(raw_input: str) -> str:
             return qs["auth_code"][0]
     return val
 
-def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: dt.date, prev_dt: dt.date, active_dt: dt.date, mode: str):
+def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: dt.date, lot_size: float, prev_dt: dt.date, active_dt: dt.date, mode: str):
     symbols_to_fetch = [build_fyers_fut_symbol(sym, near_exp)]
     if mode == "Combined (Near + Next Month)" and pd.notna(next_exp):
         symbols_to_fetch.append(build_fyers_fut_symbol(sym, next_exp))
 
-    # Look back 4 calendar days from prev_dt to handle weekends/holidays cleanly
+    divisor = lot_size if (pd.notna(lot_size) and lot_size > 0) else 1.0
+
     range_from = (prev_dt - dt.timedelta(days=4)).strftime("%Y-%m-%d")
     range_to = active_dt.strftime("%Y-%m-%d")
 
@@ -274,8 +275,10 @@ def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: d
     tot_morn_oi_chg = 0.0
     tot_eve_vol = 0.0
     tot_eve_oi_chg = 0.0
-    latest_close = np.nan
+
     prev_close = np.nan
+    morn_end_close = np.nan
+    day_end_close = np.nan
 
     for f_sym in symbols_to_fetch:
         if not f_sym:
@@ -306,14 +309,6 @@ def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: d
             cdf = cdf.sort_values("dt_ist").reset_index(drop=True)
             cdf["oi_chg"] = cdf["oi"].diff().fillna(0.0)
 
-            if f_sym == symbols_to_fetch[0]:
-                prev_day_df = cdf[cdf["date"] == prev_dt]
-                act_day_df = cdf[cdf["date"] == active_dt]
-                if not prev_day_df.empty:
-                    prev_close = prev_day_df["close"].iloc[-1]
-                if not act_day_df.empty:
-                    latest_close = act_day_df["close"].iloc[-1]
-
             p_late = cdf[(cdf["date"] == prev_dt) & (cdf["time"] >= dt.time(14, 0)) & (cdf["time"] <= dt.time(15, 40))]
             tot_prev_late_vol += p_late["volume"].sum()
             tot_prev_late_oi_chg += p_late["oi_chg"].sum()
@@ -326,21 +321,33 @@ def fetch_single_symbol_intraday(fyers, sym: str, near_exp: dt.date, next_exp: d
             tot_eve_vol += a_eve["volume"].sum()
             tot_eve_oi_chg += a_eve["oi_chg"].sum()
 
+            if f_sym == symbols_to_fetch[0]:
+                prev_day_df = cdf[cdf["date"] == prev_dt]
+                act_day_df = cdf[cdf["date"] == active_dt]
+                if not prev_day_df.empty:
+                    prev_close = prev_day_df["close"].iloc[-1]
+                if not a_morn.empty:
+                    morn_end_close = a_morn["close"].iloc[-1]
+                if not act_day_df.empty:
+                    day_end_close = act_day_df["close"].iloc[-1]
+
         except Exception:
             continue
 
-    price_chg_pct = ((latest_close - prev_close) / prev_close * 100.0) if (pd.notna(latest_close) and pd.notna(prev_close) and prev_close > 0) else np.nan
+    morn_price_chg = ((morn_end_close - prev_close) / prev_close * 100.0) if (pd.notna(morn_end_close) and pd.notna(prev_close) and prev_close > 0) else np.nan
+    eod_price_chg = ((day_end_close - prev_close) / prev_close * 100.0) if (pd.notna(day_end_close) and pd.notna(prev_close) and prev_close > 0) else np.nan
 
     return {
         "Symbol": sym,
         "Date": active_dt.strftime("%d/%m/%Y"),
-        "Price Chg %": round(price_chg_pct, 2) if pd.notna(price_chg_pct) else np.nan,
-        "Prev Late Vol (2-3:40)": round(tot_prev_late_vol / 1000.0, 3),
-        "Prev Late OI (2-3:40)": round(tot_prev_late_oi_chg / 1000.0, 3),
-        "Morning Vol Chg (9:15-2:00)": round(tot_morn_vol / 1000.0, 3),
-        "Morning OI Chg (9:15-2:00)": round(tot_morn_oi_chg / 1000.0, 3),
-        "Late Vol Chg (2:00-3:40)": round(tot_eve_vol / 1000.0, 3),
-        "Late OI Chg (2:00-3:40)": round(tot_eve_oi_chg / 1000.0, 3),
+        "Morn Price Chg %": round(morn_price_chg, 2) if pd.notna(morn_price_chg) else np.nan,
+        "Price Chg %": round(eod_price_chg, 2) if pd.notna(eod_price_chg) else np.nan,
+        "Prev Late Vol (2-3:40)": round(tot_prev_late_vol / divisor),
+        "Prev Late OI (2-3:40)": round(tot_prev_late_oi_chg / divisor),
+        "Morning Vol Chg (9:15-2:00)": round(tot_morn_vol / divisor),
+        "Morning OI Chg (9:15-2:00)": round(tot_morn_oi_chg / divisor),
+        "Late Vol Chg (2:00-3:40)": round(tot_eve_vol / divisor),
+        "Late OI Chg (2:00-3:40)": round(tot_eve_oi_chg / divisor),
     }
 
 def run_fyers_batch_scan(fyers, ref_df: pd.DataFrame, prev_dt: dt.date, active_dt: dt.date, mode: str) -> pd.DataFrame:
