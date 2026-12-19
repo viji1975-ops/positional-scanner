@@ -67,7 +67,6 @@ def fetch_fyers_lot_sizes() -> dict:
     try:
         url = "https://fyers.in"
         df_sym = pd.read_csv(url, header=None, low_memory=False)
-        # Col 3 = Lot Size, Col 9 = Fyers Ticker (e.g., NSE:HDFCBANK26DECFUT), Col 13 = Underlying Symbol
         fut_rows = df_sym[df_sym[9].astype(str).str.endswith("FUT", na=False)].copy()
         fut_rows["sym"] = fut_rows[13].astype(str).str.strip()
         fut_rows["lot"] = pd.to_numeric(fut_rows[3], errors="coerce").fillna(1.0)
@@ -682,6 +681,13 @@ with tab1:
                 }),
                 use_container_width=True,
                 hide_index=True
+            )
+            watchlist_str = ",".join([f"NSE:{s}-EQ" for s in sniper_df["Symbol"]])
+            st.download_button(
+                label="📥 Download Top 5 Sniper Watchlist (Fyers / TradingView CSV)",
+                data=watchlist_str,
+                file_name=f"sniper_watchlist_{active_date.strftime('%Y%m%d')}.txt",
+                mime="text/plain"
             )
         else:
             st.info("No stocks currently meet the strict ≥1.2% Price + ≥3.0% OI Surge Sniper threshold.")
