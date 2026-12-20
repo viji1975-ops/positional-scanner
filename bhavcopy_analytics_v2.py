@@ -693,6 +693,12 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         st.dataframe(pd.DataFrame(ceiling_rows) if ceiling_rows else pd.DataFrame(), hide_index=True, use_container_width=True)
 
     if cheat_sheet_rows:
+        hide_contested = st.checkbox(
+            "🎯 Hide Contested / Mixed Wall Rows (Show Only Clear Trade Signals)",
+            value=True,
+            key=f"hide_contested_cs_{idx}",
+        )
+
         trapped_cs = [
             {k: v for k, v in r.items() if k != "Dashboard Panel"}
             for r in cheat_sheet_rows
@@ -703,6 +709,7 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                 {k: v for k, v in r.items() if k != "Dashboard Panel"}
                 for r in cheat_sheet_rows
                 if "Right Panel" in r["Dashboard Panel"]
+                and (not hide_contested or "Contested" not in r["Live Calculation Meaning"])
             ],
             key=lambda x: float(x["Strike"].split()[0]),
             reverse=True,
@@ -718,7 +725,7 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         if walls_cs:
             st.dataframe(pd.DataFrame(walls_cs), hide_index=True, use_container_width=True)
         else:
-            st.info("No active unbreached EOD walls within range.")
+            st.info("No clear directional wall signals within range (uncheck the filter above to view contested walls).")
 
     ce_walls = blocks[(blocks["OptnTp"] == "CE") & (blocks["StrkPric"] >= live_price)].sort_values("StrkPric")
     pe_walls = blocks[(blocks["OptnTp"] == "PE") & (blocks["StrkPric"] <= live_price)].sort_values("StrkPric", ascending=False)
