@@ -209,7 +209,6 @@ if spot is not None and opt_df is not None and not opt_df.empty:
     with tab3:
         st.subheader(f"MANUAL STRIKE SELECTOR | DATE: {d_str}")
 
-        # Top Yellow-Highlighted Style Selectors
         all_instruments = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"]
         if sym not in all_instruments:
             all_instruments.insert(0, sym)
@@ -218,30 +217,39 @@ if spot is not None and opt_df is not None and not opt_df.empty:
         with t3_c1:
             t3_sym = st.selectbox("Select Index / Instrument", all_instruments, index=all_instruments.index(sym), key="t3_sym_sel")
 
-        # Use loaded opt_df if symbol matches, otherwise fetch fresh for selected instrument
-        t3_edf = edf.copy()
-        if t3_sym != sym and mode == "Fyers API v3 (Auto by Date)" and cid and tok:
-            t3_exch = "BSE" if t3_sym in ["SENSEX", "BANKEX"] else "NSE"
-            t3_exp = calc_fyers_expiry("Indices", t3_sym, s_date)
-            try:
-                _, t3_raw = fetch_fyers_date(cid, tok, t3_exch, t3_sym, t3_exp, s_date, base, step)
-                t3_edf = t3_raw[t3_raw["Expiry"] == t3_exp].copy()
-            except Exception as ex:
-                st.error(f"Could not fetch {t3_sym}: {ex}")
-
-        avail_strikes = sorted(t3_edf["Strike"].dropna().unique().astype(int).tolist()) if not t3_edf.empty else [base]
-        def_idx = avail_strikes.index(base) if base in avail_strikes else len(avail_strikes) // 2
+        default_t3_strike = int(sc_prev["Close"] // 100 * 100) if (t3_sym == sym and sc_prev) else (base if t3_sym == sym else 25700)
+        t3_step = 100 if t3_sym in ["BANKNIFTY", "SENSEX", "BANKEX"] else 50
 
         with t3_c2:
-            ce_strike_sel = st.selectbox("Select CE Strike", avail_strikes, index=def_idx, key="t3_ce_strike")
+            ce_strike_sel = int(st.number_input("Enter CE Strike", value=default_t3_strike, step=t3_step, key=f"t3_ce_{t3_sym}"))
         with t3_c3:
-            pe_strike_sel = st.selectbox("Select PE Strike", avail_strikes, index=def_idx, key="t3_pe_strike")
+            pe_strike_sel = int(st.number_input("Enter PE Strike", value=default_t3_strike, step=t3_step, key=f"t3_pe_{t3_sym}"))
 
-        ce_row_df = t3_edf[(t3_edf["OptionType"] == "CE") & (t3_edf["Strike"] == ce_strike_sel)]
-        pe_row_df = t3_edf[(t3_edf["OptionType"] == "PE") & (t3_edf["Strike"] == pe_strike_sel)]
+        t3_exch = "BSE" if t3_sym in ["SENSEX", "BANKEX"] else "NSE"
+        t3_exp = exp_sel if t3_sym == sym else calc_fyers_expiry("Indices", t3_sym, s_date)
+
+        # Check if already present in loaded data
+        t3_edf = edf.copy() if t3_sym == sym else pd.DataFrame()
+        ce_row_df = t3_edf[(t3_edf["OptionType"] == "CE") & (t3_edf["Strike"] == ce_strike_sel)] if not t3_edf.empty else pd.DataFrame()
+        pe_row_df = t3_edf[(t3_edf["OptionType"] == "PE") & (t3_edf["Strike"] == pe_strike_sel)] if not t3_edf.empty else pd.DataFrame()
+
+        # On-demand fetch from Fyers if either strike is missing
+        if mode == "Fyers API v3 (Auto by Date)" and cid and tok:
+            if ce_row_df.empty:
+                try:
+                    _, df_ce_fetch = fetch_fyers_date(cid, tok, t3_exch, t3_sym, t3_exp, s_date, ce_strike_sel, t3_step)
+                    ce_row_df = df_ce_fetch[(df_ce_fetch["OptionType"] == "CE") & (df_ce_fetch["Strike"] == ce_strike_sel)]
+                except Exception as ex:
+                    st.error(f"Error fetching {ce_strike_sel} CE: {ex}")
+            if pe_row_df.empty:
+                try:
+                    _, df_pe_fetch = fetch_fyers_date(cid, tok, t3_exch, t3_sym, t3_exp, s_date, pe_strike_sel, t3_step)
+                    pe_row_df = df_pe_fetch[(df_pe_fetch["OptionType"] == "PE") & (df_pe_fetch["Strike"] == pe_strike_sel)]
+                except Exception as ex:
+                    st.error(f"Error fetching {pe_strike_sel} PE: {ex}")
 
         if ce_row_df.empty or pe_row_df.empty:
-            st.warning("Selected CE or PE strike data is not available for this date/expiry. Try adjusting Base Strike or Step in the sidebar.")
+            st.warning(f"No data found for {t3_sym} {ce_strike_sel} CE / {pe_strike_sel} PE on {d_str} (Expiry: {t3_exp}).")
         else:
             r_ce = first_item(ce_row_df.to_dict("records"))
             r_pe = first_item(pe_row_df.to_dict("records"))
@@ -250,7 +258,7 @@ if spot is not None and opt_df is not None and not opt_df.empty:
             excel_rows = []
             for r_item in [r_ce, r_pe]:
                 excel_rows.append({
-                    "Expiry Date": r_item.get("Expiry", exp_sel),
+                    "Expiry Date": r_item.get("Expiry", t3_exp),
                     "Option Type": r_item.get("OptionType", ""),
                     "Strike Price": int(r_item.get("Strike", 0)),
                     "OPEN": r_item.get("Open", 0.0),
@@ -308,7 +316,6 @@ if spot is not None and opt_df is not None and not opt_df.empty:
                     ])
                     st.dataframe(df_right, use_container_width=True, hide_index=True)
 
-            # Render Section I (Default 150) & Section II (Default 200)
             render_selector_block("I", default_atm=150, default_round=200)
             render_selector_block("II", default_atm=200, default_round=350)
 else:
