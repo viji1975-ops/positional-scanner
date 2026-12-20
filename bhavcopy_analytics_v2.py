@@ -555,18 +555,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                 f"⚖️ **FLAT / CONTAINED SCENARIO ({gap_diff:+.1f} pts / {gap_pct:+.2f}% → Spot: {live_price})**\n\n"
                 f"• Price stays within ±0.25% of baseline close — favors **Iron Condor / Range-Bound** strategies unless a wall breaks intraday."
             )
-        elif gap_diff < 0 and trapped_pe_gap:
-            st.error(
-                f"🔻 **GAP-DOWN TRAP SCENARIO ({gap_diff:+.1f} pts / {gap_pct:+.2f}% → Open: {live_price})**\n\n"
-                f"• **Walls Trapped at Open:** `{trapped_pe_gap}` PE writers start underwater immediately.\n"
-                f"• **Backtest Check:** Verify below if those strikes show negative `Live Lots Chg` (panic liquidation) vs. positive `Live Lots Chg` (dip-buying recovery)."
-            )
-        else:
-            st.info(
-                f"⚖️ **CONTAINED OPEN SCENARIO ({gap_diff:+.1f} pts / {gap_pct:+.2f}% → Open: {live_price})**\n\n"
-                f"• Opening price stays inside major EOD walls — favors **Iron Condor / Range-Bound** strategies unless a wall breaks intraday."
-            )
-
         header_txt = f"BACKTEST: {bt_dt.strftime('%d %b')} EOD → {eval_dt.strftime('%d %b')} ({gap_mode.split(' ', 1)[1]} | Spot: {live_price})"
         # --- 📊 MULTI-DAY GAP & WALL BREAKOUT WIN-RATE SUMMARY ---
         with st.expander(f"📊 Multi-Day EOD Wall Breakout & Gap Win-Rate Summary ({idx} — All Uploaded Dates)", expanded=True):
