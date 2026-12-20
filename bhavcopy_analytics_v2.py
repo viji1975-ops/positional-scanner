@@ -144,6 +144,13 @@ def compute_eod_surge_df(eod_df):
     denom = med_chg if (pd.notna(med_chg) and med_chg > 0) else 1.0
     df["Surge_x"] = (df["ChngInOpnIntrst"] / denom).round(1)
     return df
+def _style_spot_divider(df):
+    """Highlights the 📍 SPOT divider row with a subtle amber tint."""
+    def _row_bg(row):
+        if str(row.get("Strike", "")).startswith("📍"):
+            return ["background-color: rgba(255, 193, 7, 0.22); font-weight: bold;"] * len(row)
+        return [""] * len(row)
+    return df.style.apply(_row_bg, axis=1)
 def render_live_institutional(lc_df, lot_size):
     st.divider()
     st.subheader(f"🏦 Live Institutional Footprint (Lot Size: {lot_size})")
@@ -711,7 +718,11 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         st.dataframe(pd.DataFrame(trapped_rows) if trapped_rows else pd.DataFrame(), hide_index=True, use_container_width=True)
     with b2:
         st.caption("🚧 Active EOD Walls (Overhead Ceilings & Support Floors — Price Ladder)")
-        st.dataframe(pd.DataFrame(ladder_ceiling_rows) if ladder_ceiling_rows else pd.DataFrame(), hide_index=True, use_container_width=True)
+        st.dataframe(
+            _style_spot_divider(pd.DataFrame(ladder_ceiling_rows)) if ladder_ceiling_rows else pd.DataFrame(),
+            hide_index=True,
+            use_container_width=True,
+        )
 
     if cheat_sheet_rows:
         hide_contested = st.checkbox(
@@ -754,7 +765,11 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                 "Actionable Live Trade": "Watch nearest CE ceiling above & PE floor below",
             }
             ladder_walls_cs = ce_part_cs + [spot_marker_cs] + pe_part_cs
-            st.dataframe(pd.DataFrame(ladder_walls_cs), hide_index=True, use_container_width=True)
+            st.dataframe(
+                _style_spot_divider(pd.DataFrame(ladder_walls_cs)),
+                hide_index=True,
+                use_container_width=True,
+            )
         else:
             st.info("No clear directional wall signals within range (uncheck the filter above to view contested walls).")
   
