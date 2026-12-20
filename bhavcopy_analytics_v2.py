@@ -693,8 +693,28 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         st.dataframe(pd.DataFrame(ceiling_rows) if ceiling_rows else pd.DataFrame(), hide_index=True, use_container_width=True)
 
     if cheat_sheet_rows:
-        st.markdown("#### ⚡ Live Market Cheat Sheet (Auto-Mapped From Live LTP + OI)")
-        st.dataframe(pd.DataFrame(cheat_sheet_rows), hide_index=True, use_container_width=True)
+        trapped_cs = [
+            {k: v for k, v in r.items() if k != "Dashboard Panel"}
+            for r in cheat_sheet_rows
+            if "Left Panel" in r["Dashboard Panel"]
+        ]
+        walls_cs = [
+            {k: v for k, v in r.items() if k != "Dashboard Panel"}
+            for r in cheat_sheet_rows
+            if "Right Panel" in r["Dashboard Panel"]
+        ]
+
+        st.markdown("#### 🔥 Cheat Sheet 1: Trapped EOD Blocks (Crossed by Live Spot)")
+        if trapped_cs:
+            st.dataframe(pd.DataFrame(trapped_cs), hide_index=True, use_container_width=True)
+        else:
+            st.info("No EOD blocks crossed by live spot yet.")
+
+        st.markdown("#### 🚧 Cheat Sheet 2: Active EOD Walls (Overhead Ceilings & Support Floors)")
+        if walls_cs:
+            st.dataframe(pd.DataFrame(walls_cs), hide_index=True, use_container_width=True)
+        else:
+            st.info("No active unbreached EOD walls within range.")
 
     ce_walls = blocks[(blocks["OptnTp"] == "CE") & (blocks["StrkPric"] >= live_price)].sort_values("StrkPric")
     pe_walls = blocks[(blocks["OptnTp"] == "PE") & (blocks["StrkPric"] <= live_price)].sort_values("StrkPric", ascending=False)
