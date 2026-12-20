@@ -684,13 +684,34 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
             "Actionable Live Trade": action,
         })
 
+    # Sort top-right Active EOD Walls in descending strike ladder + insert Live Spot divider
+    sorted_ceiling_rows = sorted(
+        ceiling_rows,
+        key=lambda x: float(x["Strike"].split()[0]),
+        reverse=True,
+    )
+    if sorted_ceiling_rows:
+        spot_marker_top = {
+            "Strike": f"📍 {round(live_price, 2)} SPOT",
+            "EOD Cls": "—",
+            "Live LTP": "—",
+            "EOD Surge": "—",
+            "Live Lots Chg": "—",
+            "Status": "⚡ CURRENT MARKET LEVEL",
+        }
+        ce_part_top = [r for r in sorted_ceiling_rows if r["Strike"].endswith("CE")]
+        pe_part_top = [r for r in sorted_ceiling_rows if r["Strike"].endswith("PE")]
+        ladder_ceiling_rows = ce_part_top + [spot_marker_top] + pe_part_top
+    else:
+        ladder_ceiling_rows = []
+
     b1, b2 = st.columns(2)
     with b1:
         st.caption("🔥 Trapped EOD Blocks (Crossed by Live Spot)")
         st.dataframe(pd.DataFrame(trapped_rows) if trapped_rows else pd.DataFrame(), hide_index=True, use_container_width=True)
     with b2:
-        st.caption("🚧 Active EOD Walls (Overhead Ceilings & Support Floors)")
-        st.dataframe(pd.DataFrame(ceiling_rows) if ceiling_rows else pd.DataFrame(), hide_index=True, use_container_width=True)
+        st.caption("🚧 Active EOD Walls (Overhead Ceilings & Support Floors — Price Ladder)")
+        st.dataframe(pd.DataFrame(ladder_ceiling_rows) if ladder_ceiling_rows else pd.DataFrame(), hide_index=True, use_container_width=True)
 
     if cheat_sheet_rows:
         hide_contested = st.checkbox(
@@ -721,12 +742,22 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         else:
             st.info("No EOD blocks crossed by live spot yet.")
 
-        st.markdown("#### 🚧 Cheat Sheet 2: Active EOD Walls (Overhead Ceilings & Support Floors)")
+        st.markdown("#### 🚧 Cheat Sheet 2: Active EOD Walls (Overhead Ceilings & Support Floors — Price Ladder)")
         if walls_cs:
-            st.dataframe(pd.DataFrame(walls_cs), hide_index=True, use_container_width=True)
+            ce_part_cs = [r for r in walls_cs if r["Strike"].endswith("CE")]
+            pe_part_cs = [r for r in walls_cs if r["Strike"].endswith("PE")]
+            spot_marker_cs = {
+                "Strike": f"📍 {round(live_price, 2)} SPOT",
+                "Live Lots Chg": "—",
+                "Live LTP vs. EOD Cls": "—",
+                "Live Calculation Meaning": "⚡ CURRENT SPOT LEVEL (Ceilings Above | Floors Below)",
+                "Actionable Live Trade": "Watch nearest CE ceiling above & PE floor below",
+            }
+            ladder_walls_cs = ce_part_cs + [spot_marker_cs] + pe_part_cs
+            st.dataframe(pd.DataFrame(ladder_walls_cs), hide_index=True, use_container_width=True)
         else:
             st.info("No clear directional wall signals within range (uncheck the filter above to view contested walls).")
-
+  
     ce_walls = blocks[(blocks["OptnTp"] == "CE") & (blocks["StrkPric"] >= live_price)].sort_values("StrkPric")
     pe_walls = blocks[(blocks["OptnTp"] == "PE") & (blocks["StrkPric"] <= live_price)].sort_values("StrkPric", ascending=False)
 
