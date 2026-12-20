@@ -557,6 +557,102 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
             )
 
         header_txt = f"BACKTEST: {bt_dt.strftime('%d %b')} EOD → {eval_dt.strftime('%d %b')} ({gap_mode.split(' ', 1)[1]} | Spot: {live_price})"
+        # --- 📊 MULTI-DAY GAP & WALL BREAKOUT WIN-RATE SUMMARY ---
+        with st.expander(f"📊 Multi-Day EOD Wall Breakout & Gap Win-Rate Summary ({idx} — All Uploaded Dates)", expanded=True):
+            chron_dates = sorted(avail_dates)
+            summary_records = []
+
+            for i in range(len(chron_dates) - 1):
+                d1 = chron_dates[i]
+                d2 = chron_dates[i + 1]
+                exps_d1 = get_active_expiries(master, d1, skip_expired, is_backtest=True)
+                if not exps_d1:
+                    continue
+                exp_target = exps_d1[0]
+
+                df1 = master[(master["TradDt"] == d1) & (master["XpryDt"] == exp_target)].copy()
+                df2 = master[(master["TradDt"] == d2) & (master["XpryDt"] == exp_target)].copy()
+                if df1.empty or df2.empty:
+                    continue
+
+                s1_vals = df1["UndrlygPric"].dropna() if "UndrlygPric" in df1.columns else pd.Series(dtype=float)
+                s2_vals = df2["UndrlygPric"].dropna() if "UndrlygPric" in df2.columns else pd.Series(dtype=float)
+                if s1_vals.empty or s2_vals.empty:
+                    continue
+
+                spot_d1 = float(s1_vals.iloc[0])
+                spot_d2 = float(s2_vals.iloc[0])
+                move_pts = round(spot_d2 - spot_d1, 2)
+                move_pct = round((move_pts / spot_d1) * 100, 2) if spot_d1 > 0 else 0.0
+
+                df1_s = compute_eod_surge_df(df1)
+                walls_d1 = df1_s[(df1_s["Surge_x"] >= 3.0) & (df1_s["ClsPric"] >= 10.0) & (df1_s["ChngInOpnIntrst"] > 0)]
+
+                ce_w = walls_d1[(walls_d1["OptnTp"] == "CE") & (walls_d1["StrkPric"] >= spot_d1)].sort_values("StrkPric")
+                pe_w = walls_d1[(walls_d1["OptnTp"] == "PE") & (walls_d1["StrkPric"] <= spot_d1)].sort_values("StrkPric", ascending=False)
+
+                near_ce = float(ce_w["StrkPric"].iloc[0]) if not ce_w.empty else None
+                near_pe = float(pe_w["StrkPric"].iloc[0]) if not pe_w.empty else None
+
+                ce_d2_chg = int(df2[(df2["OptnTp"] == "CE") & (df2["StrkPric"] == near_ce)]["ChngInOpnIntrst"].sum()) if near_ce else 0
+                pe_d2_chg = int(df2[(df2["OptnTp"] == "PE") & (df2["StrkPric"] == near_pe)]["ChngInOpnIntrst"].sum()) if near_pe else 0
+
+                if move_pct >= 0.25:
+                    direction = "🚀 Bullish Move"
+                    wall_broke = (near_ce is not None) and (spot_d2 > near_ce) and (ce_d2_chg < 0)
+                    outcome = "✅ Follow-Through (CE Wall Unwound)" if wall_broke else ("🟡 Contained Below CE Wall" if (near_ce and spot_d2 <= near_ce) else "⚠️ Broke CE Without Unwind")
+                elif move_pct <= -0.25:
+                    direction = "🔻 Bearish Move"
+                    wall_broke = (near_pe is not None) and (spot_d2 < near_pe) and (pe_d2_chg < 0)
+                    outcome = "✅ Follow-Through (PE Wall Unwound)" if wall_broke else ("🟡 Contained Above PE Wall" if (near_pe and spot_d2 >= near_pe) else "⚠️ Broke PE Without Unwind")
+                else:
+                    direction = "⚖️ Sideways / Range"
+                    stayed_in = (near_pe is None or spot_d2 >= near_pe) and (near_ce is None or spot_d2 <= near_ce)
+                    outcome = "✅ Iron Condor Win (Walls Held)" if stayed_in else "⚠️ Wall Breached on Flat Close"
+
+                summary_records.append({
+                    "EOD Signal Date": d1.strftime("%d %b %Y"),
+                    "Outcome Date": d2.strftime("%d %b %Y"),
+                    "Expiry": exp_target.strftime("%d %b"),
+                    "Prev Close": spot_d1,
+                    "Next Close": spot_d2,
+                    "Net Move": f"{move_pts:+.1f} ({move_pct:+.2f}%)",
+                    "Direction": direction,
+                    "Nearest Walls (PE / CE)": f"{int(near_pe) if near_pe else '—'} / {int(near_ce) if near_ce else '—'}",
+                    "Scanner Verdict": outcome,
+                })
+
+            if summary_records:
+                sum_df = pd.DataFrame(summary_records)
+                bull_days = sum_df[sum_df["Direction"].str.startswith("🚀")]
+                bear_days = sum_df[sum_df["Direction"].str.startswith("🔻")]
+                flat_days = sum_df[sum_df["Direction"].str.startswith("⚖️")]
+
+                bull_wins = int(bull_days["Scanner Verdict"].str.startswith("✅").sum())
+                bear_wins = int(bear_days["Scanner Verdict"].str.startswith("✅").sum())
+                flat_wins = int(flat_days["Scanner Verdict"].str.startswith("✅").sum())
+
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Total Backtest Pairs", len(sum_df))
+                m2.metric(
+                    "Bullish Follow-Through",
+                    f"{round((bull_wins / len(bull_days)) * 100)}%" if len(bull_days) else "N/A",
+                    f"{bull_wins}/{len(bull_days)} days",
+                )
+                m3.metric(
+                    "Bearish Follow-Through",
+                    f"{round((bear_wins / len(bear_days)) * 100)}%" if len(bear_days) else "N/A",
+                    f"{bear_wins}/{len(bear_days)} days",
+                )
+                m4.metric(
+                    "Range / Iron Condor Win",
+                    f"{round((flat_wins / len(flat_days)) * 100)}%" if len(flat_days) else "N/A",
+                    f"{flat_wins}/{len(flat_days)} days",
+                )
+
+                st.dataframe(sum_df.iloc[::-1], hide_index=True, use_container_width=True)
+            else:
+                st.info("Need at least 2 consecutive trading days with valid Underlying Prices in Bhavcopy to compute win-rate statistics.")
 
     else:
         # Intraday Replay (09:15 AM to 03:40 PM IST) with CSV Backup & Restore
