@@ -145,12 +145,25 @@ def compute_eod_surge_df(eod_df):
     df["Surge_x"] = (df["ChngInOpnIntrst"] / denom).round(1)
     return df
 def _style_spot_divider(df):
-    """Highlights the 📍 SPOT divider row with a subtle amber tint."""
-    def _row_bg(row):
+    """Highlights the 📍 SPOT divider row and color-codes the Status column."""
+    def _row_style(row):
+        styles = [""] * len(row)
+        cols = list(row.index)
         if str(row.get("Strike", "")).startswith("📍"):
-            return ["background-color: rgba(255, 193, 7, 0.22); font-weight: bold;"] * len(row)
-        return [""] * len(row)
-    return df.style.apply(_row_bg, axis=1)
+            return ["background-color: rgba(255, 193, 7, 0.22); font-weight: bold; color: #FFD54F;"] * len(row)
+        if "Status" in cols:
+            idx_st = cols.index("Status")
+            st_val = str(row["Status"])
+            if "TRAPPED" in st_val:
+                styles[idx_st] = "color: #FF8A65; font-weight: bold;"
+            elif "DEFENDING" in st_val:
+                styles[idx_st] = "color: #66BB6A; font-weight: bold;"
+            elif "BREAKING" in st_val:
+                styles[idx_st] = "color: #EF5350; font-weight: bold;"
+            elif "Breached" in st_val or "STATIC" in st_val:
+                styles[idx_st] = "color: #FFEE58; font-weight: bold;"
+        return styles
+    return df.style.apply(_row_style, axis=1)
 def render_live_institutional(lc_df, lot_size):
     st.divider()
     st.subheader(f"🏦 Live Institutional Footprint (Lot Size: {lot_size})")
@@ -715,7 +728,11 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
     b1, b2 = st.columns(2)
     with b1:
         st.caption("🔥 Trapped EOD Blocks (Crossed by Live Spot)")
-        st.dataframe(pd.DataFrame(trapped_rows) if trapped_rows else pd.DataFrame(), hide_index=True, use_container_width=True)
+        st.dataframe(
+            _style_spot_divider(pd.DataFrame(trapped_rows)) if trapped_rows else pd.DataFrame(),
+            hide_index=True,
+            use_container_width=True,
+        )
     with b2:
         st.caption("🚧 Active EOD Walls (Overhead Ceilings & Support Floors — Price Ladder)")
         st.dataframe(
