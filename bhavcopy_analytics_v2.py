@@ -538,11 +538,22 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         trapped_ce_gap = sorted(active_eod_walls[(active_eod_walls["OptnTp"] == "CE") & (active_eod_walls["StrkPric"] < live_price)]["StrkPric"].astype(int).tolist())
         trapped_pe_gap = sorted(active_eod_walls[(active_eod_walls["OptnTp"] == "PE") & (active_eod_walls["StrkPric"] > live_price)]["StrkPric"].astype(int).tolist(), reverse=True)
 
-        if gap_diff > 0 and trapped_ce_gap:
+        if gap_pct >= 0.25 and trapped_ce_gap:
             st.success(
-                f"🚀 **GAP-UP SQUEEZE SCENARIO ({gap_diff:+.1f} pts / {gap_pct:+.2f}% → Open: {live_price})**\n\n"
+                f"🚀 **GAP-UP SQUEEZE SCENARIO ({gap_diff:+.1f} pts / {gap_pct:+.2f}% → Spot: {live_price})**\n\n"
                 f"• **Walls Trapped at Open:** `{trapped_ce_gap}` CE writers start underwater immediately.\n"
                 f"• **Backtest Check:** Verify below if those strikes show negative `Live Lots Chg` (short-covering follow-through) vs. positive `Live Lots Chg` (gap-fill fade)."
+            )
+        elif gap_pct <= -0.25 and trapped_pe_gap:
+            st.error(
+                f"🔻 **GAP-DOWN TRAP SCENARIO ({gap_diff:+.1f} pts / {gap_pct:+.2f}% → Spot: {live_price})**\n\n"
+                f"• **Walls Trapped at Open:** `{trapped_pe_gap}` PE writers start underwater immediately.\n"
+                f"• **Backtest Check:** Verify below if those strikes show negative `Live Lots Chg` (panic liquidation) vs. positive `Live Lots Chg` (dip-buying recovery)."
+            )
+        else:
+            st.info(
+                f"⚖️ **FLAT / CONTAINED SCENARIO ({gap_diff:+.1f} pts / {gap_pct:+.2f}% → Spot: {live_price})**\n\n"
+                f"• Price stays within ±0.25% of baseline close — favors **Iron Condor / Range-Bound** strategies unless a wall breaks intraday."
             )
         elif gap_diff < 0 and trapped_pe_gap:
             st.error(
