@@ -755,13 +755,33 @@ with tab_live:
                         "Exact Live Action": "Watch nearest CE ceiling & PE floor",
                     }
                     ladder_act_df = pd.DataFrame(ce_act + [spot_act_row] + pe_act)
-                    styled_act_df = ladder_act_df.style.apply(
-                        lambda r: ["background-color: rgba(255, 193, 7, 0.22); font-weight: bold;"] * len(r)
-                        if str(r.get("Strike", "")).startswith("📍")
-                        else [""] * len(r),
-                        axis=1,
-                    )
+                    def _style_action_ladder(row):
+                        styles = [""] * len(row)
+                        cols = list(row.index)
+                        if str(row.get("Strike", "")).startswith("📍"):
+                            return ["background-color: rgba(255, 193, 7, 0.22); font-weight: bold; color: #FFD54F;"] * len(row)
+                        if "Status Tag" in cols:
+                            idx_st = cols.index("Status Tag")
+                            tag_val = str(row["Status Tag"])
+                            if "TRAPPED" in tag_val:
+                                styles[idx_st] = "color: #FF8A65; font-weight: bold;"
+                            elif "DEFENDING" in tag_val:
+                                styles[idx_st] = "color: #66BB6A; font-weight: bold;"
+                            elif "BREAKING DOWN" in tag_val:
+                                styles[idx_st] = "color: #EF5350; font-weight: bold;"
+                            elif "WATCHING" in tag_val:
+                                styles[idx_st] = "color: #FFEE58; font-weight: bold;"
+                        return styles
+
+                    styled_act_df = ladder_act_df.style.apply(_style_action_ladder, axis=1)
                     st.dataframe(styled_act_df, hide_index=True, use_container_width=True)
+                    st.download_button(
+                        f"📥 Export {idx} Execution Plan (CSV)",
+                        data=ladder_act_df.to_csv(index=False).encode("utf-8"),
+                        file_name=f"{idx}_execution_plan_{datetime.date.today()}.csv",
+                        mime="text/csv",
+                        key=f"dl_exec_plan_{idx}",
+                    )
 
         # ==============================================================================
         # 🏆 UNIFIED CROSS-MODULE SIGNAL BOX (TOP OF TAB 1 — ADDITIVE ONLY)
