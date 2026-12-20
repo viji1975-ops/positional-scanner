@@ -702,7 +702,31 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
     if not ce_walls.empty and not pe_walls.empty:
         short_ce = float(ce_walls["StrkPric"].iloc[0])
         short_pe = float(pe_walls["StrkPric"].iloc[0])
-        wing_width = 200.0 if idx in ["NIFTY", "FINNIFTY"] else (400.0 if idx in ["BANKNIFTY", "SENSEX", "BANKEX"] else 100.0)
+
+        st.markdown(f"#### 💰 Live Strategy Payoff & Intraday MTM Calculator (Lot Size: {lot_size})")
+
+        # 1) Interactive Strike Width Selector + Entry Basis
+        base_step = 50.0 if idx in ["NIFTY", "FINNIFTY"] else (25.0 if idx == "MIDCPNIFTY" else 100.0)
+        width_options = [base_step * 2, base_step * 3, base_step * 4]
+        default_w_idx = 2 if idx in ["NIFTY", "FINNIFTY", "BANKNIFTY", "SENSEX", "BANKEX"] else 1
+
+        cfg_c1, cfg_c2 = st.columns([1.2, 1.8])
+        with cfg_c1:
+            wing_width = st.selectbox(
+                "Select Spread Strike Width (pts):",
+                options=width_options,
+                index=default_w_idx,
+                format_func=lambda w: f"{int(w)} pts ({int(w // base_step)} Strikes)",
+                key=f"wing_width_sel_{idx}",
+            )
+        with cfg_c2:
+            entry_mode = st.radio(
+                "Select Entry Price Basis:",
+                ["⏮️ Yesterday EOD Close (Track Today's MTM)", "⚡ Current Live LTP (New Mid-Day Entry)"],
+                horizontal=True,
+                key=f"payoff_entry_mode_{idx}",
+            )
+
         long_ce = short_ce + wing_width
         long_pe = short_pe - wing_width
 
@@ -718,14 +742,34 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         spe_eod, spe_live = _get_prices("PE", short_pe)
         lpe_eod, lpe_live = _get_prices("PE", long_pe)
 
+        # Live OI Changes at the Auto-Picked Walls
+        ce_wall_oich = int(ce_live.loc[short_ce, "oich"]) if short_ce in ce_live.index else 0
+        pe_wall_oich = int(pe_live.loc[short_pe, "oich"]) if short_pe in pe_live.index else 0
+        ce_wall_lots = int(round(ce_wall_oich / lot_size))
+        pe_wall_lots = int(round(pe_wall_oich / lot_size))
+
+        # Dynamic "Active Trigger" status for each of the 3 strategies
+        bull_trig_active = (live_price > short_ce) and (ce_wall_oich < 0)
+        bear_trig_active = (live_price < short_pe) and (pe_wall_oich < 0)
+        ic_trig_active = (short_pe <= live_price <= short_ce) and (ce_wall_oich >= 0) and (pe_wall_oich >= 0)
+
+        ic_status = (
+            f"🟢 ACTIVE RANGE (Walls Holding: PE {pe_wall_lots:+,}L | CE {ce_wall_lots:+,}L)"
+            if ic_trig_active
+            else ("🔴 AVOID (Wall Breached/Unwinding)" if (bull_trig_active or bear_trig_active) else "🟡 WATCH (Mixed Wall OI)")
+        )
+        bcs_status = (
+            f"🚀 ACTIVE BREAKOUT (Spot > {int(short_ce)} & CE {ce_wall_lots:+,}L)"
+            if bull_trig_active
+            else f"⏳ WAIT (Need Spot > {int(short_ce)} + CE Unwind)"
+        )
+        bps_status = (
+            f"🔻 ACTIVE BREAKDOWN (Spot < {int(short_pe)} & PE {pe_wall_lots:+,}L)"
+            if bear_trig_active
+            else f"⏳ WAIT (Need Spot < {int(short_pe)} + PE Unwind)"
+        )
+
         if all(p > 0 for p in [sce_eod, lce_eod, spe_eod, lpe_eod]):
-            st.markdown(f"#### 💰 Live Strategy Payoff & Intraday MTM Calculator (Lot Size: {lot_size})")
-            entry_mode = st.radio(
-                "Select Entry Price Basis:",
-                ["⏮️ Yesterday EOD Close (Track Today's MTM)", "⚡ Current Live LTP (New Mid-Day Entry)"],
-                horizontal=True,
-                key=f"payoff_entry_mode_{idx}",
-            )
             is_live_entry = entry_mode.startswith("⚡")
 
             # 1) Iron Condor
@@ -758,6 +802,7 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
             payoff_rows = [
                 {
                     "Strategy (Auto-Picked Walls)": f"Iron Condor ({int(short_pe)} PE / {int(short_ce)} CE)",
+                    "Active Trigger": ic_status,
                     "Entry Credit/Debit": f"+{ic_entry} pts",
                     "Current Live Value": f"{ic_debit_now} pts",
                     "Reward : Risk" if is_live_entry else "Today Intraday MTM": ic_rr if is_live_entry else f"₹{ic_mtm:+,.2f}",
@@ -767,6 +812,7 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                 },
                 {
                     "Strategy (Auto-Picked Walls)": f"Bull Call Spread ({int(short_ce)}/{int(long_ce)} CE)",
+                    "Active Trigger": bcs_status,
                     "Entry Credit/Debit": f"-{bcs_entry} pts",
                     "Current Live Value": f"{bcs_val_now} pts",
                     "Reward : Risk" if is_live_entry else "Today Intraday MTM": bcs_rr if is_live_entry else f"₹{bcs_mtm:+,.2f}",
@@ -776,6 +822,7 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                 },
                 {
                     "Strategy (Auto-Picked Walls)": f"Bear Put Spread ({int(short_pe)}/{int(long_pe)} PE)",
+                    "Active Trigger": bps_status,
                     "Entry Credit/Debit": f"-{bps_entry} pts",
                     "Current Live Value": f"{bps_val_now} pts",
                     "Reward : Risk" if is_live_entry else "Today Intraday MTM": bps_rr if is_live_entry else f"₹{bps_mtm:+,.2f}",
@@ -785,6 +832,65 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                 },
             ]
             st.dataframe(pd.DataFrame(payoff_rows), hide_index=True, use_container_width=True)
+
+            # Separate Dedicated Wall Trigger Badges (Requirement #3)
+            tb1, tb2 = st.columns(2)
+            with tb1:
+                if bull_trig_active:
+                    st.success(
+                        f"🚀 **BULLISH TRIGGER BADGE: ACTIVE ({idx})**\n\n"
+                        f"Spot (**{live_price}**) > **{int(short_ce)}** AND **{int(short_ce)} CE Live Chg** is negative "
+                        f"(`{ce_wall_oich:+,}` / `{ce_wall_lots:+,} lots`). Call unwinding continues → **Bull Call Spread ({int(short_ce)}/{int(long_ce)} CE)** active."
+                    )
+                else:
+                    st.info(
+                        f"⏳ **BULLISH TRIGGER BADGE: STANDBY**\n\n"
+                        f"Triggers when **Spot > {int(short_ce)}** AND **{int(short_ce)} CE Live Chg < 0** "
+                        f"(Current Spot: **{live_price}** | {int(short_ce)} CE Live Chg: `{ce_wall_oich:+,}`)."
+                    )
+            with tb2:
+                if bear_trig_active:
+                    st.error(
+                        f"🔻 **BEARISH TRAP TRIGGER BADGE: ACTIVE ({idx})**\n\n"
+                        f"Spot (**{live_price}**) < **{int(short_pe)}** AND **{int(short_pe)} PE Live Chg** is negative "
+                        f"(`{pe_wall_oich:+,}` / `{pe_wall_lots:+,} lots`). Put writers trapped & unwinding → **Bear Put Spread ({int(short_pe)}/{int(long_pe)} PE)** active."
+                    )
+                else:
+                    st.info(
+                        f"⏳ **BEARISH TRAP TRIGGER BADGE: STANDBY**\n\n"
+                        f"Triggers when **Spot < {int(short_pe)}** AND **{int(short_pe)} PE Live Chg < 0** "
+                        f"(Current Spot: **{live_price}** | {int(short_pe)} PE Live Chg: `{pe_wall_oich:+,}`)."
+                    )
+
+            # Separate Dedicated Intraday OI Trap Reversal Badge (Requirement #2)
+            trap_mem_key = f"intraday_fresh_writers_{idx}_{datetime.date.today()}"
+            if trap_mem_key not in st.session_state:
+                st.session_state[trap_mem_key] = {}
+
+            flipped_traps = []
+            for opt_code, tbl_live in [("CE", ce_live), ("PE", pe_live)]:
+                for s_val, r_val in tbl_live.iterrows():
+                    cur_oich = int(r_val.get("oich", 0))
+                    cur_lots = int(round(cur_oich / lot_size))
+                    k_id = f"{int(s_val)}_{opt_code}"
+                    prev_peak = st.session_state[trap_mem_key].get(k_id, 0)
+                    if cur_lots > prev_peak:
+                        st.session_state[trap_mem_key][k_id] = cur_lots
+                        prev_peak = cur_lots
+                    # Flag if strike previously built >= +2,500 lots (+1.6L+ qty) and suddenly flipped negative
+                    if prev_peak >= 2500 and cur_oich < 0:
+                        flipped_traps.append(
+                            f"**{int(s_val)} {opt_code}** (Peaked at **+{prev_peak:,} lots** → Flipped to **`{cur_lots:+,} lots`** / `{cur_oich:+,}`)"
+                        )
+
+            if flipped_traps:
+                st.error(
+                    f"🚨 **OI TRAP REVERSAL ALERT BADGE ({idx}) — Fresh Writers Trapped & Flipping Negative!**\n\n"
+                    + "\n".join([f"• {item}" for item in flipped_traps])
+                    + "\n\n⚡ **Action:** Aggressive intraday writers are underwater and unwinding—ride the squeeze in the direction of the trap!"
+                )
+            else:
+                st.caption("🛡️ **OI Trap Reversal Monitor:** Active — watching strikes with ≥ +2,500 lots fresh addition for sudden negative flips.")
 
     # 5) Automatic Live Naked Call / Put Buying Opportunity Detector (With Noise Filter)
     st.markdown("#### 🎯 Live Option Buying Opportunity Radar (Naked CE / PE Trigger)")
@@ -936,6 +1042,62 @@ def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, sk
     st.markdown(f"**📊 Combined EOD + Live Strike Matrix (Exp: {near_exp.strftime('%d %b')})**")
     st.dataframe(pd.DataFrame(merged_rows), hide_index=True, use_container_width=True)
 
+    # Separate Badges Wired Directly to Strike Matrix Live Chg & Walls
+    ce_res_chg = int(ce_live.loc[top_res, "oich"]) if top_res in ce_live.index else 0
+    pe_sup_chg = int(pe_live.loc[top_sup, "oich"]) if top_sup in pe_live.index else 0
+
+    m_bull_trig = (live_price > top_res) and (ce_res_chg < 0)
+    m_bear_trig = (live_price < top_sup) and (pe_sup_chg < 0)
+
+    mb1, mb2 = st.columns(2)
+    with mb1:
+        if m_bull_trig:
+            st.success(
+                f"🚀 **BULLISH TRIGGER BADGE: ACTIVE**\n\n"
+                f"Spot (**{live_price}**) > **{top_res}** AND **{top_res} CE Live Chg < 0** (`{ce_res_chg:+,}`). Call unwinding confirmed!"
+            )
+        else:
+            st.info(
+                f"⏳ **BULLISH TRIGGER BADGE: STANDBY**\n\n"
+                f"Requires **Spot > {top_res}** AND **{top_res} CE Live Chg < 0** (Currently `{ce_res_chg:+,}`)."
+            )
+    with mb2:
+        if m_bear_trig:
+            st.error(
+                f"🔻 **BEARISH TRAP TRIGGER BADGE: ACTIVE**\n\n"
+                f"Spot (**{live_price}**) < **{top_sup}** AND **{top_sup} PE Live Chg < 0** (`{pe_sup_chg:+,}`). Put writers trapped & unwinding!"
+            )
+        else:
+            st.info(
+                f"⏳ **BEARISH TRAP TRIGGER BADGE: STANDBY**\n\n"
+                f"Requires **Spot < {top_sup}** AND **{top_sup} PE Live Chg < 0** (Currently `{pe_sup_chg:+,}`)."
+            )
+
+    # OI Trap Reversal Badge for Strike Matrix (Tracks >= 1.5 Lakh / ~2,300+ lots fresh writing flipping negative)
+    matrix_trap_key = f"matrix_oi_trap_{idx}_{datetime.date.today()}"
+    if matrix_trap_key not in st.session_state:
+        st.session_state[matrix_trap_key] = {}
+
+    matrix_flips = []
+    for s in focus_strikes:
+        for opt_t, tbl in [("CE", ce_live), ("PE", pe_live)]:
+            if s in tbl.index:
+                chg_val = int(tbl.loc[s, "oich"])
+                tag_k = f"{int(s)}_{opt_t}"
+                pk_val = st.session_state[matrix_trap_key].get(tag_k, 0)
+                if chg_val > pk_val:
+                    st.session_state[matrix_trap_key][tag_k] = chg_val
+                    pk_val = chg_val
+                if pk_val >= 150000 and chg_val < 0:
+                    matrix_flips.append(
+                        f"**{int(s)} {opt_t}** peaked at **`+{pk_val / 100000:.2f}L`** intraday and flipped negative to **`{chg_val:+,}`**!"
+                    )
+
+    if matrix_flips:
+        st.error(
+            f"🚨 **OI TRAP REVERSAL BADGE ({idx}) — Massive Fresh Writers Flipped Negative!**\n\n"
+            + "\n".join([f"• {f}" for f in matrix_flips])
+        )
 
 def render_smart_checklist(master, ce_live, pe_live, idx, live_price, step, skip_expired, part_file=None):
     with st.expander("📋 Smart Pre-Market & Live Execution Checklist (Auto-Populated)", expanded=True):
