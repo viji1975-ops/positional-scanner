@@ -733,8 +733,35 @@ with tab_live:
                         )
 
                 if action_rows:
-                    st.markdown("**📋 Live Execution Cheat Sheet (Populated From Your Current EOD + Live Data)**")
-                    st.dataframe(pd.DataFrame(action_rows), hide_index=True, use_container_width=True)
+                    st.markdown("**📋 Live Execution Cheat Sheet (Populated From Your Current EOD + Live Data — Price Ladder)**")
+                    ce_act = sorted(
+                        [r for r in action_rows if r["Strike"].endswith("CE")],
+                        key=lambda x: float(x["Strike"].split()[0]),
+                        reverse=True,
+                    )
+                    pe_act = sorted(
+                        [r for r in action_rows if r["Strike"].endswith("PE")],
+                        key=lambda x: float(x["Strike"].split()[0]),
+                        reverse=True,
+                    )
+                    spot_act_row = {
+                        "Strike": f"📍 {round(live_price, 2)} SPOT",
+                        "Role": "⚡ MARKET",
+                        "EOD Cls": "—",
+                        "EOD Surge": "—",
+                        "Live Lots Chg": "—",
+                        "Status Tag": "📍 CURRENT SPOT LEVEL",
+                        "What It Means": "Ceilings above | Support floors below",
+                        "Exact Live Action": "Watch nearest CE ceiling & PE floor",
+                    }
+                    ladder_act_df = pd.DataFrame(ce_act + [spot_act_row] + pe_act)
+                    styled_act_df = ladder_act_df.style.apply(
+                        lambda r: ["background-color: rgba(255, 193, 7, 0.22); font-weight: bold;"] * len(r)
+                        if str(r.get("Strike", "")).startswith("📍")
+                        else [""] * len(r),
+                        axis=1,
+                    )
+                    st.dataframe(styled_act_df, hide_index=True, use_container_width=True)
 
         # ==============================================================================
         # 🏆 UNIFIED CROSS-MODULE SIGNAL BOX (TOP OF TAB 1 — ADDITIVE ONLY)
