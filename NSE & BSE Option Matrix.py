@@ -110,7 +110,11 @@ if spot is not None and opt_df is not None and not opt_df.empty:
     ce_df = edf[(edf["OptionType"] == "CE") & (edf["Strike"].isin([base - 2*step, base - step, base]))].sort_values("Strike")
     pe_df = edf[(edf["OptionType"] == "PE") & (edf["Strike"].isin([base, base + step, base + 2*step]))].sort_values("Strike")
 
-    tab1, tab2 = st.tabs(["1. EOD Option Matrix & 66.66 Levels", "2. Multi-Strike Coupled Option Plotter"])
+    tab1, tab2, tab3 = st.tabs([
+        "1. EOD Option Matrix & 66.66 Levels",
+        "2. Multi-Strike Coupled Option Plotter",
+        "3. Manual Strike Selector"
+    ])
 
     with tab1:
         st.subheader(f"{sym} | DATE: {d_str} | BASE STRIKE: {base} (Step: {step})")
@@ -201,5 +205,111 @@ if spot is not None and opt_df is not None and not opt_df.empty:
             st.subheader("TradingView Coupled Multi-Strike Data String (09:15 - 15:40)")
             st.caption("Copy this string and paste it into the 'Coupled Multi-Strike Plotter' indicator on TradingView:")
             st.code(build_coupled_pine_string(sym, base, ce_df, pe_df), language="text")
+
+    with tab3:
+        st.subheader(f"MANUAL STRIKE SELECTOR | DATE: {d_str}")
+
+        # Top Yellow-Highlighted Style Selectors
+        all_instruments = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"]
+        if sym not in all_instruments:
+            all_instruments.insert(0, sym)
+
+        t3_c1, t3_c2, t3_c3 = st.columns([1.2, 1.2, 1.2])
+        with t3_c1:
+            t3_sym = st.selectbox("Select Index / Instrument", all_instruments, index=all_instruments.index(sym), key="t3_sym_sel")
+
+        # Use loaded opt_df if symbol matches, otherwise fetch fresh for selected instrument
+        t3_edf = edf.copy()
+        if t3_sym != sym and mode == "Fyers API v3 (Auto by Date)" and cid and tok:
+            t3_exch = "BSE" if t3_sym in ["SENSEX", "BANKEX"] else "NSE"
+            t3_exp = calc_fyers_expiry("Indices", t3_sym, s_date)
+            try:
+                _, t3_raw = fetch_fyers_date(cid, tok, t3_exch, t3_sym, t3_exp, s_date, base, step)
+                t3_edf = t3_raw[t3_raw["Expiry"] == t3_exp].copy()
+            except Exception as ex:
+                st.error(f"Could not fetch {t3_sym}: {ex}")
+
+        avail_strikes = sorted(t3_edf["Strike"].dropna().unique().astype(int).tolist()) if not t3_edf.empty else [base]
+        def_idx = avail_strikes.index(base) if base in avail_strikes else len(avail_strikes) // 2
+
+        with t3_c2:
+            ce_strike_sel = st.selectbox("Select CE Strike", avail_strikes, index=def_idx, key="t3_ce_strike")
+        with t3_c3:
+            pe_strike_sel = st.selectbox("Select PE Strike", avail_strikes, index=def_idx, key="t3_pe_strike")
+
+        ce_row_df = t3_edf[(t3_edf["OptionType"] == "CE") & (t3_edf["Strike"] == ce_strike_sel)]
+        pe_row_df = t3_edf[(t3_edf["OptionType"] == "PE") & (t3_edf["Strike"] == pe_strike_sel)]
+
+        if ce_row_df.empty or pe_row_df.empty:
+            st.warning("Selected CE or PE strike data is not available for this date/expiry. Try adjusting Base Strike or Step in the sidebar.")
+        else:
+            r_ce = first_item(ce_row_df.to_dict("records"))
+            r_pe = first_item(pe_row_df.to_dict("records"))
+
+            # Exact 13-Column Excel Table
+            excel_rows = []
+            for r_item in [r_ce, r_pe]:
+                excel_rows.append({
+                    "Expiry Date": r_item.get("Expiry", exp_sel),
+                    "Option Type": r_item.get("OptionType", ""),
+                    "Strike Price": int(r_item.get("Strike", 0)),
+                    "OPEN": r_item.get("Open", 0.0),
+                    "HIGH": r_item.get("High", 0.0),
+                    "LOW": r_item.get("Low", 0.0),
+                    "CLOSE": r_item.get("Close", 0.0),
+                    "PREV. CLOSE": r_item.get("PrevClose", 0.0),
+                    "LTP": r_item.get("LTP", r_item.get("Close", 0.0)),
+                    "CHANGE": r_item.get("Change", 0.0),
+                    "%CHANGE": r_item.get("PctChange", 0.0),
+                    "VOLUME": r_item.get("Volume", 0),
+                    "VALUE": r_item.get("Value", 0.0),
+                })
+            st.dataframe(pd.DataFrame(excel_rows), use_container_width=True, hide_index=True)
+
+            # Shared Core Calculations
+            ce_c = float(r_ce["Close"])
+            pe_c = float(r_pe["Close"])
+            ce_pe_sum = round(ce_c + pe_c, 2)
+            ce_pe_mid = round(ce_pe_sum / 2.0, 2)
+            diff_val = round(ce_c - pe_c, 2)
+            synth_atm = round(ce_strike_sel + diff_val, 2)
+
+            def render_selector_block(sec_label, default_atm, default_round):
+                st.divider()
+                st.markdown(f"### Section {sec_label}")
+                in1, in2 = st.columns(2)
+                common_atm = in1.number_input(f"Common ATM Taken ({sec_label})", value=int(default_atm), step=5, key=f"catm_{sec_label}")
+                round_off = in2.number_input(f"Round Off ({sec_label})", value=int(default_round), step=5, key=f"roff_{sec_label}")
+
+                ce_adj = round(common_atm + diff_val, 2)
+                pe_adj = round(common_atm - diff_val, 2)
+                lower_band = round(ce_strike_sel - common_atm, 2)
+                upper_band = round(pe_strike_sel + common_atm, 2)
+                band_width = round(upper_band - lower_band, 2)
+
+                b1, b2 = st.columns([1.2, 1.2])
+                with b1:
+                    st.markdown("**Straddle & Synthetic Equilibrium**")
+                    df_left = pd.DataFrame([
+                        {"Leg": "CE", "Strike": ce_strike_sel, "Close": ce_c, "Diff / Synth": diff_val, "Equilibrium": ce_strike_sel},
+                        {"Leg": "PE", "Strike": pe_strike_sel, "Close": pe_c, "Diff / Synth": "", "Equilibrium": synth_atm},
+                        {"Leg": "TOTAL (CE+PE)", "Strike": "", "Close": ce_pe_sum, "Diff / Synth": "", "Equilibrium": ""},
+                        {"Leg": "MID", "Strike": "", "Close": ce_pe_mid, "Diff / Synth": "", "Equilibrium": ""},
+                        {"Leg": "ROUND OFF", "Strike": "", "Close": round_off, "Diff / Synth": "", "Equilibrium": ""},
+                    ])
+                    st.dataframe(df_left, use_container_width=True, hide_index=True)
+
+                with b2:
+                    st.markdown(f"**Common ATM Band ({common_atm})**")
+                    df_right = pd.DataFrame([
+                        {"Metric": "Reference", "CE Side": "CE", "Center": synth_atm, "PE Side": "PE"},
+                        {"Metric": "Adjusted Premium", "CE Side": ce_adj, "Center": ce_strike_sel, "PE Side": pe_adj},
+                        {"Metric": "Breakout Strike Band", "CE Side": lower_band, "Center": band_width, "PE Side": upper_band},
+                    ])
+                    st.dataframe(df_right, use_container_width=True, hide_index=True)
+
+            # Render Section I (Default 150) & Section II (Default 200)
+            render_selector_block("I", default_atm=150, default_round=200)
+            render_selector_block("II", default_atm=200, default_round=350)
 else:
     st.info("Select Date, Index/Stock, and Base Strike in the sidebar to load data.")
