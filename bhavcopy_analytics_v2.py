@@ -483,18 +483,80 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         ce_live = pd.DataFrame({"ltp": nxt_ce["ClsPric"], "oich": nxt_ce["ChngInOpnIntrst"], "oi": nxt_ce["OpnIntrst"]})
         pe_live = pd.DataFrame({"ltp": nxt_pe["ClsPric"], "oich": nxt_pe["ChngInOpnIntrst"], "oi": nxt_pe["OpnIntrst"]})
 
+        prev_eod_spot = (
+            float(eod["UndrlygPric"].dropna().iloc[0])
+            if ("UndrlygPric" in eod.columns and not eod["UndrlygPric"].dropna().empty)
+            else float(eod["StrkPric"].median())
+        )
         default_spot = (
             float(nxt["UndrlygPric"].dropna().iloc[0])
             if ("UndrlygPric" in nxt.columns and not nxt["UndrlygPric"].dropna().empty)
             else float(nxt["StrkPric"].median())
         )
-        live_price = st.number_input(
-            f"Test Spot Price on {eval_dt.strftime('%d %b')} (Default = Day Close):",
-            value=default_spot,
-            step=50.0 if idx in ["NIFTY", "FINNIFTY"] else 100.0,
-            key=f"bt_custom_spot_{idx}",
+
+        st.markdown(f"**🎯 Opening Gap Scenario Simulator (Baseline {bt_dt.strftime('%d %b')} Close: `{prev_eod_spot}`)**")
+        gap_step = 50.0 if idx in ["NIFTY", "FINNIFTY"] else (25.0 if idx == "MIDCPNIFTY" else 100.0)
+        gap_mode = st.radio(
+            "Select Opening Gap Scenario:",
+            [
+                "📊 Actual Next-Day Close",
+                f"🚀 Moderate Gap-Up (+{int(gap_step * 2)} pts)",
+                f"🔥 Big Gap-Up (+{int(gap_step * 4)} pts)",
+                f"🔻 Moderate Gap-Down (-{int(gap_step * 2)} pts)",
+                f"💥 Big Gap-Down (-{int(gap_step * 4)} pts)",
+                "✏️ Custom Gap (pts)",
+            ],
+            horizontal=True,
+            key=f"bt_gap_mode_{idx}",
         )
-        header_txt = f"BACKTEST: {bt_dt.strftime('%d %b')} EOD → {eval_dt.strftime('%d %b')} Outcome (Auto-Exp: {near_exp.strftime('%d %b')} | Spot: {live_price})"
+
+        if gap_mode.startswith("📊"):
+            live_price = default_spot
+        elif gap_mode.startswith("🚀"):
+            live_price = round(prev_eod_spot + (gap_step * 2), 2)
+        elif gap_mode.startswith("🔥"):
+            live_price = round(prev_eod_spot + (gap_step * 4), 2)
+        elif gap_mode.startswith("🔻"):
+            live_price = round(prev_eod_spot - (gap_step * 2), 2)
+        elif gap_mode.startswith("💥"):
+            live_price = round(prev_eod_spot - (gap_step * 4), 2)
+        else:
+            custom_gap = st.number_input(
+                "Enter Custom Opening Gap in Points (+ for Gap-Up, - for Gap-Down):",
+                value=0.0,
+                step=gap_step,
+                key=f"bt_custom_gap_pts_{idx}",
+            )
+            live_price = round(prev_eod_spot + custom_gap, 2)
+
+        gap_diff = round(live_price - prev_eod_spot, 2)
+        gap_pct = round((gap_diff / prev_eod_spot) * 100, 2) if prev_eod_spot > 0 else 0.0
+
+        # Instant Gap Verdict Banner
+        eod_surge_tmp = compute_eod_surge_df(eod)
+        active_eod_walls = eod_surge_tmp[(eod_surge_tmp["Surge_x"] >= 3.0) & (eod_surge_tmp["ClsPric"] >= 10.0)]
+        trapped_ce_gap = sorted(active_eod_walls[(active_eod_walls["OptnTp"] == "CE") & (active_eod_walls["StrkPric"] < live_price)]["StrkPric"].astype(int).tolist())
+        trapped_pe_gap = sorted(active_eod_walls[(active_eod_walls["OptnTp"] == "PE") & (active_eod_walls["StrkPric"] > live_price)]["StrkPric"].astype(int).tolist(), reverse=True)
+
+        if gap_diff > 0 and trapped_ce_gap:
+            st.success(
+                f"🚀 **GAP-UP SQUEEZE SCENARIO ({gap_diff:+.1f} pts / {gap_pct:+.2f}% → Open: {live_price})**\n\n"
+                f"• **Walls Trapped at Open:** `{trapped_ce_gap}` CE writers start underwater immediately.\n"
+                f"• **Backtest Check:** Verify below if those strikes show negative `Live Lots Chg` (short-covering follow-through) vs. positive `Live Lots Chg` (gap-fill fade)."
+            )
+        elif gap_diff < 0 and trapped_pe_gap:
+            st.error(
+                f"🔻 **GAP-DOWN TRAP SCENARIO ({gap_diff:+.1f} pts / {gap_pct:+.2f}% → Open: {live_price})**\n\n"
+                f"• **Walls Trapped at Open:** `{trapped_pe_gap}` PE writers start underwater immediately.\n"
+                f"• **Backtest Check:** Verify below if those strikes show negative `Live Lots Chg` (panic liquidation) vs. positive `Live Lots Chg` (dip-buying recovery)."
+            )
+        else:
+            st.info(
+                f"⚖️ **CONTAINED OPEN SCENARIO ({gap_diff:+.1f} pts / {gap_pct:+.2f}% → Open: {live_price})**\n\n"
+                f"• Opening price stays inside major EOD walls — favors **Iron Condor / Range-Bound** strategies unless a wall breaks intraday."
+            )
+
+        header_txt = f"BACKTEST: {bt_dt.strftime('%d %b')} EOD → {eval_dt.strftime('%d %b')} ({gap_mode.split(' ', 1)[1]} | Spot: {live_price})"
 
     else:
         # Intraday Replay (09:15 AM to 03:40 PM IST) with CSV Backup & Restore
