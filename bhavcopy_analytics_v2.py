@@ -698,11 +698,15 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
             for r in cheat_sheet_rows
             if "Left Panel" in r["Dashboard Panel"]
         ]
-        walls_cs = [
-            {k: v for k, v in r.items() if k != "Dashboard Panel"}
-            for r in cheat_sheet_rows
-            if "Right Panel" in r["Dashboard Panel"]
-        ]
+        walls_cs = sorted(
+            [
+                {k: v for k, v in r.items() if k != "Dashboard Panel"}
+                for r in cheat_sheet_rows
+                if "Right Panel" in r["Dashboard Panel"]
+            ],
+            key=lambda x: float(x["Strike"].split()[0]),
+            reverse=True,
+        )
 
         st.markdown("#### 🔥 Cheat Sheet 1: Trapped EOD Blocks (Crossed by Live Spot)")
         if trapped_cs:
