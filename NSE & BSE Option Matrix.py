@@ -207,13 +207,14 @@ if spot is not None and opt_df is not None and not opt_df.empty:
             st.code(build_coupled_pine_string(sym, base, ce_df, pe_df), language="text")
 
     with tab3:
+        import math
         st.subheader(f"MANUAL STRIKE SELECTOR | DATE: {d_str}")
 
         all_instruments = ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"]
         if sym not in all_instruments:
             all_instruments.insert(0, sym)
 
-        t3_c1, t3_c2, t3_c3 = st.columns([1.2, 1.2, 1.2])
+        t3_c1, t3_c2, t3_c3, t3_c4 = st.columns([1.1, 1.0, 1.0, 1.4])
         with t3_c1:
             t3_sym = st.selectbox("Select Index / Instrument", all_instruments, index=all_instruments.index(sym), key="t3_sym_sel")
 
@@ -224,6 +225,13 @@ if spot is not None and opt_df is not None and not opt_df.empty:
             ce_strike_sel = int(st.number_input("Enter CE Strike", value=default_t3_strike, step=t3_step, key=f"t3_ce_{t3_sym}"))
         with t3_c3:
             pe_strike_sel = int(st.number_input("Enter PE Strike", value=default_t3_strike, step=t3_step, key=f"t3_pe_{t3_sym}"))
+        with t3_c4:
+            close_round_mode = st.radio(
+                "Round Both CE & PE Close",
+                ["Next Higher", "Next Lower"],
+                horizontal=True,
+                key="t3_close_round_mode"
+            )
 
         t3_exch = "BSE" if t3_sym in ["SENSEX", "BANKEX"] else "NSE"
         t3_exp = exp_sel if t3_sym == sym else calc_fyers_expiry("Indices", t3_sym, s_date)
@@ -252,8 +260,32 @@ if spot is not None and opt_df is not None and not opt_df.empty:
             r_ce = first_item(ce_row_df.to_dict("records"))
             r_pe = first_item(pe_row_df.to_dict("records"))
 
+            raw_ce_c = float(r_ce["Close"])
+            raw_pe_c = float(r_pe["Close"])
+
+            def apply_close_round(v):
+                return int(math.ceil(v)) if close_round_mode == "Next Higher" else int(math.floor(v))
+
+            # Editable boxes pre-filled with rounded CE Close and PE Close
+            rc1, rc2 = st.columns(2)
+            with rc1:
+                ce_c = int(st.number_input(
+                    f"Rounded {ce_strike_sel} CE Close (Raw: {raw_ce_c})",
+                    value=apply_close_round(raw_ce_c),
+                    step=1,
+                    key=f"rnd_ce_{t3_sym}_{ce_strike_sel}_{close_round_mode}"
+                ))
+            with rc2:
+                pe_c = int(st.number_input(
+                    f"Rounded {pe_strike_sel} PE Close (Raw: {raw_pe_c})",
+                    value=apply_close_round(raw_pe_c),
+                    step=1,
+                    key=f"rnd_pe_{t3_sym}_{pe_strike_sel}_{close_round_mode}"
+                ))
+
+            # Option Chain Table showing exact raw prices alongside applied Close
             excel_rows = []
-            for r_item in [r_ce, r_pe]:
+            for r_item, applied_close in [(r_ce, ce_c), (r_pe, pe_c)]:
                 excel_rows.append({
                     "Expiry Date": r_item.get("Expiry", t3_exp),
                     "Option Type": r_item.get("OptionType", ""),
@@ -261,7 +293,8 @@ if spot is not None and opt_df is not None and not opt_df.empty:
                     "OPEN": r_item.get("Open", 0.0),
                     "HIGH": r_item.get("High", 0.0),
                     "LOW": r_item.get("Low", 0.0),
-                    "CLOSE": r_item.get("Close", 0.0),
+                    "RAW CLOSE": r_item.get("Close", 0.0),
+                    "ROUNDED CLOSE": applied_close,
                     "PREV. CLOSE": r_item.get("PrevClose", 0.0),
                     "LTP": r_item.get("LTP", r_item.get("Close", 0.0)),
                     "CHANGE": r_item.get("Change", 0.0),
@@ -271,16 +304,12 @@ if spot is not None and opt_df is not None and not opt_df.empty:
                 })
             st.dataframe(pd.DataFrame(excel_rows), use_container_width=True, hide_index=True)
 
-            # Core Calculations
-            import math
-            ce_c = float(r_ce["Close"])
-            pe_c = float(r_pe["Close"])
-            ce_pe_sum = round(ce_c + pe_c, 2)
+            # Core Calculations driven by both Rounded Close values
+            ce_pe_sum = ce_c + pe_c
             ce_pe_mid = round(ce_pe_sum / 2.0, 2)
-            diff_val = round(ce_c - pe_c, 2)
-            synth_atm = round(ce_strike_sel + diff_val, 2)
+            diff_val = ce_c - pe_c
+            synth_atm = ce_strike_sel + diff_val
 
-            # Next 50 round-off defaults: Section I = ceil(Mid / 50)*50, Section II = ceil(Sum / 50)*50
             auto_round_1 = int(math.ceil(ce_pe_mid / 50.0) * 50)
             auto_round_2 = int(math.ceil(ce_pe_sum / 50.0) * 50)
 
@@ -294,17 +323,15 @@ if spot is not None and opt_df is not None and not opt_df.empty:
                         f"Green Round-Off Value ({sec_num})",
                         value=auto_green_val,
                         step=50,
-                        key=f"green_val_{sec_num}_{t3_sym}_{ce_strike_sel}_{pe_strike_sel}"
+                        key=f"green_val_{sec_num}_{t3_sym}_{ce_strike_sel}_{pe_strike_sel}_{ce_c}_{pe_c}"
                     )
 
-                # Right-side 3x3 calculations driven directly by Green Round-Off Value
-                ce_adj = round(green_val + diff_val, 2)
-                pe_adj = round(green_val - diff_val, 2)
-                lower_band = round(ce_strike_sel - green_val, 2)
-                upper_band = round(pe_strike_sel + green_val, 2)
-                band_width = round(upper_band - lower_band, 2)
+                ce_adj = green_val + diff_val
+                pe_adj = green_val - diff_val
+                lower_band = ce_strike_sel - green_val
+                upper_band = pe_strike_sel + green_val
+                band_width = upper_band - lower_band
 
-                # Excel-accurate HTML Table matching Image 1 colors
                 html_block = f"""
                 <style>
                 .xl-grid {{ width: 100%; border-collapse: collapse; font-family: sans-serif; font-size: 14px; text-align: center; color: #f1f5f9; }}
