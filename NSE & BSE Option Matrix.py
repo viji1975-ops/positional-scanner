@@ -228,12 +228,10 @@ if spot is not None and opt_df is not None and not opt_df.empty:
         t3_exch = "BSE" if t3_sym in ["SENSEX", "BANKEX"] else "NSE"
         t3_exp = exp_sel if t3_sym == sym else calc_fyers_expiry("Indices", t3_sym, s_date)
 
-        # Check if already present in loaded data
         t3_edf = edf.copy() if t3_sym == sym else pd.DataFrame()
         ce_row_df = t3_edf[(t3_edf["OptionType"] == "CE") & (t3_edf["Strike"] == ce_strike_sel)] if not t3_edf.empty else pd.DataFrame()
         pe_row_df = t3_edf[(t3_edf["OptionType"] == "PE") & (t3_edf["Strike"] == pe_strike_sel)] if not t3_edf.empty else pd.DataFrame()
 
-        # On-demand fetch from Fyers if either strike is missing
         if mode == "Fyers API v3 (Auto by Date)" and cid and tok:
             if ce_row_df.empty:
                 try:
@@ -254,7 +252,6 @@ if spot is not None and opt_df is not None and not opt_df.empty:
             r_ce = first_item(ce_row_df.to_dict("records"))
             r_pe = first_item(pe_row_df.to_dict("records"))
 
-            # Exact 13-Column Excel Table
             excel_rows = []
             for r_item in [r_ce, r_pe]:
                 excel_rows.append({
@@ -274,7 +271,8 @@ if spot is not None and opt_df is not None and not opt_df.empty:
                 })
             st.dataframe(pd.DataFrame(excel_rows), use_container_width=True, hide_index=True)
 
-            # Shared Core Calculations
+            # Core Calculations
+            import math
             ce_c = float(r_ce["Close"])
             pe_c = float(r_pe["Close"])
             ce_pe_sum = round(ce_c + pe_c, 2)
@@ -282,41 +280,105 @@ if spot is not None and opt_df is not None and not opt_df.empty:
             diff_val = round(ce_c - pe_c, 2)
             synth_atm = round(ce_strike_sel + diff_val, 2)
 
-            def render_selector_block(sec_label, default_atm, default_round):
-                st.divider()
-                st.markdown(f"### Section {sec_label}")
-                in1, in2 = st.columns(2)
-                common_atm = in1.number_input(f"Common ATM Taken ({sec_label})", value=int(default_atm), step=5, key=f"catm_{sec_label}")
-                round_off = in2.number_input(f"Round Off ({sec_label})", value=int(default_round), step=5, key=f"roff_{sec_label}")
+            # Next 50 round-off defaults: Section I = ceil(Mid / 50)*50, Section II = ceil(Sum / 50)*50
+            auto_round_1 = int(math.ceil(ce_pe_mid / 50.0) * 50)
+            auto_round_2 = int(math.ceil(ce_pe_sum / 50.0) * 50)
 
-                ce_adj = round(common_atm + diff_val, 2)
-                pe_adj = round(common_atm - diff_val, 2)
-                lower_band = round(ce_strike_sel - common_atm, 2)
-                upper_band = round(pe_strike_sel + common_atm, 2)
+            def render_excel_block(sec_num, auto_green_val, note_text):
+                st.divider()
+                col_title, col_edit = st.columns([2.2, 1.0])
+                with col_title:
+                    st.markdown(f"### Section {sec_num} — `{note_text}`")
+                with col_edit:
+                    green_val = st.number_input(
+                        f"Green Round-Off Value ({sec_num})",
+                        value=auto_green_val,
+                        step=50,
+                        key=f"green_val_{sec_num}_{t3_sym}_{ce_strike_sel}_{pe_strike_sel}"
+                    )
+
+                # Right-side 3x3 calculations driven directly by Green Round-Off Value
+                ce_adj = round(green_val + diff_val, 2)
+                pe_adj = round(green_val - diff_val, 2)
+                lower_band = round(ce_strike_sel - green_val, 2)
+                upper_band = round(pe_strike_sel + green_val, 2)
                 band_width = round(upper_band - lower_band, 2)
 
-                b1, b2 = st.columns([1.2, 1.2])
-                with b1:
-                    st.markdown("**Straddle & Synthetic Equilibrium**")
-                    df_left = pd.DataFrame([
-                        {"Leg": "CE", "Strike": ce_strike_sel, "Close": ce_c, "Diff / Synth": diff_val, "Equilibrium": ce_strike_sel},
-                        {"Leg": "PE", "Strike": pe_strike_sel, "Close": pe_c, "Diff / Synth": "", "Equilibrium": synth_atm},
-                        {"Leg": "TOTAL (CE+PE)", "Strike": "", "Close": ce_pe_sum, "Diff / Synth": "", "Equilibrium": ""},
-                        {"Leg": "MID", "Strike": "", "Close": ce_pe_mid, "Diff / Synth": "", "Equilibrium": ""},
-                        {"Leg": "ROUND OFF", "Strike": "", "Close": round_off, "Diff / Synth": "", "Equilibrium": ""},
-                    ])
-                    st.dataframe(df_left, use_container_width=True, hide_index=True)
+                # Excel-accurate HTML Table matching Image 1 colors
+                html_block = f"""
+                <style>
+                .xl-grid {{ width: 100%; border-collapse: collapse; font-family: sans-serif; font-size: 14px; text-align: center; color: #f1f5f9; }}
+                .xl-grid td {{ border: 1px solid #334155; padding: 7px 10px; }}
+                .xl-label {{ text-align: left; font-weight: 600; color: #cbd5e1; }}
+                .xl-green {{ background-color: #00b050; color: #000000; font-weight: 700; }}
+                .xl-blue {{ background-color: #00b0f0; color: #000000; font-weight: 700; }}
+                .xl-grey {{ background-color: #d9d9d9; color: #000000; font-weight: 600; }}
+                .xl-white {{ background-color: #ffffff; color: #000000; font-weight: 600; }}
+                </style>
+                <table class="xl-grid">
+                  <tr>
+                    <td style="width:6%; font-weight:700;">{sec_num}</td>
+                    <td class="xl-label" style="width:16%;">CE</td>
+                    <td style="width:10%;">{ce_strike_sel}</td>
+                    <td style="width:10%;">{ce_c}</td>
+                    <td style="width:10%;">{ce_c}</td>
+                    <td style="width:10%;">{ce_strike_sel}</td>
+                    <td style="width:4%;"></td>
+                    <td colspan="3" style="font-size:13px; color:#94a3b8;">common ATM taken as {green_val}</td>
+                  </tr>
+                  <tr>
+                    <td></td>
+                    <td class="xl-label">PE</td>
+                    <td>{pe_strike_sel}</td>
+                    <td>{pe_c}</td>
+                    <td>{pe_c}</td>
+                    <td>{synth_atm}</td>
+                    <td></td>
+                    <td class="xl-white" style="width:11%;">CE</td>
+                    <td class="xl-blue" style="width:11%;">{synth_atm}</td>
+                    <td class="xl-white" style="width:11%;">PE</td>
+                  </tr>
+                  <tr>
+                    <td></td>
+                    <td class="xl-label">{"TOTAL OF CE+PE" if sec_num == "II" else ""}</td>
+                    <td></td>
+                    <td>{ce_pe_sum}</td>
+                    <td>{diff_val}</td>
+                    <td></td>
+                    <td></td>
+                    <td class="xl-grey">{ce_adj}</td>
+                    <td class="xl-white">{ce_strike_sel}</td>
+                    <td class="xl-grey">{pe_adj}</td>
+                  </tr>
+                  <tr>
+                    <td></td>
+                    <td class="xl-label">{"MID ((CE+PE)/2)" if sec_num == "I" else ""}</td>
+                    <td></td>
+                    <td>{ce_pe_mid}</td>
+                    <td></td>
+                    <td></td>
+                    <td></td>
+                    <td class="xl-blue">{lower_band}</td>
+                    <td class="xl-grey">{band_width}</td>
+                    <td class="xl-blue">{upper_band}</td>
+                  </tr>
+                  <tr>
+                    <td></td>
+                    <td></td>
+                    <td style="font-weight:600;">round off</td>
+                    <td class="xl-green">{green_val}</td>
+                    <td></td>
+                    <td></td>
+                    <td></td>
+                    <td></td>
+                    <td></td>
+                    <td></td>
+                  </tr>
+                </table>
+                """
+                st.markdown(html_block, unsafe_allow_html=True)
 
-                with b2:
-                    st.markdown(f"**Common ATM Band ({common_atm})**")
-                    df_right = pd.DataFrame([
-                        {"Metric": "Reference", "CE Side": "CE", "Center": synth_atm, "PE Side": "PE"},
-                        {"Metric": "Adjusted Premium", "CE Side": ce_adj, "Center": ce_strike_sel, "PE Side": pe_adj},
-                        {"Metric": "Breakout Strike Band", "CE Side": lower_band, "Center": band_width, "PE Side": upper_band},
-                    ])
-                    st.dataframe(df_right, use_container_width=True, hide_index=True)
-
-            render_selector_block("I", default_atm=150, default_round=200)
-            render_selector_block("II", default_atm=200, default_round=350)
+            render_excel_block("I", auto_round_1, f"Mid = {ce_pe_mid} → Round Off = {auto_round_1}")
+            render_excel_block("II", auto_round_2, f"Total = {ce_pe_sum} → Round Off = {auto_round_2}")
 else:
     st.info("Select Date, Index/Stock, and Base Strike in the sidebar to load data.")
