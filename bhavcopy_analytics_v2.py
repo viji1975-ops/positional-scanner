@@ -1023,8 +1023,8 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         ce_unwound_from_peak = ce_peak_oich - ce_wall_oich
         pe_unwound_from_peak = pe_peak_oich - pe_wall_oich
 
-        # Threshold Controls + Net Negative Toggle
-        tc1, tc2, tc3 = st.columns([1.1, 1.1, 1.2])
+        # Threshold Controls + Net Negative Toggle + Reset Peaks Button
+        tc1, tc2, tc3, tc4 = st.columns([1.1, 1.1, 1.2, 0.8])
         with tc1:
             fixed_unwind_qty = st.number_input(
                 "Fixed Unwinding Cutoff (Contracts):",
@@ -1047,9 +1047,14 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
             require_net_neg = st.checkbox(
                 "Require Net Negative (Live Chg < 0)",
                 value=False,
-                help="Unchecked = Fires on Peak-to-Current drop (e.g., +4,44,840 dropping by 5% or 2.5L). Checked = Also requires Live Chg < 0.",
+                help="Unchecked = Fires on Peak-to-Current drop. Checked = Also requires Live Chg < 0.",
                 key=f"req_net_neg_{idx}",
             )
+        with tc4:
+            st.write("")
+            if st.button("🔄 Reset Peaks", key=f"reset_peaks_tab1_{idx}", use_container_width=True):
+                st.session_state[wall_peak_key] = {}
+                st.rerun()
 
         # --- METHOD 1: FIXED CONTRACT CUTOFF (PEAK-DROP + OPTIONAL < 0) ---
         fixed_req = abs(int(fixed_unwind_qty))
@@ -1406,38 +1411,142 @@ def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, sk
     st.markdown(f"**📊 Combined EOD + Live Strike Matrix (Exp: {near_exp.strftime('%d %b')})**")
     st.dataframe(pd.DataFrame(merged_rows), hide_index=True, use_container_width=True)
 
-    # Separate Badges Wired Directly to Strike Matrix Live Chg & Walls
+    # Separate Badges Wired Directly to Strike Matrix Live Chg & Walls (Synced with Tab 1)
     ce_res_chg = int(ce_live.loc[top_res, "oich"]) if top_res in ce_live.index else 0
     pe_sup_chg = int(pe_live.loc[top_sup, "oich"]) if top_sup in pe_live.index else 0
+    ce_res_tot_oi = int(ce_live.loc[top_res, "oi"]) if (top_res in ce_live.index and "oi" in ce_live.columns) else 0
+    pe_sup_tot_oi = int(pe_live.loc[top_sup, "oi"]) if (top_sup in pe_live.index and "oi" in pe_live.columns) else 0
 
-    m_bull_trig = (live_price > top_res) and (ce_res_chg < 0)
-    m_bear_trig = (live_price < top_sup) and (pe_sup_chg < 0)
+    # Track Intraday Peak OI Additions for Strike Matrix Walls
+    m_peak_key = f"matrix_wall_peaks_{idx}_{datetime.date.today()}"
+    if m_peak_key not in st.session_state:
+        st.session_state[m_peak_key] = {}
 
+    m_ce_id = f"CE_{int(top_res)}"
+    m_pe_id = f"PE_{int(top_sup)}"
+
+    m_ce_peak = max(st.session_state[m_peak_key].get(m_ce_id, max(0, ce_res_chg)), ce_res_chg, 0)
+    m_pe_peak = max(st.session_state[m_peak_key].get(m_pe_id, max(0, pe_sup_chg)), pe_sup_chg, 0)
+
+    st.session_state[m_peak_key][m_ce_id] = m_ce_peak
+    st.session_state[m_peak_key][m_pe_id] = m_pe_peak
+
+    m_ce_unwound = m_ce_peak - ce_res_chg
+    m_pe_unwound = m_pe_peak - pe_sup_chg
+
+    # Tab 3 Controls (Fixed, Dynamic %, Net Negative Toggle, Reset Peaks)
+    mc1, mc2, mc3, mc4 = st.columns([1.1, 1.1, 1.2, 0.8])
+    with mc1:
+        m_fixed_qty = st.number_input(
+            "Fixed Unwinding Cutoff (Contracts):",
+            min_value=10000,
+            value=250000,
+            step=25000,
+            key=f"m_fixed_qty_{idx}",
+        )
+    with mc2:
+        m_dyn_pct = st.number_input(
+            "Dynamic Unwinding Cutoff (% of Total OI):",
+            min_value=1.0,
+            max_value=50.0,
+            value=5.0,
+            step=1.0,
+            key=f"m_dyn_pct_{idx}",
+        )
+    with mc3:
+        st.write("")
+        m_req_net_neg = st.checkbox(
+            "Require Net Negative (Live Chg < 0)",
+            value=False,
+            help="Unchecked = Fires on Peak-to-Current drop. Checked = Also requires Live Chg < 0.",
+            key=f"m_req_net_neg_{idx}",
+        )
+    with mc4:
+        st.write("")
+        if st.button("🔄 Reset Peaks", key=f"reset_peaks_tab3_{idx}", use_container_width=True):
+            st.session_state[m_peak_key] = {}
+            st.rerun()
+
+    m_fixed_req = abs(int(m_fixed_qty))
+    m_ce_net_ok = (ce_res_chg < 0) if m_req_net_neg else True
+    m_pe_net_ok = (pe_sup_chg < 0) if m_req_net_neg else True
+
+    # Method 1: Fixed Cutoff
+    m_bull_fixed = (live_price > top_res) and (m_ce_unwound >= m_fixed_req) and m_ce_net_ok
+    m_bear_fixed = (live_price < top_sup) and (m_pe_unwound >= m_fixed_req) and m_pe_net_ok
+
+    # Method 2: Dynamic % of Total OI
+    m_ce_dyn_req = int(round(ce_res_tot_oi * (m_dyn_pct / 100.0)))
+    m_pe_dyn_req = int(round(pe_sup_tot_oi * (m_dyn_pct / 100.0)))
+    m_ce_drop_pct = round((m_ce_unwound / ce_res_tot_oi) * 100, 2) if ce_res_tot_oi > 0 else 0.0
+    m_pe_drop_pct = round((m_pe_unwound / pe_sup_tot_oi) * 100, 2) if pe_sup_tot_oi > 0 else 0.0
+
+    m_bull_dyn = (live_price > top_res) and (ce_res_tot_oi > 0) and (m_ce_unwound >= m_ce_dyn_req) and m_ce_net_ok
+    m_bear_dyn = (live_price < top_sup) and (pe_sup_tot_oi > 0) and (m_pe_unwound >= m_pe_dyn_req) and m_pe_net_ok
+
+    m_net_tag = " + `Live Chg < 0`" if m_req_net_neg else " (Peak-Drop Mode)"
+
+    # 1) Fixed Contract Cutoff Badges
+    st.markdown(f"##### 1️⃣ Fixed Contract Cutoff Results (`Unwound from Peak >= {m_fixed_req:,}`{m_net_tag})")
     mb1, mb2 = st.columns(2)
     with mb1:
-        if m_bull_trig:
+        if m_bull_fixed:
             st.success(
-                f"🚀 **BULLISH TRIGGER BADGE: ACTIVE**\n\n"
-                f"Spot (**{live_price}**) > **{top_res}** AND **{top_res} CE Live Chg < 0** (`{ce_res_chg:+,}`). Call unwinding confirmed!"
+                f"🚀 **BULLISH TRIGGER BADGE (FIXED): ACTIVE**\n\n"
+                f"Spot (**{live_price}**) > **{top_res}** AND **{top_res} CE** unwound **`{m_ce_unwound:,}`** from peak "
+                f"(`+{m_ce_peak:,}` → `{ce_res_chg:+,}`). Call unwinding confirmed!"
             )
         else:
             st.info(
-                f"⏳ **BULLISH TRIGGER BADGE: STANDBY**\n\n"
-                f"Requires **Spot > {top_res}** AND **{top_res} CE Live Chg < 0** (Currently `{ce_res_chg:+,}`)."
+                f"⏳ **BULLISH TRIGGER BADGE (FIXED): STANDBY**\n\n"
+                f"Requires **Spot > {top_res}** AND **{top_res} CE** unwind **≥ {m_fixed_req:,}** from peak{m_net_tag} "
+                f"(Peak: `+{m_ce_peak:,}` → Now: `{ce_res_chg:+,}` | Unwound: `{m_ce_unwound:,}`)."
             )
     with mb2:
-        if m_bear_trig:
+        if m_bear_fixed:
             st.error(
-                f"🔻 **BEARISH TRAP TRIGGER BADGE: ACTIVE**\n\n"
-                f"Spot (**{live_price}**) < **{top_sup}** AND **{top_sup} PE Live Chg < 0** (`{pe_sup_chg:+,}`). Put writers trapped & unwinding!"
+                f"🔻 **BEARISH TRAP TRIGGER BADGE (FIXED): ACTIVE**\n\n"
+                f"Spot (**{live_price}**) < **{top_sup}** AND **{top_sup} PE** unwound **`{m_pe_unwound:,}`** from peak "
+                f"(`+{m_pe_peak:,}` → `{pe_sup_chg:+,}`). Put writers trapped & unwinding!"
             )
         else:
             st.info(
-                f"⏳ **BEARISH TRAP TRIGGER BADGE: STANDBY**\n\n"
-                f"Requires **Spot < {top_sup}** AND **{top_sup} PE Live Chg < 0** (Currently `{pe_sup_chg:+,}`)."
+                f"⏳ **BEARISH TRAP TRIGGER BADGE (FIXED): STANDBY**\n\n"
+                f"Requires **Spot < {top_sup}** AND **{top_sup} PE** unwind **≥ {m_fixed_req:,}** from peak{m_net_tag} "
+                f"(Peak: `+{m_pe_peak:,}` → Now: `{pe_sup_chg:+,}` | Unwound: `{m_pe_unwound:,}`)."
             )
 
-    # OI Trap Reversal Badge for Strike Matrix (Tracks >= 1.5 Lakh / ~2,300+ lots fresh writing flipping negative)
+    # 2) Dynamic % of Total OI Badges
+    st.markdown(f"##### 2️⃣ Dynamic % of Total OI Results (`Unwound from Peak >= {m_dyn_pct}% of Total Strike OI`{m_net_tag})")
+    mdb1, mdb2 = st.columns(2)
+    with mdb1:
+        if m_bull_dyn:
+            st.success(
+                f"🚀 **BULLISH TRIGGER BADGE (DYNAMIC %): ACTIVE**\n\n"
+                f"Spot (**{live_price}**) > **{top_res}** AND **{top_res} CE** unwound **`{m_ce_unwound:,}`** "
+                f"(**`{m_ce_drop_pct:.2f}%`** of `{ce_res_tot_oi:,}` OI) from peak (`+{m_ce_peak:,}` → `{ce_res_chg:+,}`)."
+            )
+        else:
+            st.info(
+                f"⏳ **BULLISH TRIGGER BADGE (DYNAMIC %): STANDBY**\n\n"
+                f"Requires **Spot > {top_res}** AND **{top_res} CE** unwind **≥ {m_ce_dyn_req:,}** ({m_dyn_pct}% of `{ce_res_tot_oi:,}` OI) from peak{m_net_tag} "
+                f"(Peak: `+{m_ce_peak:,}` → Now: `{ce_res_chg:+,}` | Unwound: `{m_ce_unwound:,}` / `{m_ce_drop_pct:.2f}%`)."
+            )
+    with mdb2:
+        if m_bear_dyn:
+            st.error(
+                f"🔻 **BEARISH TRAP TRIGGER BADGE (DYNAMIC %): ACTIVE**\n\n"
+                f"Spot (**{live_price}**) < **{top_sup}** AND **{top_sup} PE** unwound **`{m_pe_unwound:,}`** "
+                f"(**`{m_pe_drop_pct:.2f}%`** of `{pe_sup_tot_oi:,}` OI) from peak (`+{m_pe_peak:,}` → `{pe_sup_chg:+,}`)."
+            )
+        else:
+            st.info(
+                f"⏳ **BEARISH TRAP TRIGGER BADGE (DYNAMIC %): STANDBY**\n\n"
+                f"Requires **Spot < {top_sup}** AND **{top_sup} PE** unwind **≥ {m_pe_dyn_req:,}** ({m_dyn_pct}% of `{pe_sup_tot_oi:,}` OI) from peak{m_net_tag} "
+                f"(Peak: `+{m_pe_peak:,}` → Now: `{pe_sup_chg:+,}` | Unwound: `{m_pe_unwound:,}` / `{m_pe_drop_pct:.2f}%`)."
+            )
+
+    # OI Trap Reversal Badge for Strike Matrix (Tracks >= 1.5 Lakh fresh writing flipping negative)
     matrix_trap_key = f"matrix_oi_trap_{idx}_{datetime.date.today()}"
     if matrix_trap_key not in st.session_state:
         st.session_state[matrix_trap_key] = {}
