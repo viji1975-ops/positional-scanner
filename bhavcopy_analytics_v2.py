@@ -1002,8 +1002,29 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         ce_wall_lots = int(round(ce_wall_oich / lot_size))
         pe_wall_lots = int(round(pe_wall_oich / lot_size))
 
-        # Threshold Controls for Both Cutoff Methods
-        tc1, tc2 = st.columns(2)
+        # Track Intraday Peak OI Additions for the Active Walls (Baseline = max(0, current oich))
+        wall_peak_key = f"wall_oich_peaks_{idx}_{datetime.date.today()}"
+        if wall_peak_key not in st.session_state:
+            st.session_state[wall_peak_key] = {}
+
+        ce_pk_id = f"CE_{int(short_ce)}"
+        pe_pk_id = f"PE_{int(short_pe)}"
+
+        prev_ce_peak = st.session_state[wall_peak_key].get(ce_pk_id, max(0, ce_wall_oich))
+        prev_pe_peak = st.session_state[wall_peak_key].get(pe_pk_id, max(0, pe_wall_oich))
+
+        ce_peak_oich = max(prev_ce_peak, ce_wall_oich, 0)
+        pe_peak_oich = max(prev_pe_peak, pe_wall_oich, 0)
+
+        st.session_state[wall_peak_key][ce_pk_id] = ce_peak_oich
+        st.session_state[wall_peak_key][pe_pk_id] = pe_peak_oich
+
+        # Contracts Unwound From Intraday Peak (covers both Peak-Drop & Net Negative Drop from 0)
+        ce_unwound_from_peak = ce_peak_oich - ce_wall_oich
+        pe_unwound_from_peak = pe_peak_oich - pe_wall_oich
+
+        # Threshold Controls + Net Negative Toggle
+        tc1, tc2, tc3 = st.columns([1.1, 1.1, 1.2])
         with tc1:
             fixed_unwind_qty = st.number_input(
                 "Fixed Unwinding Cutoff (Contracts):",
@@ -1021,20 +1042,34 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                 step=1.0,
                 key=f"dyn_unwind_pct_{idx}",
             )
+        with tc3:
+            st.write("")
+            require_net_neg = st.checkbox(
+                "Require Net Negative (Live Chg < 0)",
+                value=False,
+                help="Unchecked = Fires on Peak-to-Current drop (e.g., +4,44,840 dropping by 5% or 2.5L). Checked = Also requires Live Chg < 0.",
+                key=f"req_net_neg_{idx}",
+            )
 
-        # --- METHOD 1: FIXED CONTRACT CUTOFF ---
-        fixed_cutoff_val = -abs(int(fixed_unwind_qty))
-        bull_fixed_active = (live_price > short_ce) and (ce_wall_oich <= fixed_cutoff_val)
-        bear_fixed_active = (live_price < short_pe) and (pe_wall_oich <= fixed_cutoff_val)
+        # --- METHOD 1: FIXED CONTRACT CUTOFF (PEAK-DROP + OPTIONAL < 0) ---
+        fixed_req = abs(int(fixed_unwind_qty))
+        ce_fixed_net_ok = (ce_wall_oich < 0) if require_net_neg else True
+        pe_fixed_net_ok = (pe_wall_oich < 0) if require_net_neg else True
 
-        # --- METHOD 2: DYNAMIC % OF TOTAL OI CUTOFF ---
-        ce_dyn_cutoff = -int(round(ce_wall_tot_oi * (dyn_unwind_pct / 100.0)))
-        pe_dyn_cutoff = -int(round(pe_wall_tot_oi * (dyn_unwind_pct / 100.0)))
-        ce_unwind_pct = round((ce_wall_oich / ce_wall_tot_oi) * 100, 2) if ce_wall_tot_oi > 0 else 0.0
-        pe_unwind_pct = round((pe_wall_oich / pe_wall_tot_oi) * 100, 2) if pe_wall_tot_oi > 0 else 0.0
+        bull_fixed_active = (live_price > short_ce) and (ce_unwound_from_peak >= fixed_req) and ce_fixed_net_ok
+        bear_fixed_active = (live_price < short_pe) and (pe_unwound_from_peak >= fixed_req) and pe_fixed_net_ok
 
-        bull_dyn_active = (live_price > short_ce) and (ce_wall_tot_oi > 0) and (ce_wall_oich <= ce_dyn_cutoff)
-        bear_dyn_active = (live_price < short_pe) and (pe_wall_tot_oi > 0) and (pe_wall_oich <= pe_dyn_cutoff)
+        # --- METHOD 2: DYNAMIC % OF TOTAL OI CUTOFF (PEAK-DROP + OPTIONAL < 0) ---
+        ce_dyn_req = int(round(ce_wall_tot_oi * (dyn_unwind_pct / 100.0)))
+        pe_dyn_req = int(round(pe_wall_tot_oi * (dyn_unwind_pct / 100.0)))
+        ce_peak_drop_pct = round((ce_unwound_from_peak / ce_wall_tot_oi) * 100, 2) if ce_wall_tot_oi > 0 else 0.0
+        pe_peak_drop_pct = round((pe_unwound_from_peak / pe_wall_tot_oi) * 100, 2) if pe_wall_tot_oi > 0 else 0.0
+
+        ce_dyn_net_ok = (ce_wall_oich < 0) if require_net_neg else True
+        pe_dyn_net_ok = (pe_wall_oich < 0) if require_net_neg else True
+
+        bull_dyn_active = (live_price > short_ce) and (ce_wall_tot_oi > 0) and (ce_unwound_from_peak >= ce_dyn_req) and ce_dyn_net_ok
+        bear_dyn_active = (live_price < short_pe) and (pe_wall_tot_oi > 0) and (pe_unwound_from_peak >= pe_dyn_req) and pe_dyn_net_ok
 
         # Strategy Table Active Trigger (Fires if EITHER Fixed or Dynamic confirms)
         bull_trig_active = bull_fixed_active or bull_dyn_active
@@ -1047,12 +1082,12 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
             else ("🔴 AVOID (Wall Breached/Unwinding)" if (bull_trig_active or bear_trig_active) else "🟡 WATCH (Mixed Wall OI)")
         )
         bcs_status = (
-            f"🚀 ACTIVE BREAKOUT (Spot > {int(short_ce)} & CE {ce_wall_lots:+,}L)"
+            f"🚀 ACTIVE BREAKOUT (Spot > {int(short_ce)} & CE -{ce_unwound_from_peak:,} from peak)"
             if bull_trig_active
             else f"⏳ WAIT (Need Spot > {int(short_ce)} + CE Unwind)"
         )
         bps_status = (
-            f"🔻 ACTIVE BREAKDOWN (Spot < {int(short_pe)} & PE {pe_wall_lots:+,}L)"
+            f"🔻 ACTIVE BREAKDOWN (Spot < {int(short_pe)} & PE -{pe_unwound_from_peak:,} from peak)"
             if bear_trig_active
             else f"⏳ WAIT (Need Spot < {int(short_pe)} + PE Unwind)"
         )
@@ -1121,72 +1156,74 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
             ]
             st.dataframe(pd.DataFrame(payoff_rows), hide_index=True, use_container_width=True)
 
+            net_neg_tag = " + `Live Chg < 0`" if require_net_neg else " (Peak-Drop Mode)"
+
             # ==================================================================
             # OPTION 1: FIXED CONTRACT CUTOFF RESULTS
             # ==================================================================
-            st.markdown(f"##### 1️⃣ Fixed Contract Cutoff Results (`Live Chg <= {fixed_cutoff_val:,}`)")
+            st.markdown(f"##### 1️⃣ Fixed Contract Cutoff Results (`Unwound from Peak >= {fixed_req:,}`{net_neg_tag})")
             fb1, fb2 = st.columns(2)
             with fb1:
                 if bull_fixed_active:
                     st.success(
                         f"🚀 **BULLISH TRIGGER BADGE (FIXED): ACTIVE ({idx})**\n\n"
-                        f"Spot (**{live_price}**) > **{int(short_ce)}** AND **{int(short_ce)} CE Live Chg** "
-                        f"(`{ce_wall_oich:+,}` / `{ce_wall_lots:+,} lots`) breached cutoff (`{fixed_cutoff_val:,}`). "
+                        f"Spot (**{live_price}**) > **{int(short_ce)}** AND **{int(short_ce)} CE** unwound **`{ce_unwound_from_peak:,}`** contracts "
+                        f"from intraday peak (`+{ce_peak_oich:,}` → `{ce_wall_oich:+,}`). "
                         f"→ **Bull Call Spread ({int(short_ce)}/{int(long_ce)} CE)** active."
                     )
                 else:
                     st.info(
                         f"⏳ **BULLISH TRIGGER BADGE (FIXED): STANDBY**\n\n"
-                        f"Triggers when **Spot > {int(short_ce)}** AND **{int(short_ce)} CE Live Chg <= {fixed_cutoff_val:,}** "
-                        f"(Current Spot: **{live_price}** | {int(short_ce)} CE Live Chg: `{ce_wall_oich:+,}`)."
+                        f"Triggers when **Spot > {int(short_ce)}** AND **{int(short_ce)} CE** unwinds **≥ {fixed_req:,}** from peak{net_neg_tag} "
+                        f"(Spot: **{live_price}** | Peak: `+{ce_peak_oich:,}` → Now: `{ce_wall_oich:+,}` | Unwound: `{ce_unwound_from_peak:,}`)."
                     )
             with fb2:
                 if bear_fixed_active:
                     st.error(
                         f"🔻 **BEARISH TRAP TRIGGER BADGE (FIXED): ACTIVE ({idx})**\n\n"
-                        f"Spot (**{live_price}**) < **{int(short_pe)}** AND **{int(short_pe)} PE Live Chg** "
-                        f"(`{pe_wall_oich:+,}` / `{pe_wall_lots:+,} lots`) breached cutoff (`{fixed_cutoff_val:,}`). "
+                        f"Spot (**{live_price}**) < **{int(short_pe)}** AND **{int(short_pe)} PE** unwound **`{pe_unwound_from_peak:,}`** contracts "
+                        f"from intraday peak (`+{pe_peak_oich:,}` → `{pe_wall_oich:+,}`). "
                         f"→ **Bear Put Spread ({int(short_pe)}/{int(long_pe)} PE)** active."
                     )
                 else:
                     st.info(
                         f"⏳ **BEARISH TRAP TRIGGER BADGE (FIXED): STANDBY**\n\n"
-                        f"Triggers when **Spot < {int(short_pe)}** AND **{int(short_pe)} PE Live Chg <= {fixed_cutoff_val:,}** "
-                        f"(Current Spot: **{live_price}** | {int(short_pe)} PE Live Chg: `{pe_wall_oich:+,}`)."
+                        f"Triggers when **Spot < {int(short_pe)}** AND **{int(short_pe)} PE** unwinds **≥ {fixed_req:,}** from peak{net_neg_tag} "
+                        f"(Spot: **{live_price}** | Peak: `+{pe_peak_oich:,}` → Now: `{pe_wall_oich:+,}` | Unwound: `{pe_unwound_from_peak:,}`)."
                     )
 
             # ==================================================================
             # OPTION 2: DYNAMIC % OF TOTAL OI RESULTS
             # ==================================================================
-            st.markdown(f"##### 2️⃣ Dynamic % of Total OI Results (`Unwind >= {dyn_unwind_pct}% of Total Strike OI`)")
+            st.markdown(f"##### 2️⃣ Dynamic % of Total OI Results (`Unwound from Peak >= {dyn_unwind_pct}% of Total Strike OI`{net_neg_tag})")
             db1, db2 = st.columns(2)
             with db1:
                 if bull_dyn_active:
                     st.success(
                         f"🚀 **BULLISH TRIGGER BADGE (DYNAMIC %): ACTIVE ({idx})**\n\n"
-                        f"Spot (**{live_price}**) > **{int(short_ce)}** AND **{int(short_ce)} CE Live Chg** "
-                        f"(`{ce_wall_oich:+,}` / **`{ce_unwind_pct:+.2f}%`** of `{ce_wall_tot_oi:,}` Total OI) exceeded **-{dyn_unwind_pct}%** (`{ce_dyn_cutoff:,}`). "
+                        f"Spot (**{live_price}**) > **{int(short_ce)}** AND **{int(short_ce)} CE** unwound **`{ce_unwound_from_peak:,}`** contracts "
+                        f"(**`{ce_peak_drop_pct:.2f}%`** of `{ce_wall_tot_oi:,}` Total OI) from peak (`+{ce_peak_oich:,}` → `{ce_wall_oich:+,}`). "
                         f"→ **Bull Call Spread ({int(short_ce)}/{int(long_ce)} CE)** active."
                     )
                 else:
                     st.info(
                         f"⏳ **BULLISH TRIGGER BADGE (DYNAMIC %): STANDBY**\n\n"
-                        f"Triggers when **Spot > {int(short_ce)}** AND **{int(short_ce)} CE Live Chg <= {ce_dyn_cutoff:,}** (-{dyn_unwind_pct}% of `{ce_wall_tot_oi:,}` OI) "
-                        f"(Current Spot: **{live_price}** | Live Chg: `{ce_wall_oich:+,}` / `{ce_unwind_pct:+.2f}%`)."
+                        f"Triggers when **Spot > {int(short_ce)}** AND **{int(short_ce)} CE** unwinds **≥ {ce_dyn_req:,}** ({dyn_unwind_pct}% of `{ce_wall_tot_oi:,}` OI) from peak{net_neg_tag} "
+                        f"(Peak: `+{ce_peak_oich:,}` → Now: `{ce_wall_oich:+,}` | Unwound: `{ce_unwound_from_peak:,}` / `{ce_peak_drop_pct:.2f}%`)."
                     )
             with db2:
                 if bear_dyn_active:
                     st.error(
                         f"🔻 **BEARISH TRAP TRIGGER BADGE (DYNAMIC %): ACTIVE ({idx})**\n\n"
-                        f"Spot (**{live_price}**) < **{int(short_pe)}** AND **{int(short_pe)} PE Live Chg** "
-                        f"(`{pe_wall_oich:+,}` / **`{pe_unwind_pct:+.2f}%`** of `{pe_wall_tot_oi:,}` Total OI) exceeded **-{dyn_unwind_pct}%** (`{pe_dyn_cutoff:,}`). "
+                        f"Spot (**{live_price}**) < **{int(short_pe)}** AND **{int(short_pe)} PE** unwound **`{pe_unwound_from_peak:,}`** contracts "
+                        f"(**`{pe_peak_drop_pct:.2f}%`** of `{pe_wall_tot_oi:,}` Total OI) from peak (`+{pe_peak_oich:,}` → `{pe_wall_oich:+,}`). "
                         f"→ **Bear Put Spread ({int(short_pe)}/{int(long_pe)} PE)** active."
                     )
                 else:
                     st.info(
                         f"⏳ **BEARISH TRAP TRIGGER BADGE (DYNAMIC %): STANDBY**\n\n"
-                        f"Triggers when **Spot < {int(short_pe)}** AND **{int(short_pe)} PE Live Chg <= {pe_dyn_cutoff:,}** (-{dyn_unwind_pct}% of `{pe_wall_tot_oi:,}` OI) "
-                        f"(Current Spot: **{live_price}** | Live Chg: `{pe_wall_oich:+,}` / `{pe_unwind_pct:+.2f}%`)."
+                        f"Triggers when **Spot < {int(short_pe)}** AND **{int(short_pe)} PE** unwinds **≥ {pe_dyn_req:,}** ({dyn_unwind_pct}% of `{pe_wall_tot_oi:,}` OI) from peak{net_neg_tag} "
+                        f"(Peak: `+{pe_peak_oich:,}` → Now: `{pe_wall_oich:+,}` | Unwound: `{pe_unwound_from_peak:,}` / `{pe_peak_drop_pct:.2f}%`)."
                     )
 
             # Separate Dedicated Intraday OI Trap Reversal Badge (Requirement #2)
