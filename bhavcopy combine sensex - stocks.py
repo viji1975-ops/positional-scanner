@@ -895,13 +895,23 @@ INDEX_SPOT_FYERS = {
 }
 
 def format_fyers_option_symbol(sym, expiry_str, strike, opt_tp, all_expiries_for_sym):
-    """Builds NSE or BSE Fyers option symbol (auto-detects BSE for SENSEX/BANKEX & Monthly vs Weekly)."""
+    """
+    Formats Fyers option symbols using exact exchange rules:
+      - NIFTY (Tue) & SENSEX (Thu): Weekly `YYMDD` format, except final expiry of month (`YYMMM`).
+      - BANKNIFTY, FINNIFTY, MIDCPNIFTY, BANKEX & Stocks: Always Monthly `YYMMM` format.
+    """
     exch = "BSE" if sym in ("SENSEX", "BANKEX") else "NSE"
     dt_exp = pd.to_datetime(expiry_str)
     yy = dt_exp.strftime("%y")
     k_str = str(int(strike)) if float(strike).is_integer() else str(round(float(strike), 2))
-    same_ym = [e for e in all_expiries_for_sym if pd.to_datetime(e).strftime("%Y-%m") == dt_exp.strftime("%Y-%m")]
-    is_monthly = (dt_exp.day >= 25) and (expiry_str == max(same_ym)) if same_ym else (dt_exp.day >= 25)
+
+    # Only NIFTY and SENSEX have weekly expiries; all other indices/stocks are monthly
+    if sym not in ("NIFTY", "SENSEX"):
+        is_monthly = True
+    else:
+        same_ym = [e for e in all_expiries_for_sym if pd.to_datetime(e).strftime("%Y-%m") == dt_exp.strftime("%Y-%m")]
+        is_monthly = (dt_exp.day >= 25) and (expiry_str == max(same_ym)) if same_ym else (dt_exp.day >= 25)
+
     if is_monthly:
         mmm = dt_exp.strftime("%b").upper()
         return f"{exch}:{sym}{yy}{mmm}{k_str}{opt_tp}"
@@ -1120,8 +1130,8 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt, repla
         if sub_eod.empty:
             continue
 
-        # Pick nearest expiry strictly >= target_session_dt
-        valid_exps = sorted([e for e in sub_eod["XpryDt"].unique() if e >= target_session_dt])
+        # Pick nearest expiry strictly > target_session_dt (skips 0-DTE contracts that expire at 3:30 PM)
+        valid_exps = sorted([e for e in sub_eod["XpryDt"].unique() if e > target_session_dt])
         if not valid_exps:
             continue
         near_exp = valid_exps[0]
