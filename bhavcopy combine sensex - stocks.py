@@ -995,37 +995,57 @@ def build_tv_multi_index_export(active_fo, near_idx_df, selected_strikes_dict):
     return "\n".join(wl_lines), fyers_csv, ",".join(pine_entries)
 
 # ==============================================================================
-# 3:00 PM – 3:30 PM BTST INSTITUTIONAL SELLER-TRAP SCANNER (EOD vs LIVE FYERS)
+# 3:00 PM – 3:30 PM BTST INSTITUTIONAL SELLER-TRAP SCANNER (LIVE + 3:15 REPLAY)
 # ==============================================================================
-def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt):
+def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt, replay_date=None):
     """
-    Compares prior-day EOD Bhavcopy anchors (base_dt) against live Fyers Option Chain
-    and Spot quotes between 3:00 PM and 3:30 PM to detect overcrowded Put/Call Writer Traps.
+    Compares prior-day EOD Bhavcopy anchors (base_dt) against Fyers Option Chain
+    and 5-minute intraday candles at 3:15 PM IST (live or after-hours replay).
     """
     from datetime import datetime
     import pytz
 
-    ist_now = datetime.now(pytz.timezone("Asia/Kolkata"))
-    today_str = ist_now.strftime("%Y-%m-%d")
+    ist_tz = pytz.timezone("Asia/Kolkata")
+    ist_now = datetime.now(ist_tz)
+    target_session_dt = replay_date if replay_date else ist_now.strftime("%Y-%m-%d")
+    is_replay = bool(replay_date)
 
     target_indices = [i for i in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"] if i in near_idx_df["TckrSymb"].values]
     if not target_indices:
         return pd.DataFrame()
 
-    # 1. Fetch Live Spot Quotes (LTP + ATP/VWAP)
+    # 1. Fetch Spot Prices (Live quotes OR 15:15 IST 5m candle close in Replay mode)
     spot_syms = [INDEX_SPOT_FYERS[i] for i in target_indices if i in INDEX_SPOT_FYERS]
-    q_spot = fy_model.quotes({"symbols": ",".join(spot_syms)})
     spot_live_map = {}
-    if q_spot.get("s") == "ok":
-        for item in q_spot.get("d", []):
-            v = item.get("v", {})
-            spot_live_map[item.get("n")] = {
-                "lp": float(v.get("lp", 0.0)),
-                "atp": float(v.get("atp", 0.0)),
-                "open": float(v.get("open_price", 0.0)),
-                "high": float(v.get("high_price", 0.0)),
-                "low": float(v.get("low_price", 0.0)),
-            }
+
+    if not is_replay:
+        q_spot = fy_model.quotes({"symbols": ",".join(spot_syms)})
+        if q_spot.get("s") == "ok":
+            for item in q_spot.get("d", []):
+                v = item.get("v", {})
+                spot_live_map[item.get("n")] = {
+                    "lp": float(v.get("lp", 0.0)),
+                    "atp": float(v.get("atp", 0.0))
+                }
+    else:
+        for idx_s in target_indices:
+            fs_sp = INDEX_SPOT_FYERS.get(idx_s)
+            if not fs_sp:
+                continue
+            h_sp = fy_model.history({
+                "symbol": fs_sp, "resolution": "5", "date_format": "1",
+                "range_from": target_session_dt, "range_to": target_session_dt, "cont_flag": "1"
+            }).get("candles", [])
+            # Filter 5m candles up to 15:15 IST (candle timestamp <= 15:10 opens 15:10-15:15 bar)
+            c_315 = [c for c in h_sp if datetime.fromtimestamp(c[0], ist_tz).strftime("%H:%M") <= "15:10"]
+            if not c_315:
+                c_315 = h_sp
+            if c_315:
+                typ_vwap = sum((float(x[2]) + float(x[3]) + float(x[4])) / 3.0 for x in c_315) / len(c_315)
+                spot_live_map[fs_sp] = {
+                    "lp": float(c_315[-1][4]),
+                    "atp": round(typ_vwap, 2)
+                }
 
     # Check Bank Nifty drag as cross-index confirmation
     bnf_data = spot_live_map.get("NSE:NIFTYBANK-INDEX", {})
@@ -1041,7 +1061,6 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt):
         if live_spot <= 0:
             continue
 
-        # Prior EOD Bhavcopy slice for this index & nearest active expiry
         sub_eod = active_fo[
             (active_fo["FinInstrmTp"] == "IDO") &
             (active_fo["TckrSymb"].astype(str).str.strip() == idx_sym) &
@@ -1055,7 +1074,7 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt):
         sub_eod = sub_eod[sub_eod["XpryDt"] == near_exp].copy()
         sub_eod["Strk_F"] = pd.to_numeric(sub_eod["StrkPric"], errors="coerce").round(2)
 
-        # Pull Live Option Chain from Fyers (up to 10 strikes around ATM)
+        # Pull Option Chain for OI structure & Fyers option symbols
         oc_resp = fy_model.optionchain({"symbol": fsym_spot, "strikecount": 10, "timestamp": ""})
         if oc_resp.get("s") != "ok":
             continue
@@ -1064,7 +1083,6 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt):
         if not oc_chains:
             continue
 
-        # Map live OI and LTP by (Strike, OptionType)
         live_oc_rows = []
         for row in oc_chains:
             opt_t = str(row.get("option_type", "")).strip()
@@ -1076,7 +1094,6 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt):
                 "OptnTp": opt_t,
                 "Live_LTP": float(row.get("ltp", 0.0)),
                 "Live_OI": float(row.get("oi", 0.0)),
-                "Live_OIChg": float(row.get("oich", 0.0)),
                 "Live_Vol": float(row.get("volume", 0.0)),
                 "Fyers_Sym": str(row.get("symbol", "")).strip()
             })
@@ -1084,7 +1101,6 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt):
         if df_live_oc.empty:
             continue
 
-        # Merge Prior EOD Bhavcopy with Live Fyers Option Chain
         merged = pd.merge(
             sub_eod[["Strk_F", "OptnTp", "ClsPric", "OpnIntrst", "TtlTrfVal"]],
             df_live_oc,
@@ -1097,10 +1113,8 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt):
         merged["EOD_Close"] = pd.to_numeric(merged["ClsPric"], errors="coerce").fillna(0.0)
         merged["EOD_OI"] = pd.to_numeric(merged["OpnIntrst"], errors="coerce").fillna(0.0)
         merged["OI_Diff_vs_EOD"] = merged["Live_OI"] - merged["EOD_OI"]
-        merged["Prem_Chg%_vs_EOD"] = np.where(merged["EOD_Close"] > 0, ((merged["Live_LTP"] - merged["EOD_Close"]) / merged["EOD_Close"]) * 100.0, 0.0)
         merged["Live_Turnover_Est"] = merged["Live_LTP"] * merged["Live_Vol"]
 
-        # Focus within ±1.2% of Live Spot
         atm_zone = merged[(merged["Strk_F"] >= live_spot * 0.988) & (merged["Strk_F"] <= live_spot * 1.012)].copy()
         if atm_zone.empty:
             atm_zone = merged.copy()
@@ -1110,48 +1124,55 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt):
         if ce_zone.empty or pe_zone.empty:
             continue
 
-        # Identify highest turnover Call & biggest fresh Put writing near spot
         top_ce = ce_zone.sort_values("Live_Turnover_Est", ascending=False).iloc[0]
         top_pe_write = pe_zone.sort_values("OI_Diff_vs_EOD", ascending=False).iloc[0]
         top_ce_write = ce_zone.sort_values("OI_Diff_vs_EOD", ascending=False).iloc[0]
+
+        ce_315_px = float(top_ce["Live_LTP"])
+        pe_315_px = float(top_pe_write["Live_LTP"])
+        ce_write_315_px = float(top_ce_write["Live_LTP"])
+
+        # Fetch 5m option candles & slice strictly up to 15:15 IST
+        late_pe_absorb = False
+        late_ce_fade = False
+        try:
+            if top_ce["Fyers_Sym"] and top_pe_write["Fyers_Sym"]:
+                h_ce_raw = fy_model.history({"symbol": top_ce["Fyers_Sym"], "resolution": "5", "date_format": "1", "range_from": target_session_dt, "range_to": target_session_dt, "cont_flag": "1"}).get("candles", [])
+                h_pe_raw = fy_model.history({"symbol": top_pe_write["Fyers_Sym"], "resolution": "5", "date_format": "1", "range_from": target_session_dt, "range_to": target_session_dt, "cont_flag": "1"}).get("candles", [])
+
+                h_ce = [c for c in h_ce_raw if datetime.fromtimestamp(c[0], ist_tz).strftime("%H:%M") <= "15:10"] if is_replay else h_ce_raw
+                h_pe = [c for c in h_pe_raw if datetime.fromtimestamp(c[0], ist_tz).strftime("%H:%M") <= "15:10"] if is_replay else h_pe_raw
+
+                if is_replay and h_ce:
+                    ce_315_px = float(h_ce[-1][4])
+                if is_replay and h_pe:
+                    pe_315_px = float(h_pe[-1][4])
+
+                if len(h_ce) >= 4:
+                    day_hi_ce = max(float(c[2]) for c in h_ce)
+                    late_ce_fade = (ce_315_px < day_hi_ce * 0.80) and (float(h_ce[-1][4]) < float(h_ce[-3][4]))
+                if len(h_pe) >= 4:
+                    day_lo_pe = min(float(c[3]) for c in h_pe)
+                    late_pe_absorb = (pe_315_px > day_lo_pe * 1.08) and (float(h_pe[-1][4]) >= float(h_pe[-3][4]))
+        except Exception:
+            pass
 
         fmt_k = lambda v: int(v) if float(v).is_integer() else round(float(v), 2)
         spot_buffer_to_pe = round(live_spot - float(top_pe_write["Strk_F"]), 2)
         spot_buffer_to_ce = round(float(top_ce_write["Strk_F"]) - live_spot, 2)
 
-        # Check late-day (3:00 PM - 3:30 PM) option momentum via 5m candles on top strikes
-        late_pe_absorb = False
-        late_ce_fade = False
-        try:
-            if top_ce["Fyers_Sym"] and top_pe_write["Fyers_Sym"]:
-                h_ce = fy_model.history({"symbol": top_ce["Fyers_Sym"], "resolution": "5", "date_format": "1", "range_from": today_str, "range_to": today_str, "cont_flag": "1"}).get("candles", [])
-                h_pe = fy_model.history({"symbol": top_pe_write["Fyers_Sym"], "resolution": "5", "date_format": "1", "range_from": today_str, "range_to": today_str, "cont_flag": "1"}).get("candles", [])
-                if len(h_ce) >= 4:
-                    # Compare latest price vs 3 candles (~15 mins) ago & day high
-                    day_hi_ce = max(float(c[2]) for c in h_ce)
-                    late_ce_fade = (top_ce["Live_LTP"] < day_hi_ce * 0.80) and (float(h_ce[-1][4]) < float(h_ce[-3][4]))
-                if len(h_pe) >= 4:
-                    day_lo_pe = min(float(c[3]) for c in h_pe)
-                    late_pe_absorb = (top_pe_write["Live_LTP"] > day_lo_pe * 1.08) and (float(h_pe[-1][4]) >= float(h_pe[-3][4]))
-        except Exception:
-            pass
-
-        # --- SCORING THE PUT-WRITER TRAP (BEARISH BTST / GAP-DOWN WATCH) ---
         trap_score = 0
         reasons = []
 
-        # Rule 1: Spot closed/compressed below highest-turnover Call strike
         if live_spot < float(top_ce["Strk_F"]):
             trap_score += 25
             reasons.append(f"Spot ({live_spot:.1f}) < Top CE Pivot ({fmt_k(top_ce['Strk_F'])})")
 
-        # Rule 2: Heavy fresh Put writing crowded right under spot (within 60 pts for NIFTY/FIN, 150 for BNF/SENSEX)
         tight_buf = 180.0 if idx_sym in ("BANKNIFTY", "SENSEX") else 60.0
         if top_pe_write["OI_Diff_vs_EOD"] > 0 and spot_buffer_to_pe <= tight_buf:
             trap_score += 30
-            reasons.append(f"Crowded {fmt_k(top_pe_write['Strk_F'])} PE (+{int(top_pe_write['OI_Diff_vs_EOD']):,} OI, only {spot_buffer_to_pe:+.0f} pts cushion)")
+            reasons.append(f"Crowded {fmt_k(top_pe_write['Strk_F'])} PE (+{int(top_pe_write['OI_Diff_vs_EOD']):,} OI, {spot_buffer_to_pe:+.0f} pts cushion)")
 
-        # Rule 3: Late-day CE rejection off intraday high + PE absorption off intraday low
         if late_ce_fade or late_pe_absorb:
             trap_score += 25
             tag_3pm = []
@@ -1161,30 +1182,29 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt):
                 tag_3pm.append(f"{fmt_k(top_pe_write['Strk_F'])} PE bouncing off low")
             reasons.append("3PM Flow: " + " & ".join(tag_3pm))
 
-        # Rule 4: Bank Nifty cross-index weakness
         if bnf_weak:
             trap_score += 20
             reasons.append("BANKNIFTY dragging below Prev Close/VWAP")
 
-        # Determine Verdict & BTST Action
         if trap_score >= 70:
             verdict = "🚨 HIGH-PROB PUT-WRITER TRAP (Bearish BTST / Gap-Down Watch)"
-            btst_pick = f"BUY {fmt_k(top_pe_write['Strk_F'])} PE @ ₹{top_pe_write['Live_LTP']:.2f}"
+            btst_pick = f"BUY {fmt_k(top_pe_write['Strk_F'])} PE @ ₹{pe_315_px:.2f}"
         elif trap_score >= 45:
             verdict = "⚠️ MODERATE SELLER VULNERABILITY (Watch 9:15 Open Below Put Wall)"
             btst_pick = f"Watch {fmt_k(top_pe_write['Strk_F'])} PE (Break Trigger < {fmt_k(top_pe_write['Strk_F'])})"
         elif live_spot > float(top_ce_write["Strk_F"]) and top_ce_write["OI_Diff_vs_EOD"] > 0 and spot_buffer_to_ce <= 0:
             verdict = "🚀 CALL-WRITER SQUEEZE TRAP (Bullish BTST / Gap-Up Watch)"
-            btst_pick = f"BUY {fmt_k(top_ce_write['Strk_F'])} CE @ ₹{top_ce_write['Live_LTP']:.2f}"
+            btst_pick = f"BUY {fmt_k(top_ce_write['Strk_F'])} CE @ ₹{ce_write_315_px:.2f}"
         else:
             verdict = "⚖️ BALANCED / NO LATE-DAY TRAP"
             btst_pick = "Sit Out Overnight"
 
         results.append({
             "Index": idx_sym,
+            "Mode": f"⏪ Replay {target_session_dt} 15:15" if is_replay else "📡 Live Feed",
             "Expiry": near_exp,
-            "Live_Spot": round(live_spot, 2),
-            "Top_CE_Pivot": f"{fmt_k(top_ce['Strk_F'])} CE (₹{top_ce['Live_LTP']:.1f})",
+            "Spot_315PM": round(live_spot, 2),
+            "Top_CE_Pivot": f"{fmt_k(top_ce['Strk_F'])} CE (₹{ce_315_px:.1f})",
             "Crowded_PE_Wall": f"{fmt_k(top_pe_write['Strk_F'])} PE ({int(top_pe_write['OI_Diff_vs_EOD']):+,} OI)",
             "Spot_Buffer": f"{spot_buffer_to_pe:+.1f} pts",
             "Trap_Score": f"{trap_score}/100",
@@ -2926,15 +2946,28 @@ if bse_files or nse_files:
                                         if exec_mode.startswith("🧪"):
                                             st.session_state[order_lock_key] = True
                     # ==========================================================
-                    # 3:00 PM – 3:30 PM BTST SELLER-TRAP SCANNER (EOD vs LIVE)
+                    # 3:00 PM – 3:30 PM BTST SELLER-TRAP SCANNER (LIVE + REPLAY)
                     # ==========================================================
                     st.divider()
-                    st.subheader(f"🕒 3:00 PM – 3:30 PM BTST Seller-Trap Scanner (Base EOD: {dt} vs Live Fyers)")
-                    st.caption("Select yesterday's EOD date in the top dropdown (e.g., 17.12.2026) and run this between 3:00 PM – 3:30 PM to catch overcrowded Put/Call writers before overnight gap-downs/gap-ups.")
+                    st.subheader(f"🕒 3:00 PM – 3:30 PM BTST Seller-Trap Scanner (Base EOD: {dt} vs Fyers)")
+                    st.caption("Keep yesterday's EOD date selected above (e.g., 2026-12-18) and run live at 3:15 PM—or enable After-Hours Replay to test today's (2026-12-21) 15:15 IST candles.")
 
-                    btst_c1, btst_c2 = st.columns([1.5, 2.5])
-                    run_btst_btn = btst_c1.button("🚨 Scan 3:15 PM Institutional Traps Live", key=f"btst_315_btn_{dt}")
-                    auto_btst = btst_c2.checkbox("⏱️ Auto-Refresh Every 30s (3:00 PM – 3:30 PM Window)", key=f"btst_315_auto_{dt}")
+                    btst_c1, btst_c2, btst_c3 = st.columns([1.4, 1.4, 1.4])
+                    run_btst_btn = btst_c1.button("🚨 Scan 3:15 PM Traps Now", key=f"btst_315_btn_{dt}")
+                    use_replay = btst_c2.checkbox("⏪ After-Hours 15:15 IST Replay", value=True, key=f"btst_replay_chk_{dt}")
+                    auto_btst = btst_c3.checkbox("⏱️ Auto-Refresh 30s (Live)", value=False, key=f"btst_315_auto_{dt}")
+
+                    replay_dt_str = None
+                    if use_replay:
+                        from datetime import datetime
+                        import pytz
+                        default_rep = datetime.now(pytz.timezone("Asia/Kolkata")).date()
+                        rep_date_obj = st.date_input(
+                            "📅 Select Session Date to Replay at 15:15 IST (e.g., Today 2026-12-21)",
+                            value=default_rep,
+                            key=f"btst_rep_date_{dt}"
+                        )
+                        replay_dt_str = rep_date_obj.strftime("%Y-%m-%d")
 
                     if run_btst_btn or auto_btst:
                         cid_b = st.session_state.get("fyers_client_id", "")
@@ -2942,7 +2975,7 @@ if bse_files or nse_files:
                         if not cid_b or not tok_b:
                             st.warning("⚠️ Enter your Fyers App ID & Access Token in the left sidebar first.")
                         else:
-                            with st.spinner("Comparing Base EOD Bhavcopy anchors against Live Fyers Option Chain & 5m late-day flow..."):
+                            with st.spinner(f"Analyzing Base EOD ({dt}) vs {'15:15 IST Replay (' + replay_dt_str + ')' if replay_dt_str else 'Live Fyers Feed'}..."):
                                 try:
                                     from fyers_apiv3 import fyersModel
                                     import time
@@ -2951,13 +2984,16 @@ if bse_files or nse_files:
                                         client_id=cid_b.strip(), is_async=False,
                                         token=tok_b.strip(), log_path=""
                                     )
-                                    df_btst = run_315pm_btst_trap_scanner(fy_btst, active_fo, near_idx, dt)
+                                    df_btst = run_315pm_btst_trap_scanner(
+                                        fy_btst, active_fo, near_idx, dt,
+                                        replay_date=replay_dt_str if use_replay else None
+                                    )
                                     if not df_btst.empty:
                                         st.dataframe(df_btst, use_container_width=True, hide_index=True)
                                     else:
-                                        st.info("No live option chain data returned from Fyers right now.")
+                                        st.info("No candle/option chain data returned from Fyers for that date.")
 
-                                    if auto_btst:
+                                    if auto_btst and not use_replay:
                                         time.sleep(30)
                                         st.rerun()
                                 except Exception as btst_ex:
