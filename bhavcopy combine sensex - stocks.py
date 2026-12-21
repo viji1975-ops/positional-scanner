@@ -1308,6 +1308,305 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt, repla
 
     return pd.DataFrame(results)
 
+# ==============================================================================
+# 3:00 PM – 3:30 PM F&O STOCKS BTST SELLER-TRAP SCANNER (TOP LIQUID STOCKS)
+# ==============================================================================
+def run_315pm_stock_btst_scanner(fy_model, d_fo_base, d_eq_base, base_dt, top_n=10, replay_date=None, enforce_ema_vwap=True, full_fo_df=None):
+    """
+    Scans the Top N highest-turnover F&O stocks at 3:15 PM IST (Live or After-Hours Replay)
+    comparing prior-day EOD Bhavcopy anchors against Fyers option prices, 20-EMA & VWAP.
+    """
+    from datetime import datetime
+    import pytz
+
+    ist_tz = pytz.timezone("Asia/Kolkata")
+    ist_now = datetime.now(ist_tz)
+    target_session_dt = replay_date if replay_date else ist_now.strftime("%Y-%m-%d")
+    is_replay = bool(replay_date)
+
+    if d_fo_base is None or d_fo_base.empty or "FinInstrmTp" not in d_fo_base.columns:
+        return pd.DataFrame()
+
+    # 1. Select Top N most liquid F&O stocks by EOD Option Turnover (STO)
+    sto_base = d_fo_base[
+        (d_fo_base["FinInstrmTp"].astype(str).str.strip() == "STO") &
+        (d_fo_base["OptnTp"].astype(str).str.strip().isin(["CE", "PE"])) &
+        (d_fo_base["XpryDt"] > target_session_dt)
+    ].copy()
+    if sto_base.empty:
+        return pd.DataFrame()
+
+    sto_base["Sym"] = sto_base["TckrSymb"].astype(str).str.strip().str.upper()
+    sto_base["TtlTrfVal"] = pd.to_numeric(sto_base["TtlTrfVal"], errors="coerce").fillna(0.0)
+    top_syms = sto_base.groupby("Sym")["TtlTrfVal"].sum().nlargest(top_n).index.tolist()
+    if not top_syms:
+        return pd.DataFrame()
+
+    # 2. Fetch Spot Prices (1 batch call in Live mode, or 15:15 IST 5m candle close in Replay mode)
+    spot_map = {}
+    if not is_replay:
+        eq_syms = [f"NSE:{s}-EQ" for s in top_syms]
+        q_sp = fy_model.quotes({"symbols": ",".join(eq_syms)})
+        if q_sp.get("s") == "ok":
+            for item in q_sp.get("d", []):
+                sym_clean = str(item.get("n", "")).replace("NSE:", "").replace("-EQ", "").strip()
+                v = item.get("v", {})
+                spot_map[sym_clean] = {"lp": float(v.get("lp", 0.0)), "atp": float(v.get("atp", 0.0))}
+    else:
+        for s in top_syms:
+            h_sp = fy_model.history({
+                "symbol": f"NSE:{s}-EQ", "resolution": "5", "date_format": "1",
+                "range_from": target_session_dt, "range_to": target_session_dt, "cont_flag": "1"
+            }).get("candles", [])
+            c_315 = [c for c in h_sp if datetime.fromtimestamp(c[0], ist_tz).strftime("%H:%M") <= "15:10"]
+            if not c_315:
+                c_315 = h_sp
+            if c_315:
+                typ_vwap = sum((float(x[2]) + float(x[3]) + float(x[4])) / 3.0 for x in c_315) / len(c_315)
+                spot_map[s] = {"lp": float(c_315[-1][4]), "atp": round(typ_vwap, 2)}
+
+    # Historical Bhavcopy OI lookup when replaying past dates
+    hist_bhav_day = pd.DataFrame()
+    if is_replay and full_fo_df is not None and not full_fo_df.empty:
+        hist_bhav_day = full_fo_df[full_fo_df["TradDt"] == target_session_dt].copy()
+
+    def eval_stk_opt_315(opt_fsym, fallback_ltp, dte_days):
+        px_315 = fallback_ltp
+        ema20_val, vwap_val = 0.0, 0.0
+        trend_ok, fade_flag, absorb_flag = False, False, False
+        if not opt_fsym:
+            return px_315, ema20_val, vwap_val, trend_ok, fade_flag, absorb_flag
+        try:
+            h_raw = fy_model.history({
+                "symbol": opt_fsym, "resolution": "5", "date_format": "1",
+                "range_from": target_session_dt, "range_to": target_session_dt, "cont_flag": "1"
+            }).get("candles", [])
+            h_sliced = [c for c in h_raw if datetime.fromtimestamp(c[0], ist_tz).strftime("%H:%M") <= "15:10"] if is_replay else h_raw
+            if h_sliced:
+                closes = pd.Series([float(c[4]) for c in h_sliced])
+                highs = pd.Series([float(c[2]) for c in h_sliced])
+                lows = pd.Series([float(c[3]) for c in h_sliced])
+                vols = pd.Series([max(float(c[5]), 1.0) for c in h_sliced])
+
+                if is_replay:
+                    px_315 = float(closes.iloc[-1])
+
+                ema20_series = closes.ewm(span=20, adjust=False).mean()
+                ema20_val = round(float(ema20_series.iloc[-1]), 2)
+                ema20_prev = float(ema20_series.iloc[-4]) if len(ema20_series) >= 4 else ema20_val
+                ema_rising = ema20_val > ema20_prev
+
+                typ_p = (highs + lows + closes) / 3.0
+                vwap_val = round(float((typ_p * vols).sum() / vols.sum()), 2)
+
+                if dte_days <= 2:
+                    trend_ok = (px_315 > ema20_val) and (px_315 > vwap_val) and ema_rising
+                else:
+                    trend_ok = (px_315 >= ema20_val * 0.975) and (px_315 >= vwap_val * 0.975)
+
+                if len(h_sliced) >= 4:
+                    day_hi, day_lo = float(highs.max()), float(lows.min())
+                    fade_flag = (px_315 < day_hi * 0.80) and (float(closes.iloc[-1]) < float(closes.iloc[-3]))
+                    absorb_flag = (px_315 > day_lo * 1.08) and (float(closes.iloc[-1]) >= float(closes.iloc[-3]))
+        except Exception:
+            pass
+        return px_315, ema20_val, vwap_val, trend_ok, fade_flag, absorb_flag
+
+    # 3. Build candidate ATM + 2 OTM strikes per stock & fetch live option quotes in 1 batch
+    stock_candidates = {}
+    batch_opt_syms = []
+
+    for sym in top_syms:
+        sp_info = spot_map.get(sym, {})
+        live_spot = sp_info.get("lp", 0.0)
+        if live_spot <= 0:
+            continue
+
+        sub_s = sto_base[sto_base["Sym"] == sym].copy()
+        valid_exps = sorted([e for e in sub_s["XpryDt"].unique() if e > target_session_dt])
+        if not valid_exps:
+            continue
+        near_exp = valid_exps[0]
+        dte_days = int((pd.to_datetime(near_exp) - pd.to_datetime(target_session_dt)).days)
+
+        sub_s = sub_s[sub_s["XpryDt"] == near_exp].copy()
+        sub_s["Strk_F"] = pd.to_numeric(sub_s["StrkPric"], errors="coerce").round(2)
+        sub_s["EOD_Close"] = pd.to_numeric(sub_s["ClsPric"], errors="coerce").fillna(0.0)
+        sub_s["EOD_OI"] = pd.to_numeric(sub_s["OpnIntrst"], errors="coerce").fillna(0.0)
+        sub_s["EOD_OIChg"] = pd.to_numeric(sub_s["ChngInOpnIntrst"], errors="coerce").fillna(0.0)
+
+        all_k = sorted(sub_s["Strk_F"].unique())
+        if not all_k:
+            continue
+        atm_k = min(all_k, key=lambda k: abs(k - live_spot))
+        ce_3k = [k for k in all_k if k >= atm_k][:3]
+        pe_3k = [k for k in all_k if k <= atm_k][-3:]
+
+        ce_sub = sub_s[(sub_s["OptnTp"] == "CE") & (sub_s["Strk_F"].isin(ce_3k))].copy()
+        pe_sub = sub_s[(sub_s["OptnTp"] == "PE") & (sub_s["Strk_F"].isin(pe_3k))].copy()
+        if ce_sub.empty or pe_sub.empty:
+            continue
+
+        # Identify most crowded EOD/live writer walls in the 3-strike ATM/OTM zone
+        top_ce_r = ce_sub.sort_values(["EOD_OIChg", "TtlTrfVal"], ascending=False).iloc[0]
+        top_pe_r = pe_sub.sort_values(["EOD_OIChg", "TtlTrfVal"], ascending=False).iloc[0]
+
+        all_exps_s = sorted(d_fo_base[d_fo_base["TckrSymb"].astype(str).str.strip() == sym]["XpryDt"].unique())
+        ce_fsym = format_fyers_option_symbol(sym, near_exp, top_ce_r["Strk_F"], "CE", all_exps_s)
+        pe_fsym = format_fyers_option_symbol(sym, near_exp, top_pe_r["Strk_F"], "PE", all_exps_s)
+
+        lot_sz = 500
+        for lcol in ["NewBrdLotQty", "BrdLotQty", "MinLotQty"]:
+            if lcol in top_ce_r and pd.notna(top_ce_r[lcol]) and int(top_ce_r[lcol]) > 0:
+                lot_sz = int(top_ce_r[lcol])
+                break
+
+        stock_candidates[sym] = {
+            "expiry": near_exp, "dte": dte_days, "live_spot": live_spot, "spot_vwap": sp_info.get("atp", 0.0),
+            "ce_row": top_ce_r, "pe_row": top_pe_r, "ce_fsym": ce_fsym, "pe_fsym": pe_fsym, "lot_size": lot_sz
+        }
+        batch_opt_syms.extend([ce_fsym, pe_fsym])
+
+    if not stock_candidates:
+        return pd.DataFrame()
+
+    # Batch fetch live option quotes (LTP & Live OI)
+    opt_live_quotes = {}
+    if batch_opt_syms:
+        q_opt = fy_model.quotes({"symbols": ",".join(list(dict.fromkeys(batch_opt_syms)))})
+        if q_opt.get("s") == "ok":
+            for item in q_opt.get("d", []):
+                v = item.get("v", {})
+                opt_live_quotes[item.get("n")] = {"lp": float(v.get("lp", 0.0)), "oi": float(v.get("oi", 0.0))}
+
+    # 4. Evaluate each stock symmetrically for Put-Writer Traps (Bearish) & Call-Writer Traps (Bullish)
+    results = []
+    fmt_k = lambda v: int(v) if float(v).is_integer() else round(float(v), 2)
+
+    for sym, info in stock_candidates.items():
+        live_spot = info["live_spot"]
+        spot_vwap = info["spot_vwap"]
+        near_exp = info["expiry"]
+        dte_days = info["dte"]
+        ce_r, pe_r = info["ce_row"], info["pe_row"]
+        ce_fsym, pe_fsym = info["ce_fsym"], info["pe_fsym"]
+
+        # Resolve OI change vs Base EOD (uses historical Bhavcopy if replaying past date)
+        ce_oi_diff = float(ce_r["EOD_OIChg"])
+        pe_oi_diff = float(pe_r["EOD_OIChg"])
+        if is_replay and not hist_bhav_day.empty:
+            h_sub = hist_bhav_day[(hist_bhav_day["TckrSymb"].astype(str).str.strip() == sym) & (hist_bhav_day["XpryDt"] == near_exp)].copy()
+            if not h_sub.empty:
+                h_sub["Strk_F"] = pd.to_numeric(h_sub["StrkPric"], errors="coerce").round(2)
+                h_ce = h_sub[(h_sub["OptnTp"] == "CE") & (h_sub["Strk_F"] == ce_r["Strk_F"])]
+                h_pe = h_sub[(h_sub["OptnTp"] == "PE") & (h_sub["Strk_F"] == pe_r["Strk_F"])]
+                if not h_ce.empty:
+                    ce_oi_diff = float(h_ce.iloc[0]["OpnIntrst"]) - float(ce_r["EOD_OI"])
+                if not h_pe.empty:
+                    pe_oi_diff = float(h_pe.iloc[0]["OpnIntrst"]) - float(pe_r["EOD_OI"])
+        elif not is_replay:
+            live_ce_oi = opt_live_quotes.get(ce_fsym, {}).get("oi", 0.0)
+            live_pe_oi = opt_live_quotes.get(pe_fsym, {}).get("oi", 0.0)
+            if live_ce_oi > 0:
+                ce_oi_diff = live_ce_oi - float(ce_r["EOD_OI"])
+            if live_pe_oi > 0:
+                pe_oi_diff = live_pe_oi - float(pe_r["EOD_OI"])
+
+        ce_fb = opt_live_quotes.get(ce_fsym, {}).get("lp", float(ce_r["EOD_Close"]))
+        pe_fb = opt_live_quotes.get(pe_fsym, {}).get("lp", float(pe_r["EOD_Close"]))
+
+        ce_px, ce_ema, ce_vwap, ce_trend_ok, ce_fade, ce_absorb = eval_stk_opt_315(ce_fsym, ce_fb, dte_days)
+        pe_px, pe_ema, pe_vwap, pe_trend_ok, pe_fade, pe_absorb = eval_stk_opt_315(pe_fsym, pe_fb, dte_days)
+
+        buf_pe_pct = round(((live_spot - float(pe_r["Strk_F"])) / live_spot) * 100.0, 2)
+        buf_ce_pct = round(((float(ce_r["Strk_F"]) - live_spot) / live_spot) * 100.0, 2)
+
+        # Bearish Score (Put-Writer Trap)
+        bear_score, bear_reasons = 0, []
+        if live_spot < float(ce_r["Strk_F"]):
+            bear_score += 20
+            bear_reasons.append(f"Spot < {fmt_k(ce_r['Strk_F'])} CE")
+        if pe_oi_diff > 0 and buf_pe_pct <= 1.5:
+            bear_score += 25
+            bear_reasons.append(f"Crowded {fmt_k(pe_r['Strk_F'])} PE ({int(pe_oi_diff):+,} OI, {buf_pe_pct:+.1f}%)")
+        if pe_trend_ok:
+            bear_score += 25
+            bear_reasons.append(f"PE > EMA (₹{pe_ema}) & VWAP (₹{pe_vwap})")
+        if ce_fade or pe_absorb:
+            bear_score += 15
+            bear_reasons.append("3PM Bearish Flow")
+        if spot_vwap > 0 and live_spot < spot_vwap:
+            bear_score += 15
+            bear_reasons.append("Spot < VWAP")
+
+        # Bullish Score (Call-Writer Trap)
+        bull_score, bull_reasons = 0, []
+        if live_spot > float(pe_r["Strk_F"]):
+            bull_score += 20
+            bull_reasons.append(f"Spot > {fmt_k(pe_r['Strk_F'])} PE")
+        if ce_oi_diff > 0 and buf_ce_pct <= 1.5:
+            bull_score += 25
+            bull_reasons.append(f"Crowded {fmt_k(ce_r['Strk_F'])} CE ({int(ce_oi_diff):+,} OI, {buf_ce_pct:+.1f}%)")
+        if ce_trend_ok:
+            bull_score += 25
+            bull_reasons.append(f"CE > EMA (₹{ce_ema}) & VWAP (₹{ce_vwap})")
+        if pe_fade or ce_absorb:
+            bull_score += 15
+            bull_reasons.append("3PM Bullish Flow")
+        if spot_vwap > 0 and live_spot > spot_vwap:
+            bull_score += 15
+            bull_reasons.append("Spot > VWAP")
+
+        if bear_score >= bull_score:
+            trap_score, reasons = bear_score, bear_reasons
+            wall_col = f"{fmt_k(pe_r['Strk_F'])} PE ({int(pe_oi_diff):+,} OI)"
+            buf_col = f"{buf_pe_pct:+.2f}%"
+            trend_badge = f"✅ PE > EMA (₹{pe_ema}) & VWAP (₹{pe_vwap})" if pe_trend_ok else f"❌ PE < EMA (₹{pe_ema}) — Theta Risk"
+            min_req = 70 if enforce_ema_vwap else 55
+            if trap_score >= min_req and (pe_trend_ok or not enforce_ema_vwap):
+                verdict = "🚨 CONFIRMED PUT-WRITER TRAP (Bearish BTST)" + ("" if pe_trend_ok else " [EMA Bypassed]")
+                btst_pick = f"BUY {fmt_k(pe_r['Strk_F'])} PE @ ₹{pe_px:.2f} (SL < ₹{min(pe_ema, pe_vwap):.1f})"
+            elif trap_score >= 55 and enforce_ema_vwap and not pe_trend_ok:
+                verdict = "⏳ THETA-PINNED TRAP (Wait Break > 20EMA)"
+                btst_pick = f"Wait {fmt_k(pe_r['Strk_F'])} PE > ₹{max(pe_ema, pe_vwap):.2f}"
+            else:
+                verdict = "⚖️ BALANCED / NO CONFIRMED TRAP"
+                btst_pick = "Sit Out Overnight"
+        else:
+            trap_score, reasons = bull_score, bull_reasons
+            wall_col = f"{fmt_k(ce_r['Strk_F'])} CE ({int(ce_oi_diff):+,} OI)"
+            buf_col = f"{buf_ce_pct:+.2f}%"
+            trend_badge = f"✅ CE > EMA (₹{ce_ema}) & VWAP (₹{ce_vwap})" if ce_trend_ok else f"❌ CE < EMA (₹{ce_ema}) — Theta Risk"
+            min_req = 70 if enforce_ema_vwap else 55
+            if trap_score >= min_req and (ce_trend_ok or not enforce_ema_vwap):
+                verdict = "🚀 CONFIRMED CALL-WRITER TRAP (Bullish BTST)" + ("" if ce_trend_ok else " [EMA Bypassed]")
+                btst_pick = f"BUY {fmt_k(ce_r['Strk_F'])} CE @ ₹{ce_px:.2f} (SL < ₹{min(ce_ema, ce_vwap):.1f})"
+            elif trap_score >= 55 and enforce_ema_vwap and not ce_trend_ok:
+                verdict = "⏳ THETA-PINNED TRAP (Wait Break > 20EMA)"
+                btst_pick = f"Wait {fmt_k(ce_r['Strk_F'])} CE > ₹{max(ce_ema, ce_vwap):.2f}"
+            else:
+                verdict = "⚖️ BALANCED / NO CONFIRMED TRAP"
+                btst_pick = "Sit Out Overnight"
+
+        results.append({
+            "Stock": sym,
+            "Expiry": f"{near_exp} ({dte_days}d)",
+            "Spot_315PM": round(live_spot, 2),
+            "Crowded_Wall (3-Strike)": wall_col,
+            "Spot_Buffer%": buf_col,
+            "Opt_Trend_20EMA_VWAP": trend_badge,
+            "Trap_Score": f"{trap_score}/100",
+            "3:15_PM_Verdict": verdict,
+            "BTST_Action_Strike": btst_pick,
+            "Trap_Logic_Breakdown": " | ".join(reasons) if reasons else "No late-day seller squeeze",
+            "_score": trap_score
+        })
+
+    out = pd.DataFrame(results)
+    if not out.empty:
+        out = out.sort_values(by="_score", ascending=False).drop(columns=["_score"]).reset_index(drop=True)
+    return out
+
 def extract_index_eod_traps(active_fo, idx_sym, exp_dt, spot_px=None, allowed_strikes=None, scope_mode="selected"):
     """Finds top trapped CE & PE Option Writing strikes using either Selected Strikes or ATM Zone (±1.5%)."""
     sub = active_fo[
@@ -4018,6 +4317,58 @@ if bse_files or nse_files:
 
             stk1_fut, stk1_opt = compute_scanner_1_tables(fo_df, dt, is_index=False, strict_mode=stk1_strict)
             render_scanner_1_tabs(stk1_fut, stk1_opt, key_prefix=f"stocks1_{dt}")
+
+            # ==================================================================
+            # 3:00 PM – 3:30 PM F&O STOCKS BTST SELLER-TRAP SCANNER (LIVE + REPLAY)
+            # ==================================================================
+            st.divider()
+            st.subheader(f"🕒 3:00 PM – 3:30 PM F&O Stocks BTST Seller-Trap Scanner (Base EOD: {dt} vs Fyers)")
+            st.caption("Scans the Top 10 most liquid F&O stocks at 3:15 PM IST using the 3-strike ATM/OTM window + 20-EMA & VWAP trend gate.")
+
+            sb1, sb2, sb3, sb4 = st.columns([1.2, 1.3, 1.4, 1.1])
+            run_stk_btst = sb1.button("🚨 Scan Top 10 Stocks (3:15 PM)", key=f"stk_btst_btn_{dt}")
+            stk_use_replay = sb2.checkbox("⏪ After-Hours 15:15 IST Replay", value=True, key=f"stk_btst_rep_{dt}")
+            stk_enforce_ema = sb3.checkbox("📈 Require Opt > 20-EMA & VWAP", value=True, key=f"stk_btst_ema_{dt}")
+            stk_top_n = sb4.number_input("Top Liquid Stocks", min_value=5, max_value=20, value=10, step=5, key=f"stk_btst_topn_{dt}")
+
+            stk_rep_str = None
+            if stk_use_replay:
+                from datetime import datetime
+                import pytz
+                def_stk_rep = datetime.now(pytz.timezone("Asia/Kolkata")).date()
+                stk_rep_obj = st.date_input(
+                    "📅 Select Stock Session Date to Replay at 15:15 IST",
+                    value=def_stk_rep,
+                    key=f"stk_btst_rep_dt_{dt}"
+                )
+                stk_rep_str = stk_rep_obj.strftime("%Y-%m-%d")
+
+            if run_stk_btst:
+                cid_sb = st.session_state.get("fyers_client_id", "")
+                tok_sb = st.session_state.get("fyers_access_token", "")
+                if not cid_sb or not tok_sb:
+                    st.warning("⚠️ Enter your Fyers App ID & Access Token in the left sidebar first.")
+                else:
+                    with st.spinner(f"Scanning Top {int(stk_top_n)} Liquid F&O Stocks at 15:15 IST..."):
+                        try:
+                            from fyers_apiv3 import fyersModel
+                            fy_sb = fyersModel.FyersModel(
+                                client_id=cid_sb.strip(), is_async=False,
+                                token=tok_sb.strip(), log_path=""
+                            )
+                            df_stk_btst = run_315pm_stock_btst_scanner(
+                                fy_sb, d_fo, d_eq, dt,
+                                top_n=int(stk_top_n),
+                                replay_date=stk_rep_str if stk_use_replay else None,
+                                enforce_ema_vwap=stk_enforce_ema,
+                                full_fo_df=fo_df
+                            )
+                            if not df_stk_btst.empty:
+                                st.dataframe(df_stk_btst, use_container_width=True, hide_index=True)
+                            else:
+                                st.info("No F&O stock option setups returned for the selected date.")
+                        except Exception as sb_ex:
+                            st.error(f"Stock 3:15 PM BTST Scanner Error: {sb_ex}")
 
             # ==============================================================================
             # SEGMENT: TOP 8 F&O STOCKS EOD TRAP SHORTLIST & LIVE BATCH EXECUTION ENGINE
