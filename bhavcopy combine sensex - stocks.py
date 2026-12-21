@@ -901,7 +901,7 @@ def format_fyers_option_symbol(sym, expiry_str, strike, opt_tp, all_expiries_for
     yy = dt_exp.strftime("%y")
     k_str = str(int(strike)) if float(strike).is_integer() else str(round(float(strike), 2))
     same_ym = [e for e in all_expiries_for_sym if pd.to_datetime(e).strftime("%Y-%m") == dt_exp.strftime("%Y-%m")]
-    is_monthly = (expiry_str == max(same_ym)) if same_ym else True
+    is_monthly = (dt_exp.day >= 25) and (expiry_str == max(same_ym)) if same_ym else (dt_exp.day >= 25)
     if is_monthly:
         mmm = dt_exp.strftime("%b").upper()
         return f"{exch}:{sym}{yy}{mmm}{k_str}{opt_tp}"
