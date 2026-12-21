@@ -994,6 +994,207 @@ def build_tv_multi_index_export(active_fo, near_idx_df, selected_strikes_dict):
     fyers_csv = ",".join([r["Symbol"] for r in fyers_rows]) if fyers_rows else ""
     return "\n".join(wl_lines), fyers_csv, ",".join(pine_entries)
 
+# ==============================================================================
+# 3:00 PM – 3:30 PM BTST INSTITUTIONAL SELLER-TRAP SCANNER (EOD vs LIVE FYERS)
+# ==============================================================================
+def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt):
+    """
+    Compares prior-day EOD Bhavcopy anchors (base_dt) against live Fyers Option Chain
+    and Spot quotes between 3:00 PM and 3:30 PM to detect overcrowded Put/Call Writer Traps.
+    """
+    from datetime import datetime
+    import pytz
+
+    ist_now = datetime.now(pytz.timezone("Asia/Kolkata"))
+    today_str = ist_now.strftime("%Y-%m-%d")
+
+    target_indices = [i for i in ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"] if i in near_idx_df["TckrSymb"].values]
+    if not target_indices:
+        return pd.DataFrame()
+
+    # 1. Fetch Live Spot Quotes (LTP + ATP/VWAP)
+    spot_syms = [INDEX_SPOT_FYERS[i] for i in target_indices if i in INDEX_SPOT_FYERS]
+    q_spot = fy_model.quotes({"symbols": ",".join(spot_syms)})
+    spot_live_map = {}
+    if q_spot.get("s") == "ok":
+        for item in q_spot.get("d", []):
+            v = item.get("v", {})
+            spot_live_map[item.get("n")] = {
+                "lp": float(v.get("lp", 0.0)),
+                "atp": float(v.get("atp", 0.0)),
+                "open": float(v.get("open_price", 0.0)),
+                "high": float(v.get("high_price", 0.0)),
+                "low": float(v.get("low_price", 0.0)),
+            }
+
+    # Check Bank Nifty drag as cross-index confirmation
+    bnf_data = spot_live_map.get("NSE:NIFTYBANK-INDEX", {})
+    bnf_lp, bnf_atp = bnf_data.get("lp", 0.0), bnf_data.get("atp", 0.0)
+    bnf_prev = float(near_idx_df.loc[near_idx_df["TckrSymb"] == "BANKNIFTY", "ClsPric"].iloc[0]) if "BANKNIFTY" in near_idx_df["TckrSymb"].values else 0.0
+    bnf_weak = (bnf_lp > 0 and bnf_prev > 0 and bnf_lp < bnf_prev) or (bnf_lp > 0 and bnf_atp > 0 and bnf_lp < bnf_atp)
+
+    results = []
+    for idx_sym in target_indices:
+        fsym_spot = INDEX_SPOT_FYERS.get(idx_sym)
+        sp_info = spot_live_map.get(fsym_spot, {})
+        live_spot = sp_info.get("lp", 0.0)
+        if live_spot <= 0:
+            continue
+
+        # Prior EOD Bhavcopy slice for this index & nearest active expiry
+        sub_eod = active_fo[
+            (active_fo["FinInstrmTp"] == "IDO") &
+            (active_fo["TckrSymb"].astype(str).str.strip() == idx_sym) &
+            (active_fo["OptnTp"].isin(["CE", "PE"]))
+        ].copy()
+        if sub_eod.empty:
+            continue
+
+        all_exps = sorted(sub_eod["XpryDt"].unique())
+        near_exp = all_exps[0]
+        sub_eod = sub_eod[sub_eod["XpryDt"] == near_exp].copy()
+        sub_eod["Strk_F"] = pd.to_numeric(sub_eod["StrkPric"], errors="coerce").round(2)
+
+        # Pull Live Option Chain from Fyers (up to 10 strikes around ATM)
+        oc_resp = fy_model.optionchain({"symbol": fsym_spot, "strikecount": 10, "timestamp": ""})
+        if oc_resp.get("s") != "ok":
+            continue
+
+        oc_chains = oc_resp.get("data", {}).get("optionsChain", [])
+        if not oc_chains:
+            continue
+
+        # Map live OI and LTP by (Strike, OptionType)
+        live_oc_rows = []
+        for row in oc_chains:
+            opt_t = str(row.get("option_type", "")).strip()
+            if opt_t not in ("CE", "PE"):
+                continue
+            k_val = round(float(row.get("strike_price", 0.0)), 2)
+            live_oc_rows.append({
+                "Strk_F": k_val,
+                "OptnTp": opt_t,
+                "Live_LTP": float(row.get("ltp", 0.0)),
+                "Live_OI": float(row.get("oi", 0.0)),
+                "Live_OIChg": float(row.get("oich", 0.0)),
+                "Live_Vol": float(row.get("volume", 0.0)),
+                "Fyers_Sym": str(row.get("symbol", "")).strip()
+            })
+        df_live_oc = pd.DataFrame(live_oc_rows)
+        if df_live_oc.empty:
+            continue
+
+        # Merge Prior EOD Bhavcopy with Live Fyers Option Chain
+        merged = pd.merge(
+            sub_eod[["Strk_F", "OptnTp", "ClsPric", "OpnIntrst", "TtlTrfVal"]],
+            df_live_oc,
+            on=["Strk_F", "OptnTp"],
+            how="inner"
+        )
+        if merged.empty:
+            continue
+
+        merged["EOD_Close"] = pd.to_numeric(merged["ClsPric"], errors="coerce").fillna(0.0)
+        merged["EOD_OI"] = pd.to_numeric(merged["OpnIntrst"], errors="coerce").fillna(0.0)
+        merged["OI_Diff_vs_EOD"] = merged["Live_OI"] - merged["EOD_OI"]
+        merged["Prem_Chg%_vs_EOD"] = np.where(merged["EOD_Close"] > 0, ((merged["Live_LTP"] - merged["EOD_Close"]) / merged["EOD_Close"]) * 100.0, 0.0)
+        merged["Live_Turnover_Est"] = merged["Live_LTP"] * merged["Live_Vol"]
+
+        # Focus within ±1.2% of Live Spot
+        atm_zone = merged[(merged["Strk_F"] >= live_spot * 0.988) & (merged["Strk_F"] <= live_spot * 1.012)].copy()
+        if atm_zone.empty:
+            atm_zone = merged.copy()
+
+        ce_zone = atm_zone[atm_zone["OptnTp"] == "CE"].copy()
+        pe_zone = atm_zone[atm_zone["OptnTp"] == "PE"].copy()
+        if ce_zone.empty or pe_zone.empty:
+            continue
+
+        # Identify highest turnover Call & biggest fresh Put writing near spot
+        top_ce = ce_zone.sort_values("Live_Turnover_Est", ascending=False).iloc[0]
+        top_pe_write = pe_zone.sort_values("OI_Diff_vs_EOD", ascending=False).iloc[0]
+        top_ce_write = ce_zone.sort_values("OI_Diff_vs_EOD", ascending=False).iloc[0]
+
+        fmt_k = lambda v: int(v) if float(v).is_integer() else round(float(v), 2)
+        spot_buffer_to_pe = round(live_spot - float(top_pe_write["Strk_F"]), 2)
+        spot_buffer_to_ce = round(float(top_ce_write["Strk_F"]) - live_spot, 2)
+
+        # Check late-day (3:00 PM - 3:30 PM) option momentum via 5m candles on top strikes
+        late_pe_absorb = False
+        late_ce_fade = False
+        try:
+            if top_ce["Fyers_Sym"] and top_pe_write["Fyers_Sym"]:
+                h_ce = fy_model.history({"symbol": top_ce["Fyers_Sym"], "resolution": "5", "date_format": "1", "range_from": today_str, "range_to": today_str, "cont_flag": "1"}).get("candles", [])
+                h_pe = fy_model.history({"symbol": top_pe_write["Fyers_Sym"], "resolution": "5", "date_format": "1", "range_from": today_str, "range_to": today_str, "cont_flag": "1"}).get("candles", [])
+                if len(h_ce) >= 4:
+                    # Compare latest price vs 3 candles (~15 mins) ago & day high
+                    day_hi_ce = max(float(c[2]) for c in h_ce)
+                    late_ce_fade = (top_ce["Live_LTP"] < day_hi_ce * 0.80) and (float(h_ce[-1][4]) < float(h_ce[-3][4]))
+                if len(h_pe) >= 4:
+                    day_lo_pe = min(float(c[3]) for c in h_pe)
+                    late_pe_absorb = (top_pe_write["Live_LTP"] > day_lo_pe * 1.08) and (float(h_pe[-1][4]) >= float(h_pe[-3][4]))
+        except Exception:
+            pass
+
+        # --- SCORING THE PUT-WRITER TRAP (BEARISH BTST / GAP-DOWN WATCH) ---
+        trap_score = 0
+        reasons = []
+
+        # Rule 1: Spot closed/compressed below highest-turnover Call strike
+        if live_spot < float(top_ce["Strk_F"]):
+            trap_score += 25
+            reasons.append(f"Spot ({live_spot:.1f}) < Top CE Pivot ({fmt_k(top_ce['Strk_F'])})")
+
+        # Rule 2: Heavy fresh Put writing crowded right under spot (within 60 pts for NIFTY/FIN, 150 for BNF/SENSEX)
+        tight_buf = 180.0 if idx_sym in ("BANKNIFTY", "SENSEX") else 60.0
+        if top_pe_write["OI_Diff_vs_EOD"] > 0 and spot_buffer_to_pe <= tight_buf:
+            trap_score += 30
+            reasons.append(f"Crowded {fmt_k(top_pe_write['Strk_F'])} PE (+{int(top_pe_write['OI_Diff_vs_EOD']):,} OI, only {spot_buffer_to_pe:+.0f} pts cushion)")
+
+        # Rule 3: Late-day CE rejection off intraday high + PE absorption off intraday low
+        if late_ce_fade or late_pe_absorb:
+            trap_score += 25
+            tag_3pm = []
+            if late_ce_fade:
+                tag_3pm.append(f"{fmt_k(top_ce['Strk_F'])} CE fading off high")
+            if late_pe_absorb:
+                tag_3pm.append(f"{fmt_k(top_pe_write['Strk_F'])} PE bouncing off low")
+            reasons.append("3PM Flow: " + " & ".join(tag_3pm))
+
+        # Rule 4: Bank Nifty cross-index weakness
+        if bnf_weak:
+            trap_score += 20
+            reasons.append("BANKNIFTY dragging below Prev Close/VWAP")
+
+        # Determine Verdict & BTST Action
+        if trap_score >= 70:
+            verdict = "🚨 HIGH-PROB PUT-WRITER TRAP (Bearish BTST / Gap-Down Watch)"
+            btst_pick = f"BUY {fmt_k(top_pe_write['Strk_F'])} PE @ ₹{top_pe_write['Live_LTP']:.2f}"
+        elif trap_score >= 45:
+            verdict = "⚠️ MODERATE SELLER VULNERABILITY (Watch 9:15 Open Below Put Wall)"
+            btst_pick = f"Watch {fmt_k(top_pe_write['Strk_F'])} PE (Break Trigger < {fmt_k(top_pe_write['Strk_F'])})"
+        elif live_spot > float(top_ce_write["Strk_F"]) and top_ce_write["OI_Diff_vs_EOD"] > 0 and spot_buffer_to_ce <= 0:
+            verdict = "🚀 CALL-WRITER SQUEEZE TRAP (Bullish BTST / Gap-Up Watch)"
+            btst_pick = f"BUY {fmt_k(top_ce_write['Strk_F'])} CE @ ₹{top_ce_write['Live_LTP']:.2f}"
+        else:
+            verdict = "⚖️ BALANCED / NO LATE-DAY TRAP"
+            btst_pick = "Sit Out Overnight"
+
+        results.append({
+            "Index": idx_sym,
+            "Expiry": near_exp,
+            "Live_Spot": round(live_spot, 2),
+            "Top_CE_Pivot": f"{fmt_k(top_ce['Strk_F'])} CE (₹{top_ce['Live_LTP']:.1f})",
+            "Crowded_PE_Wall": f"{fmt_k(top_pe_write['Strk_F'])} PE ({int(top_pe_write['OI_Diff_vs_EOD']):+,} OI)",
+            "Spot_Buffer": f"{spot_buffer_to_pe:+.1f} pts",
+            "Trap_Score": f"{trap_score}/100",
+            "3:15_PM_Verdict": verdict,
+            "BTST_Action_Strike": btst_pick,
+            "Trap_Logic_Breakdown": " | ".join(reasons) if reasons else "Writers safely out-of-the-money"
+        })
+
+    return pd.DataFrame(results)
+
 def extract_index_eod_traps(active_fo, idx_sym, exp_dt, spot_px=None, allowed_strikes=None, scope_mode="selected"):
     """Finds top trapped CE & PE Option Writing strikes using either Selected Strikes or ATM Zone (±1.5%)."""
     sub = active_fo[
@@ -2724,6 +2925,43 @@ if bse_files or nse_files:
                                             return
                                         if exec_mode.startswith("🧪"):
                                             st.session_state[order_lock_key] = True
+                    # ==========================================================
+                    # 3:00 PM – 3:30 PM BTST SELLER-TRAP SCANNER (EOD vs LIVE)
+                    # ==========================================================
+                    st.divider()
+                    st.subheader(f"🕒 3:00 PM – 3:30 PM BTST Seller-Trap Scanner (Base EOD: {dt} vs Live Fyers)")
+                    st.caption("Select yesterday's EOD date in the top dropdown (e.g., 17.12.2026) and run this between 3:00 PM – 3:30 PM to catch overcrowded Put/Call writers before overnight gap-downs/gap-ups.")
+
+                    btst_c1, btst_c2 = st.columns([1.5, 2.5])
+                    run_btst_btn = btst_c1.button("🚨 Scan 3:15 PM Institutional Traps Live", key=f"btst_315_btn_{dt}")
+                    auto_btst = btst_c2.checkbox("⏱️ Auto-Refresh Every 30s (3:00 PM – 3:30 PM Window)", key=f"btst_315_auto_{dt}")
+
+                    if run_btst_btn or auto_btst:
+                        cid_b = st.session_state.get("fyers_client_id", "")
+                        tok_b = st.session_state.get("fyers_access_token", "")
+                        if not cid_b or not tok_b:
+                            st.warning("⚠️ Enter your Fyers App ID & Access Token in the left sidebar first.")
+                        else:
+                            with st.spinner("Comparing Base EOD Bhavcopy anchors against Live Fyers Option Chain & 5m late-day flow..."):
+                                try:
+                                    from fyers_apiv3 import fyersModel
+                                    import time
+
+                                    fy_btst = fyersModel.FyersModel(
+                                        client_id=cid_b.strip(), is_async=False,
+                                        token=tok_b.strip(), log_path=""
+                                    )
+                                    df_btst = run_315pm_btst_trap_scanner(fy_btst, active_fo, near_idx, dt)
+                                    if not df_btst.empty:
+                                        st.dataframe(df_btst, use_container_width=True, hide_index=True)
+                                    else:
+                                        st.info("No live option chain data returned from Fyers right now.")
+
+                                    if auto_btst:
+                                        time.sleep(30)
+                                        st.rerun()
+                                except Exception as btst_ex:
+                                    st.error(f"3:15 PM BTST Scanner Error: {btst_ex}")
 
                     st.divider()
                     st.subheader(f"🏦 Institutional Turnover & OI Activity in Index Strikes ({dt})")
