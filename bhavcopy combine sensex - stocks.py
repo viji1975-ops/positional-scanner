@@ -1003,7 +1003,7 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt, repla
     and 5m candles at 3:15 PM IST.
     Upgrades:
       1. Restricts Put/Call Wall detection strictly to ATM + 2 OTM strikes (3 strikes).
-      2. Requires option 15:15 price > 5m 20-EMA & VWAP to block expiry-eve theta traps.
+      2. Checks 20-EMA slope on expiry eve (DTE <= 1) & 2.5% pullback tolerance on DTE >= 2.
     """
     from datetime import datetime
     import pytz
@@ -1055,7 +1055,7 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt, repla
     bnf_prev = float(near_idx_df.loc[near_idx_df["TckrSymb"] == "BANKNIFTY", "ClsPric"].iloc[0]) if "BANKNIFTY" in near_idx_df["TckrSymb"].values else 0.0
     bnf_weak = (bnf_lp > 0 and bnf_prev > 0 and bnf_lp < bnf_prev) or (bnf_lp > 0 and bnf_atp > 0 and bnf_lp < bnf_atp)
 
-    def eval_option_trend_315(opt_fsym, fallback_ltp, dte_days):
+    def eval_option_trend_315(opt_fsym, fallback_ltp, dte_days=2):
         """Checks 15:15 price vs 20-EMA, VWAP, and 20-EMA slope (stricter on expiry eve DTE <= 1)."""
         px_315 = fallback_ltp
         ema20_val, vwap_val = 0.0, 0.0
@@ -1086,7 +1086,7 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt, repla
                 vwap_val = round(float((typ_p * vols).sum() / vols.sum()), 2)
 
                 if dte_days <= 1:
-                    # Strict on Expiry Eve: price must be > 20-EMA, > VWAP, AND 20-EMA must be sloping up
+                    # Strict on Expiry Eve: price > 20-EMA, > VWAP, AND 20-EMA sloping up
                     trend_ok = (px_315 > ema20_val) and (px_315 > vwap_val) and ema_rising
                 else:
                     # Multi-day expiry: allow minor 2.5% pullback to rising EMA/VWAP support
@@ -1119,6 +1119,8 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt, repla
 
         all_exps = sorted(sub_eod["XpryDt"].unique())
         near_exp = all_exps[0]
+        dte_days = int((pd.to_datetime(near_exp) - pd.to_datetime(target_session_dt)).days)
+
         sub_eod = sub_eod[sub_eod["XpryDt"] == near_exp].copy()
         sub_eod["Strk_F"] = pd.to_numeric(sub_eod["StrkPric"], errors="coerce").round(2)
 
@@ -1161,7 +1163,7 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt, repla
         merged["OI_Diff_vs_EOD"] = merged["Live_OI"] - merged["EOD_OI"]
         merged["Live_Turnover_Est"] = merged["Live_LTP"] * merged["Live_Vol"]
 
-        # UPGRADE 2: Restrict strictly to ATM + 2 OTM strikes (max 3 strikes per side)
+        # Restrict strictly to ATM + 2 OTM strikes (max 3 strikes per side)
         all_k_sorted = sorted(merged["Strk_F"].unique())
         atm_k = min(all_k_sorted, key=lambda k: abs(k - live_spot))
 
@@ -1177,36 +1179,31 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt, repla
         top_pe_write = pe_zone.sort_values("OI_Diff_vs_EOD", ascending=False).iloc[0]
         top_ce_write = ce_zone.sort_values("OI_Diff_vs_EOD", ascending=False).iloc[0]
 
-        # UPGRADE 1: Evaluate 20-EMA & VWAP Trend Gate at 15:15 IST
-        ce_315_px, _, _, _, late_ce_fade, _ = eval_option_trend_315(top_ce["Fyers_Sym"], float(top_ce["Live_LTP"]))
-        pe_315_px, pe_ema20, pe_vwap, pe_trend_ok, _, late_pe_absorb = eval_option_trend_315(top_pe_write["Fyers_Sym"], float(top_pe_write["Live_LTP"]))
-        ce_w_315_px, ce_ema20, ce_vwap, ce_trend_ok, _, _ = eval_option_trend_315(top_ce_write["Fyers_Sym"], float(top_ce_write["Live_LTP"]))
+        # Pass dte_days into all three calls
+        ce_315_px, _, _, _, late_ce_fade, _ = eval_option_trend_315(top_ce["Fyers_Sym"], float(top_ce["Live_LTP"]), dte_days)
+        pe_315_px, pe_ema20, pe_vwap, pe_trend_ok, _, late_pe_absorb = eval_option_trend_315(top_pe_write["Fyers_Sym"], float(top_pe_write["Live_LTP"]), dte_days)
+        ce_w_315_px, ce_ema20, ce_vwap, ce_trend_ok, _, _ = eval_option_trend_315(top_ce_write["Fyers_Sym"], float(top_ce_write["Live_LTP"]), dte_days)
 
         fmt_k = lambda v: int(v) if float(v).is_integer() else round(float(v), 2)
         spot_buffer_to_pe = round(live_spot - float(top_pe_write["Strk_F"]), 2)
-        spot_buffer_to_ce = round(float(top_ce_write["Strk_F"]) - live_spot, 2)
 
         trap_score = 0
         reasons = []
 
-        # Rule 1: Spot compressed below highest-turnover ATM/OTM Call pivot
         if live_spot < float(top_ce["Strk_F"]):
             trap_score += 20
             reasons.append(f"Spot ({live_spot:.1f}) < Top CE Pivot ({fmt_k(top_ce['Strk_F'])})")
 
-        # Rule 2: Heavy fresh Put writing crowded within 3 strikes of spot
         if top_pe_write["OI_Diff_vs_EOD"] > 0:
             trap_score += 25
             reasons.append(f"Crowded {fmt_k(top_pe_write['Strk_F'])} PE ({int(top_pe_write['OI_Diff_vs_EOD']):+,} OI, {spot_buffer_to_pe:+.0f} pts)")
 
-        # Rule 3: Option 20-EMA & VWAP Trend Confirmation (Blocks Expiry-Eve Theta Traps)
         if pe_trend_ok:
             trap_score += 25
-            reasons.append(f"PE > 20EMA (₹{pe_ema20}) & VWAP (₹{pe_vwap})")
+            reasons.append(f"PE Trend OK (₹{pe_315_px:.1f} vs EMA ₹{pe_ema20} / VWAP ₹{pe_vwap})")
         else:
-            reasons.append(f"⚠️ PE Trapped < 20EMA/VWAP (₹{pe_315_px:.1f} vs EMA ₹{pe_ema20})")
+            reasons.append(f"⚠️ PE Trapped/Falling EMA (₹{pe_315_px:.1f} vs EMA ₹{pe_ema20})")
 
-        # Rule 4: Late-day CE rejection or PE absorption
         if late_ce_fade or late_pe_absorb:
             trap_score += 15
             tag_3pm = []
@@ -1216,14 +1213,12 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt, repla
                 tag_3pm.append(f"{fmt_k(top_pe_write['Strk_F'])} PE absorbing")
             reasons.append("3PM Flow: " + " & ".join(tag_3pm))
 
-        # Rule 5: Bank Nifty cross-index weakness
         if bnf_weak:
             trap_score += 15
             reasons.append("BANKNIFTY < Prev Close/VWAP")
 
-        pe_trend_badge = f"✅ Above EMA (₹{pe_ema20}) & VWAP (₹{pe_vwap})" if pe_trend_ok else f"❌ Below EMA (₹{pe_ema20}) — Theta Risk"
+        pe_trend_badge = f"✅ Trend OK (EMA ₹{pe_ema20} | VWAP ₹{pe_vwap})" if pe_trend_ok else f"❌ Falling/Below EMA (₹{pe_ema20}) — Theta Risk"
 
-        # Final Verdict gated by Option 20-EMA & VWAP Trend
         if trap_score >= 70 and pe_trend_ok:
             verdict = "🚨 CONFIRMED PUT-WRITER TRAP (Bearish BTST)"
             btst_pick = f"BUY {fmt_k(top_pe_write['Strk_F'])} PE @ ₹{pe_315_px:.2f} (SL < ₹{min(pe_ema20, pe_vwap):.1f})"
@@ -1240,7 +1235,7 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt, repla
         results.append({
             "Index": idx_sym,
             "Mode": f"⏪ Replay {target_session_dt} 15:15" if is_replay else "📡 Live Feed",
-            "Expiry": near_exp,
+            "Expiry": f"{near_exp} ({dte_days}d)",
             "Spot_315PM": round(live_spot, 2),
             "Crowded_PE_Wall (3-Strike)": f"{fmt_k(top_pe_write['Strk_F'])} PE ({int(top_pe_write['OI_Diff_vs_EOD']):+,} OI)",
             "Spot_Buffer": f"{spot_buffer_to_pe:+.1f} pts",
