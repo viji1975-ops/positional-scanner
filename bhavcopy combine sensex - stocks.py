@@ -1055,8 +1055,8 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt, repla
     bnf_prev = float(near_idx_df.loc[near_idx_df["TckrSymb"] == "BANKNIFTY", "ClsPric"].iloc[0]) if "BANKNIFTY" in near_idx_df["TckrSymb"].values else 0.0
     bnf_weak = (bnf_lp > 0 and bnf_prev > 0 and bnf_lp < bnf_prev) or (bnf_lp > 0 and bnf_atp > 0 and bnf_lp < bnf_atp)
 
-    def eval_option_trend_315(opt_fsym, fallback_ltp):
-        """Returns (price_315, ema20_315, vwap_315, is_above_ema_vwap, late_fade, late_absorb)."""
+    def eval_option_trend_315(opt_fsym, fallback_ltp, dte_days):
+        """Checks 15:15 price vs 20-EMA, VWAP, and 20-EMA slope (stricter on expiry eve DTE <= 1)."""
         px_315 = fallback_ltp
         ema20_val, vwap_val = 0.0, 0.0
         trend_ok, fade_flag, absorb_flag = False, False, False
@@ -1077,12 +1077,20 @@ def run_315pm_btst_trap_scanner(fy_model, active_fo, near_idx_df, base_dt, repla
                 if is_replay:
                     px_315 = float(closes.iloc[-1])
 
-                ema20_val = round(float(closes.ewm(span=20, adjust=False).mean().iloc[-1]), 2)
+                ema20_series = closes.ewm(span=20, adjust=False).mean()
+                ema20_val = round(float(ema20_series.iloc[-1]), 2)
+                ema20_prev = float(ema20_series.iloc[-4]) if len(ema20_series) >= 4 else ema20_val
+                ema_rising = ema20_val > ema20_prev
+
                 typ_p = (highs + lows + closes) / 3.0
                 vwap_val = round(float((typ_p * vols).sum() / vols.sum()), 2)
 
-                # Require price > 20-EMA and >= VWAP (confirms buyers hold control like BNF/SENSEX)
-                trend_ok = (px_315 > ema20_val) and (px_315 >= vwap_val)
+                if dte_days <= 1:
+                    # Strict on Expiry Eve: price must be > 20-EMA, > VWAP, AND 20-EMA must be sloping up
+                    trend_ok = (px_315 > ema20_val) and (px_315 > vwap_val) and ema_rising
+                else:
+                    # Multi-day expiry: allow minor 2.5% pullback to rising EMA/VWAP support
+                    trend_ok = (px_315 >= ema20_val * 0.975) and (px_315 >= vwap_val * 0.975)
 
                 if len(h_sliced) >= 4:
                     day_hi = float(highs.max())
