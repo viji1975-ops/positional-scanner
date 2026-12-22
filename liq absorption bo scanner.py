@@ -100,7 +100,6 @@ active_token = st.sidebar.text_input(
 )
 st.session_state["fyers_access_token"] = active_token.strip()
 
-
 @st.cache_data(ttl=3600)
 def load_fyers_option_masters() -> pd.DataFrame:
     """Fetches active NSE & BSE F&O masters from Fyers public symbol CSVs."""
@@ -155,7 +154,6 @@ def load_fyers_option_masters() -> pd.DataFrame:
     )
     return master
 
-
 def get_fyers_client():
     app_id = st.session_state["fyers_app_id"]
     token = st.session_state["fyers_access_token"]
@@ -167,14 +165,13 @@ def get_fyers_client():
         log_path="",
     )
 
-
 def get_active_atm_strikes(
     fyers,
     index_name: str,
     strike_range: int = 5,
     opt_filter: str = "All (CE & PE)",
 ) -> pd.DataFrame:
-    """Finds live spot price and returns nearest expiry ATM +/- N contracts with spot & strike metadata."""
+    """Finds live spot price and returns nearest expiry ATM +/- N contracts with twin symbol mapping."""
     index_map = {
         "NIFTY": ("NSE:NIFTY50-INDEX", 50),
         "BANKNIFTY": ("NSE:NIFTYBANK-INDEX", 100),
@@ -206,24 +203,44 @@ def get_active_atm_strikes(
     today_ist = pd.Timestamp.now(tz="Asia/Kolkata").date()
     is_expiry = nearest_expiry.date() == today_ist
 
-    sub = sub[
+    both_legs = sub[
         (sub["expiry_dt"] == nearest_expiry)
         & (sub["strike"].isin(target_strikes))
     ].copy()
 
+    # Map each contract to its opposite leg (CE <-> PE) at the exact same strike
+    ce_map = both_legs[both_legs["opt_type"] == "CE"].set_index("strike")["symbol"].to_dict()
+    pe_map = both_legs[both_legs["opt_type"] == "PE"].set_index("strike")["symbol"].to_dict()
+
+    both_legs["twin_symbol"] = both_legs.apply(
+        lambda r: pe_map.get(r["strike"], "") if r["opt_type"] == "CE" else ce_map.get(r["strike"], ""),
+        axis=1,
+    )
+
     if opt_filter == "CE Only":
-        sub = sub[sub["opt_type"] == "CE"]
+        filtered_legs = both_legs[both_legs["opt_type"] == "CE"].copy()
     elif opt_filter == "PE Only":
-        sub = sub[sub["opt_type"] == "PE"]
+        filtered_legs = both_legs[both_legs["opt_type"] == "PE"].copy()
+    else:
+        filtered_legs = both_legs.copy()
 
-    sub["spot_ltp"] = ltp
-    sub["step"] = float(step)
-    sub["is_expiry_day"] = is_expiry
+    filtered_legs["spot_ltp"] = ltp
+    filtered_legs["step"] = float(step)
+    filtered_legs["is_expiry_day"] = is_expiry
 
-    return sub[
-        ["symbol", "tv_symbol", "underlying", "opt_type", "strike", "spot_ltp", "step", "is_expiry_day"]
+    return filtered_legs[
+        [
+            "symbol",
+            "twin_symbol",
+            "tv_symbol",
+            "underlying",
+            "opt_type",
+            "strike",
+            "spot_ltp",
+            "step",
+            "is_expiry_day",
+        ]
     ].drop_duplicates()
-
 
 def evaluate_post_outcome(df: pd.DataFrame, bar_idx: int, bar_date, entry: float, t1: float, t2: float):
     """Checks subsequent candles on the same day to determine if T1 or T2 was hit."""
@@ -242,6 +259,64 @@ def evaluate_post_outcome(df: pd.DataFrame, bar_idx: int, bar_date, entry: float
         outcome = "⏳ Active / Open"
     return post_high, outcome
 
+def evaluate_ce_pe_crossover(
+    own_df: pd.DataFrame,
+    twin_df: pd.DataFrame | None,
+    bar_idx: int,
+    lookback: int,
+) -> tuple[str, float]:
+    """
+    Compares active leg (CE or PE) against its opposite strike twin around bar_idx.
+    Returns (display_status, crossover_boost_score [0.0 to 1.0]).
+    Works identically for CE buys (CE crossing above PE) and PE buys (PE crossing above CE).
+    """
+    if twin_df is None or twin_df.empty:
+        return "—", 0.0
+
+    curr_ts = int(own_df.iloc[bar_idx]["timestamp"])
+    own_curr = float(own_df.iloc[bar_idx]["close"])
+
+    twin_match = twin_df[twin_df["timestamp"] == curr_ts]
+    if twin_match.empty:
+        return "—", 0.0
+
+    twin_curr = float(twin_match.iloc[0]["close"])
+
+    # Look at prior bar(s) to see if active leg was below twin before triggering
+    prior_slice = own_df.iloc[max(0, bar_idx - lookback) : bar_idx]
+    was_below_prior = False
+    if not prior_slice.empty:
+        merged_prior = pd.merge(
+            prior_slice[["timestamp", "close"]],
+            twin_df[["timestamp", "close"]],
+            on="timestamp",
+            suffixes=("_own", "_twin"),
+        )
+        if not merged_prior.empty:
+            was_below_prior = bool((merged_prior["close_own"] <= merged_prior["close_twin"]).any())
+
+    # Also check 1 bar forward (if available) for immediate post-trigger crossover (like 14:25 -> 14:30)
+    crossed_next_bar = False
+    if bar_idx + 1 < len(own_df):
+        next_ts = int(own_df.iloc[bar_idx + 1]["timestamp"])
+        own_next = float(own_df.iloc[bar_idx + 1]["close"])
+        twin_next_match = twin_df[twin_df["timestamp"] == next_ts]
+        if not twin_next_match.empty:
+            twin_next = float(twin_next_match.iloc[0]["close"])
+            if own_curr <= twin_curr and own_next > twin_next:
+                crossed_next_bar = True
+
+    spread_pct = abs(own_curr - twin_curr) / max(twin_curr, 1.0)
+
+    if own_curr > twin_curr and was_below_prior:
+        return f"⚔️ CROSSED ({own_curr:.0f} > {twin_curr:.0f})", 1.0
+    if crossed_next_bar:
+        return f"⚔️ CROSS +1 Bar ({own_curr:.0f} vs {twin_curr:.0f})", 0.95
+    if own_curr <= twin_curr and spread_pct <= 0.30:
+        return f"🔥 CONVERGING ({own_curr:.0f} vs {twin_curr:.0f})", 0.75
+    if own_curr > twin_curr:
+        return f"✅ ITM Lead ({own_curr:.0f} > {twin_curr:.0f})", 0.35
+    return f"⏳ OTM ({own_curr:.0f} < {twin_curr:.0f})", 0.10
 
 def apply_cluster_and_best_strike(
     df: pd.DataFrame,
@@ -249,21 +324,22 @@ def apply_cluster_and_best_strike(
     ideal_premium: float = 350.0,
 ) -> pd.DataFrame:
     """
-    Computes 3+ strike cluster counts and tags 1 ⭐ BEST STRIKE per cluster using either:
-      1) Sweet-Spot Premium (₹) + Liquidity
-      2) Closest to ATM Spot + Liquidity
-      3) Hybrid (Closest to ATM on Expiry Day, Sweet-Spot Premium Otherwise)
+    Computes 3+ strike cluster counts and tags 1 ⭐ BEST STRIKE per cluster using:
+      - Selected rule (Sweet-Spot Premium vs Closest to ATM vs Hybrid)
+      - Trigger Volume liquidity
+      - CE/PE Crossover & Convergence boost
     """
     if df.empty:
         return df
 
     out = df.copy()
-    # Ensure metadata columns exist even if older session_state is loaded
     for col, default in [
         ("strike", np.nan),
         ("spot_ltp", np.nan),
         ("step", 100.0),
         ("is_expiry_day", False),
+        ("CE/PE Cross", "—"),
+        ("cross_score", 0.0),
     ]:
         if col not in out.columns:
             out[col] = default
@@ -281,27 +357,29 @@ def apply_cluster_and_best_strike(
     if cluster_mask.any():
         sub = out[cluster_mask].copy()
 
-        # Normalized volume inside each cluster (0.0 to 1.0)
         max_grp_vol = sub.groupby(group_cols)["Trigger Vol"].transform("max").replace(0, 1)
         vol_norm = sub["Trigger Vol"] / max_grp_vol
 
         # Score A: Sweet-Spot Premium Proximity
         prem_diff_ratio = (sub["Entry (Close)"] - ideal_premium).abs() / max(ideal_premium, 50.0)
-        score_premium = (1.0 / (1.0 + prem_diff_ratio)) * 0.65 + (vol_norm * 0.35)
+        base_premium = 1.0 / (1.0 + prem_diff_ratio)
 
-        # Score B: Closest to ATM Spot Proximity (normalized by index strike step)
+        # Score B: Closest to ATM Spot Proximity
         if sub["strike"].notna().all() and sub["spot_ltp"].notna().all():
             atm_steps_away = (sub["strike"] - sub["spot_ltp"]).abs() / sub["step"].replace(0, 100.0)
-            score_atm = (1.0 / (1.0 + atm_steps_away)) * 0.65 + (vol_norm * 0.35)
+            base_atm = 1.0 / (1.0 + atm_steps_away)
         else:
-            score_atm = score_premium
+            base_atm = base_premium
 
         if best_rule == "Closest to ATM Spot + Liquidity":
-            sub["_score"] = score_atm
+            rule_base = base_atm
         elif best_rule == "Hybrid (ATM on Expiry / Sweet-Spot Otherwise)":
-            sub["_score"] = np.where(sub["is_expiry_day"], score_atm, score_premium)
+            rule_base = np.where(sub["is_expiry_day"], base_atm, base_premium)
         else:
-            sub["_score"] = score_premium
+            rule_base = base_premium
+
+        # Combined score: 50% Rule Proximity + 30% Volume Liquidity + 20% CE/PE Crossover Boost
+        sub["_score"] = (rule_base * 0.50) + (vol_norm * 0.30) + (sub["cross_score"] * 0.20)
 
         best_indices = sub.groupby(group_cols)["_score"].idxmax()
         out.loc[best_indices, "is_best_strike"] = True
@@ -312,6 +390,7 @@ def apply_cluster_and_best_strike(
         "Setup",
         "Cluster",
         "Pick",
+        "CE/PE Cross",
         "Signal Time",
         "Index",
         "Opt",
@@ -329,6 +408,7 @@ def apply_cluster_and_best_strike(
         "setup_code",
         "cluster_count",
         "is_best_strike",
+        "cross_score",
         "strike",
         "spot_ltp",
         "step",
@@ -341,7 +421,6 @@ def apply_cluster_and_best_strike(
     ).reset_index(drop=True)
 
     return out
-
 
 def scan_orderflow_setups(
     fyers,
@@ -356,29 +435,23 @@ def scan_orderflow_setups(
     same_day_only: bool = True,
     use_forming_bar: bool = False,
 ) -> pd.DataFrame:
-    """Scans 5m candles for Liquidity Sweep Reversals & Passive Absorption Delta Breakouts."""
+    """Scans 5m candles for Liquidity Sweep Reversals & Passive Absorption Delta Breakouts with CE/PE Crossover check."""
     results = []
     now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
     today_str = now_ist.strftime("%Y-%m-%d")
     start_date = (now_ist - timedelta(days=5)).strftime("%Y-%m-%d")
 
-    progress = st.progress(0)
-    total = len(contracts_df)
+    # Collect unique symbols (selected contracts + their opposite strike twins) so each symbol is fetched only once
+    symbols_to_fetch = set(contracts_df["symbol"].dropna().tolist())
+    if "twin_symbol" in contracts_df.columns:
+        symbols_to_fetch.update([s for s in contracts_df["twin_symbol"].dropna().tolist() if s])
 
-    check_sweep = setup_mode in ["All Setups (Sweep + Absorption)", "Liquidity Sweep Only"]
-    check_absorb = setup_mode in ["All Setups (Sweep + Absorption)", "Absorption Breakout Only"]
+    history_cache: dict[str, pd.DataFrame] = {}
+    fetch_list = sorted(symbols_to_fetch)
 
-    for idx, row in enumerate(contracts_df.itertuples(index=False)):
-        progress.progress((idx + 1) / total)
-        sym = row.symbol
-        tv_sym = row.tv_symbol
-        underlying = row.underlying
-        opt_type = row.opt_type
-        strike_val = row.strike
-        spot_val = row.spot_ltp
-        step_val = row.step
-        expiry_flag = row.is_expiry_day
-
+    progress = st.progress(0, text="Fetching 5m option candle histories...")
+    for idx, sym in enumerate(fetch_list):
+        progress.progress((idx + 1) / max(len(fetch_list), 1))
         payload = {
             "symbol": sym,
             "resolution": "5",
@@ -402,7 +475,6 @@ def scan_orderflow_setups(
             df["date_only"] = df["datetime"].dt.date
             df["vol_sma"] = df["volume"].rolling(window=10).mean()
 
-            # --- Order Flow Approximations: Bar Delta & Intraday Session VWAP ---
             bar_range = (df["high"] - df["low"]).replace(0, np.nan)
             buy_vol = df["volume"] * ((df["close"] - df["low"]) / bar_range).fillna(0.5)
             sell_vol = df["volume"] * ((df["high"] - df["close"]) / bar_range).fillna(0.5)
@@ -414,132 +486,98 @@ def scan_orderflow_setups(
             df["cum_vol"] = df.groupby("date_only")["volume"].cumsum()
             df["vwap"] = df["cum_tp_vol"] / df["cum_vol"].replace(0, np.nan)
 
-            if len(df) < lookback + 4:
+            history_cache[sym] = df
+        except Exception:
+            continue
+
+    progress.empty()
+
+    check_sweep = setup_mode in ["All Setups (Sweep + Absorption)", "Liquidity Sweep Only"]
+    check_absorb = setup_mode in ["All Setups (Sweep + Absorption)", "Absorption Breakout Only"]
+
+    for row in contracts_df.itertuples(index=False):
+        sym = row.symbol
+        twin_sym = getattr(row, "twin_symbol", "")
+        tv_sym = row.tv_symbol
+        underlying = row.underlying
+        opt_type = row.opt_type
+        strike_val = row.strike
+        spot_val = row.spot_ltp
+        step_val = row.step
+        expiry_flag = row.is_expiry_day
+
+        df = history_cache.get(sym)
+        if df is None or len(df) < lookback + 4:
+            continue
+
+        twin_df = history_cache.get(twin_sym) if twin_sym else None
+
+        unique_dates = sorted(df["date_only"].unique())
+        today_date = unique_dates[-1]
+        yesterday_date = unique_dates[-2] if len(unique_dates) >= 2 else today_date
+
+        end_idx = len(df) if use_forming_bar else len(df) - 1
+        if scan_scope == "Latest Candle Only":
+            start_idx = max(lookback + 1, end_idx - 1)
+        else:
+            start_idx = lookback + 1
+
+        for i in range(start_idx, end_idx):
+            curr_bar = df.iloc[i]
+            bar_date = curr_bar["date_only"]
+
+            if scan_scope == "Today Full Day (09:15 AM onwards)" and bar_date != today_date:
+                continue
+            if scan_scope == "Yesterday + Today" and bar_date < yesterday_date:
                 continue
 
-            unique_dates = sorted(df["date_only"].unique())
-            today_date = unique_dates[-1]
-            yesterday_date = unique_dates[-2] if len(unique_dates) >= 2 else today_date
+            if curr_bar["datetime"].hour > 15 or (
+                curr_bar["datetime"].hour == 15 and curr_bar["datetime"].minute >= 30
+            ):
+                continue
 
-            end_idx = len(df) if use_forming_bar else len(df) - 1
-            if scan_scope == "Latest Candle Only":
-                start_idx = max(lookback + 1, end_idx - 1)
-            else:
-                start_idx = lookback + 1
+            if curr_bar["close"] < min_price:
+                continue
 
-            for i in range(start_idx, end_idx):
-                curr_bar = df.iloc[i]
-                bar_date = curr_bar["date_only"]
+            prev_bar = df.iloc[i - 1]
+            prior_window = df.iloc[i - 1 - lookback : i - 1]
 
-                if scan_scope == "Today Full Day (09:15 AM onwards)" and bar_date != today_date:
-                    continue
-                if scan_scope == "Yesterday + Today" and bar_date < yesterday_date:
-                    continue
+            # ---------------------------------------------------------
+            # SETUP 1: LIQUIDITY SWEEP + BULLISH RECLAIM
+            # ---------------------------------------------------------
+            if check_sweep:
+                sweep_same_day_ok = True
+                if same_day_only:
+                    if prev_bar["date_only"] != bar_date or (prior_window["date_only"] != bar_date).any():
+                        sweep_same_day_ok = False
 
-                if curr_bar["datetime"].hour > 15 or (
-                    curr_bar["datetime"].hour == 15 and curr_bar["datetime"].minute >= 30
-                ):
-                    continue
+                if sweep_same_day_ok:
+                    swing_low = prior_window["low"].min()
+                    max_bar_vol = max(prev_bar["volume"], curr_bar["volume"])
 
-                if curr_bar["close"] < min_price:
-                    continue
-
-                prev_bar = df.iloc[i - 1]
-                prior_window = df.iloc[i - 1 - lookback : i - 1]
-
-                # ---------------------------------------------------------
-                # SETUP 1: LIQUIDITY SWEEP + BULLISH RECLAIM
-                # ---------------------------------------------------------
-                if check_sweep:
-                    sweep_same_day_ok = True
-                    if same_day_only:
-                        if prev_bar["date_only"] != bar_date or (prior_window["date_only"] != bar_date).any():
-                            sweep_same_day_ok = False
-
-                    if sweep_same_day_ok:
-                        swing_low = prior_window["low"].min()
-                        max_bar_vol = max(prev_bar["volume"], curr_bar["volume"])
-
-                        if max_bar_vol >= min_volume:
-                            swept_low = prev_bar["low"] < swing_low
-                            sweep_vol_ok = prev_bar["volume"] >= (prev_bar["vol_sma"] * vol_mult)
-                            reclaimed = (
-                                curr_bar["close"] > curr_bar["open"]
-                                and curr_bar["close"] > swing_low
-                            )
-                            rev_vol_ok = curr_bar["volume"] >= (curr_bar["vol_sma"] * vol_mult)
-
-                            if swept_low and reclaimed and (sweep_vol_ok or rev_vol_ok):
-                                entry = round(curr_bar["close"], 2)
-                                sl = round(prev_bar["low"], 2)
-                                risk = max(entry - sl, 1.0)
-                                t1 = round(entry + (risk * 1.5), 2)
-                                t2 = round(entry + (risk * 2.0), 2)
-                                post_high, outcome = evaluate_post_outcome(df, i, bar_date, entry, t1, t2)
-
-                                results.append(
-                                    {
-                                        "Day": "Today" if bar_date == today_date else "Yesterday",
-                                        "Setup": "💧 Liquidity Sweep",
-                                        "Signal Time": curr_bar["datetime"].strftime("%d-%b %H:%M"),
-                                        "Index": underlying,
-                                        "Opt": opt_type,
-                                        "TradingView Symbol": tv_sym,
-                                        "Fyers Symbol": sym,
-                                        "Entry (Close)": entry,
-                                        "SL": sl,
-                                        "Target 1 (1:1.5)": t1,
-                                        "Target 2 (1:2)": t2,
-                                        "Day High After": post_high,
-                                        "Outcome": outcome,
-                                        "Trigger Vol": int(curr_bar["volume"]),
-                                        "Est. Bar Delta": int(curr_bar["bar_delta"]),
-                                        "rev_ts": int(curr_bar["timestamp"]),
-                                        "setup_code": "SWEEP",
-                                        "strike": strike_val,
-                                        "spot_ltp": spot_val,
-                                        "step": step_val,
-                                        "is_expiry_day": expiry_flag,
-                                    }
-                                )
-
-                # ---------------------------------------------------------
-                # SETUP 2: PASSIVE ABSORPTION + POSITIVE DELTA BREAKOUT
-                # ---------------------------------------------------------
-                if check_absorb:
-                    absorb_window = df.iloc[i - lookback : i]
-                    absorb_same_day_ok = True
-                    if same_day_only and (absorb_window["date_only"] != bar_date).any():
-                        absorb_same_day_ok = False
-
-                    if absorb_same_day_ok and curr_bar["volume"] >= min_volume:
-                        box_high = absorb_window["high"].max()
-                        box_low = absorb_window["low"].min()
-                        box_range_pct = ((box_high - box_low) / max(box_low, 1.0)) * 100.0
-
-                        prior_cum_delta = absorb_window["bar_delta"].sum()
-                        max_neg_delta = abs(absorb_window["bar_delta"].min())
-
-                        cond_absorbed = (prior_cum_delta < 0) and (box_range_pct <= max_box_pct)
-                        cond_delta_flip = (curr_bar["bar_delta"] > 0) and (
-                            curr_bar["bar_delta"] >= max_neg_delta * 0.25
+                    if max_bar_vol >= min_volume:
+                        swept_low = prev_bar["low"] < swing_low
+                        sweep_vol_ok = prev_bar["volume"] >= (prev_bar["vol_sma"] * vol_mult)
+                        reclaimed = (
+                            curr_bar["close"] > curr_bar["open"]
+                            and curr_bar["close"] > swing_low
                         )
-                        cond_vol_surge = curr_bar["volume"] >= (curr_bar["vol_sma"] * vol_mult)
-                        cond_breakout = (curr_bar["close"] > box_high) and (curr_bar["close"] > curr_bar["open"])
-                        cond_vwap = pd.isna(curr_bar["vwap"]) or (curr_bar["close"] > curr_bar["vwap"])
+                        rev_vol_ok = curr_bar["volume"] >= (curr_bar["vol_sma"] * vol_mult)
 
-                        if cond_absorbed and cond_delta_flip and cond_vol_surge and cond_breakout and cond_vwap:
+                        if swept_low and reclaimed and (sweep_vol_ok or rev_vol_ok):
                             entry = round(curr_bar["close"], 2)
-                            sl = round(max(box_low, curr_bar["low"] - (entry - curr_bar["low"]) * 0.25), 2)
+                            sl = round(prev_bar["low"], 2)
                             risk = max(entry - sl, 1.0)
                             t1 = round(entry + (risk * 1.5), 2)
                             t2 = round(entry + (risk * 2.0), 2)
                             post_high, outcome = evaluate_post_outcome(df, i, bar_date, entry, t1, t2)
+                            cross_label, cross_score = evaluate_ce_pe_crossover(df, twin_df, i, lookback)
 
                             results.append(
                                 {
                                     "Day": "Today" if bar_date == today_date else "Yesterday",
-                                    "Setup": "🧲 Absorption Breakout",
+                                    "Setup": "💧 Liquidity Sweep",
+                                    "CE/PE Cross": cross_label,
                                     "Signal Time": curr_bar["datetime"].strftime("%d-%b %H:%M"),
                                     "Index": underlying,
                                     "Opt": opt_type,
@@ -554,7 +592,8 @@ def scan_orderflow_setups(
                                     "Trigger Vol": int(curr_bar["volume"]),
                                     "Est. Bar Delta": int(curr_bar["bar_delta"]),
                                     "rev_ts": int(curr_bar["timestamp"]),
-                                    "setup_code": "ABSORB",
+                                    "setup_code": "SWEEP",
+                                    "cross_score": cross_score,
                                     "strike": strike_val,
                                     "spot_ltp": spot_val,
                                     "step": step_val,
@@ -562,15 +601,72 @@ def scan_orderflow_setups(
                                 }
                             )
 
-        except Exception:
-            continue
+            # ---------------------------------------------------------
+            # SETUP 2: PASSIVE ABSORPTION + POSITIVE DELTA BREAKOUT
+            # ---------------------------------------------------------
+            if check_absorb:
+                absorb_window = df.iloc[i - lookback : i]
+                absorb_same_day_ok = True
+                if same_day_only and (absorb_window["date_only"] != bar_date).any():
+                    absorb_same_day_ok = False
 
-    progress.empty()
+                if absorb_same_day_ok and curr_bar["volume"] >= min_volume:
+                    box_high = absorb_window["high"].max()
+                    box_low = absorb_window["low"].min()
+                    box_range_pct = ((box_high - box_low) / max(box_low, 1.0)) * 100.0
+
+                    prior_cum_delta = absorb_window["bar_delta"].sum()
+                    max_neg_delta = abs(absorb_window["bar_delta"].min())
+
+                    cond_absorbed = (prior_cum_delta < 0) and (box_range_pct <= max_box_pct)
+                    cond_delta_flip = (curr_bar["bar_delta"] > 0) and (
+                        curr_bar["bar_delta"] >= max_neg_delta * 0.25
+                    )
+                    cond_vol_surge = curr_bar["volume"] >= (curr_bar["vol_sma"] * vol_mult)
+                    cond_breakout = (curr_bar["close"] > box_high) and (curr_bar["close"] > curr_bar["open"])
+                    cond_vwap = pd.isna(curr_bar["vwap"]) or (curr_bar["close"] > curr_bar["vwap"])
+
+                    if cond_absorbed and cond_delta_flip and cond_vol_surge and cond_breakout and cond_vwap:
+                        entry = round(curr_bar["close"], 2)
+                        sl = round(max(box_low, curr_bar["low"] - (entry - curr_bar["low"]) * 0.25), 2)
+                        risk = max(entry - sl, 1.0)
+                        t1 = round(entry + (risk * 1.5), 2)
+                        t2 = round(entry + (risk * 2.0), 2)
+                        post_high, outcome = evaluate_post_outcome(df, i, bar_date, entry, t1, t2)
+                        cross_label, cross_score = evaluate_ce_pe_crossover(df, twin_df, i, lookback)
+
+                        results.append(
+                            {
+                                "Day": "Today" if bar_date == today_date else "Yesterday",
+                                "Setup": "🧲 Absorption Breakout",
+                                "CE/PE Cross": cross_label,
+                                "Signal Time": curr_bar["datetime"].strftime("%d-%b %H:%M"),
+                                "Index": underlying,
+                                "Opt": opt_type,
+                                "TradingView Symbol": tv_sym,
+                                "Fyers Symbol": sym,
+                                "Entry (Close)": entry,
+                                "SL": sl,
+                                "Target 1 (1:1.5)": t1,
+                                "Target 2 (1:2)": t2,
+                                "Day High After": post_high,
+                                "Outcome": outcome,
+                                "Trigger Vol": int(curr_bar["volume"]),
+                                "Est. Bar Delta": int(curr_bar["bar_delta"]),
+                                "rev_ts": int(curr_bar["timestamp"]),
+                                "setup_code": "ABSORB",
+                                "cross_score": cross_score,
+                                "strike": strike_val,
+                                "spot_ltp": spot_val,
+                                "step": step_val,
+                                "is_expiry_day": expiry_flag,
+                            }
+                        )
+
     return pd.DataFrame(results)
 
 def build_pine_payload(df: pd.DataFrame, keep_mode: str = "first") -> str:
     """Builds pipe-separated string: SYMBOL,ENTRY,SL,T1,T2,UNIX_MS,TIME_STR,SETUP_CODE,BEST_FLAG"""
-    # Prioritize keeping a ⭐ BEST STRIKE row if deduplicating
     sorted_df = df.sort_values(by=["is_best_strike"], ascending=False) if "is_best_strike" in df.columns else df
     dedup_df = sorted_df.drop_duplicates(subset=["TradingView Symbol"], keep=keep_mode)
     entries = []
@@ -588,7 +684,7 @@ def build_pine_payload(df: pd.DataFrame, keep_mode: str = "first") -> str:
 # --- Main App UI ---
 st.title("⚡ Intraday Liquidity Sweep & Absorption Breakout Scanner (5m)")
 st.caption(
-    "Scans 09:15 AM onwards & yesterday's sessions for institutional stop-loss sweeps, passive absorption breakouts, and multi-strike clusters."
+    "Scans 09:15 AM onwards & yesterday's sessions for institutional stop-loss sweeps, passive absorption breakouts, multi-strike clusters, and CE/PE crossovers."
 )
 
 col1, col2, col3, col4, col5 = st.columns(5)
@@ -730,22 +826,26 @@ raw_hits_df = st.session_state["scan_hits_df"]
 active_indices = st.session_state["scan_indices"]
 
 if not raw_hits_df.empty and active_indices:
-    # Dynamically score & tag clusters + Best Strike whenever rule or ideal premium changes
     hits_df = apply_cluster_and_best_strike(
         raw_hits_df,
         best_rule=best_strike_rule,
         ideal_premium=ideal_prem_target,
     )
 
-    fcol1, fcol2 = st.columns(2)
+    fcol1, fcol2, fcol3 = st.columns(3)
     with fcol1:
         cluster_only = st.checkbox(
-            "🔥 Show Cluster Signals Only (3+ Strikes firing simultaneously)",
+            "🔥 Cluster Signals Only (3+ Strikes)",
             value=False,
         )
     with fcol2:
         best_only = st.checkbox(
-            "⭐ Show Best Strikes Only (1 Top Pick per Cluster)",
+            "⭐ Best Strikes Only (1 Top Pick/Cluster)",
+            value=False,
+        )
+    with fcol3:
+        cross_only = st.checkbox(
+            "⚔️ CE/PE Crossed or Converging Only",
             value=False,
         )
 
@@ -754,6 +854,8 @@ if not raw_hits_df.empty and active_indices:
         filtered_df = filtered_df[filtered_df["cluster_count"] >= 3]
     if best_only:
         filtered_df = filtered_df[filtered_df["is_best_strike"]]
+    if cross_only:
+        filtered_df = filtered_df[filtered_df["cross_score"] >= 0.75]
     filtered_df = filtered_df.reset_index(drop=True)
 
     sweep_cnt = len(filtered_df[filtered_df["Setup"] == "💧 Liquidity Sweep"])
@@ -769,6 +871,7 @@ if not raw_hits_df.empty and active_indices:
         "setup_code",
         "cluster_count",
         "is_best_strike",
+        "cross_score",
         "Opt",
         "strike",
         "spot_ltp",
