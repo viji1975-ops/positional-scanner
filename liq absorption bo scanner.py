@@ -568,21 +568,22 @@ def scan_orderflow_setups(
     progress.empty()
     return pd.DataFrame(results)
 
-
 def build_pine_payload(df: pd.DataFrame, keep_mode: str = "first") -> str:
-    """Builds pipe-separated string: SYMBOL,ENTRY,SL,T1,T2,UNIX_MS,TIME_STR,SETUP_CODE"""
-    dedup_df = df.drop_duplicates(subset=["TradingView Symbol"], keep=keep_mode)
+    """Builds pipe-separated string: SYMBOL,ENTRY,SL,T1,T2,UNIX_MS,TIME_STR,SETUP_CODE,BEST_FLAG"""
+    # Prioritize keeping a ⭐ BEST STRIKE row if deduplicating
+    sorted_df = df.sort_values(by=["is_best_strike"], ascending=False) if "is_best_strike" in df.columns else df
+    dedup_df = sorted_df.drop_duplicates(subset=["TradingView Symbol"], keep=keep_mode)
     entries = []
     for _, r in dedup_df.iterrows():
         clean_tv = str(r["TradingView Symbol"]).split(":")[-1]
         ts_ms = int(r["rev_ts"]) * 1000
         time_only = str(r["Signal Time"]).split(" ")[-1]
         s_code = str(r.get("setup_code", "SWEEP"))
+        best_flag = "BEST" if bool(r.get("is_best_strike", False)) else "REG"
         entries.append(
-            f"{clean_tv},{r['Entry (Close)']},{r['SL']},{r['Target 1 (1:1.5)']},{r['Target 2 (1:2)']},{ts_ms},{time_only},{s_code}"
+            f"{clean_tv},{r['Entry (Close)']},{r['SL']},{r['Target 1 (1:1.5)']},{r['Target 2 (1:2)']},{ts_ms},{time_only},{s_code},{best_flag}"
         )
     return "|".join(entries)
-
 
 # --- Main App UI ---
 st.title("⚡ Intraday Liquidity Sweep & Absorption Breakout Scanner (5m)")
