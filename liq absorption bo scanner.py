@@ -240,24 +240,37 @@ def get_active_atm_strikes(
             "step",
             "is_expiry_day",
         ]
-    ].drop_duplicates()
+    ].drop_duplicates(subset=["symbol"]).reset_index(drop=True)
 
-def evaluate_post_outcome(df: pd.DataFrame, bar_idx: int, bar_date, entry: float, t1: float, t2: float):
-    """Checks subsequent candles on the same day to determine if T1 or T2 was hit."""
+def evaluate_post_outcome(df: pd.DataFrame, bar_idx: int, bar_date, entry: float, sl: float, t1: float, t2: float):
+    """Walks forward bar-by-bar on the same day to check whether SL, T1, or T2 was hit first."""
     future_bars = df.iloc[bar_idx + 1 :]
     same_day_future = future_bars[future_bars["date_only"] == bar_date]
-    post_high = (
-        round(same_day_future["high"].max(), 2)
-        if not same_day_future.empty
-        else entry
-    )
-    if post_high >= t2:
-        outcome = "✅ Hit T2 (1:2)"
-    elif post_high >= t1:
-        outcome = "✅ Hit T1 (1:1.5)"
-    else:
-        outcome = "⏳ Active / Open"
-    return post_high, outcome
+
+    if same_day_future.empty:
+        return entry, "⏳ Active / Open"
+
+    post_high = round(float(same_day_future["high"].max()), 2)
+    hit_t1 = False
+
+    for _, fbar in same_day_future.iterrows():
+        bar_low = float(fbar["low"])
+        bar_high = float(fbar["high"])
+
+        # Check Stop Loss first (conservative intrabar assumption)
+        if bar_low <= sl:
+            if hit_t1:
+                return post_high, "⚠️ Hit T1 then SL"
+            return post_high, "❌ Hit SL"
+
+        if bar_high >= t2:
+            return post_high, "✅ Hit T2 (1:2)"
+        if bar_high >= t1:
+            hit_t1 = True
+
+    if hit_t1:
+        return post_high, "✅ Hit T1 (1:1.5)"
+    return post_high, "⏳ Active / Open"
 
 def evaluate_ce_pe_crossover(
     own_df: pd.DataFrame,
