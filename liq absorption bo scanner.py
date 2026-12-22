@@ -174,7 +174,7 @@ def get_active_atm_strikes(
     strike_range: int = 5,
     opt_filter: str = "All (CE & PE)",
 ) -> pd.DataFrame:
-    """Finds live spot price and returns nearest expiry ATM +/- N contracts with TV symbols."""
+    """Finds live spot price and returns nearest expiry ATM +/- N contracts with spot & strike metadata."""
     index_map = {
         "NIFTY": ("NSE:NIFTY50-INDEX", 50),
         "BANKNIFTY": ("NSE:NIFTYBANK-INDEX", 100),
@@ -188,7 +188,7 @@ def get_active_atm_strikes(
         st.error(f"Fyers Quote Error for {spot_sym}: {quote_resp}")
         return pd.DataFrame()
 
-    ltp = quote_resp["d"][0]["v"]["lp"]
+    ltp = float(quote_resp["d"][0]["v"]["lp"])
     atm_strike = round(ltp / step) * step
     target_strikes = [
         float(atm_strike + (i * step)) for i in range(-strike_range, strike_range + 1)
@@ -203,17 +203,26 @@ def get_active_atm_strikes(
         return pd.DataFrame()
 
     nearest_expiry = sub["expiry_dt"].min()
+    today_ist = pd.Timestamp.now(tz="Asia/Kolkata").date()
+    is_expiry = nearest_expiry.date() == today_ist
+
     sub = sub[
         (sub["expiry_dt"] == nearest_expiry)
         & (sub["strike"].isin(target_strikes))
-    ]
+    ].copy()
 
     if opt_filter == "CE Only":
         sub = sub[sub["opt_type"] == "CE"]
     elif opt_filter == "PE Only":
         sub = sub[sub["opt_type"] == "PE"]
 
-    return sub[["symbol", "tv_symbol", "underlying", "opt_type"]].drop_duplicates()
+    sub["spot_ltp"] = ltp
+    sub["step"] = float(step)
+    sub["is_expiry_day"] = is_expiry
+
+    return sub[
+        ["symbol", "tv_symbol", "underlying", "opt_type", "strike", "spot_ltp", "step", "is_expiry_day"]
+    ].drop_duplicates()
 
 
 def evaluate_post_outcome(df: pd.DataFrame, bar_idx: int, bar_date, entry: float, t1: float, t2: float):
@@ -232,6 +241,106 @@ def evaluate_post_outcome(df: pd.DataFrame, bar_idx: int, bar_date, entry: float
     else:
         outcome = "⏳ Active / Open"
     return post_high, outcome
+
+
+def apply_cluster_and_best_strike(
+    df: pd.DataFrame,
+    best_rule: str = "Sweet-Spot Premium (₹) + Liquidity",
+    ideal_premium: float = 350.0,
+) -> pd.DataFrame:
+    """
+    Computes 3+ strike cluster counts and tags 1 ⭐ BEST STRIKE per cluster using either:
+      1) Sweet-Spot Premium (₹) + Liquidity
+      2) Closest to ATM Spot + Liquidity
+      3) Hybrid (Closest to ATM on Expiry Day, Sweet-Spot Premium Otherwise)
+    """
+    if df.empty:
+        return df
+
+    out = df.copy()
+    # Ensure metadata columns exist even if older session_state is loaded
+    for col, default in [
+        ("strike", np.nan),
+        ("spot_ltp", np.nan),
+        ("step", 100.0),
+        ("is_expiry_day", False),
+    ]:
+        if col not in out.columns:
+            out[col] = default
+
+    group_cols = ["Index", "Opt", "Setup", "Signal Time"]
+    out["cluster_count"] = out.groupby(group_cols)["TradingView Symbol"].transform("nunique")
+    out["Cluster"] = out["cluster_count"].apply(
+        lambda c: f"🔥 CLUSTER ({c}x)" if c >= 3 else f"Single ({c}x)"
+    )
+
+    out["is_best_strike"] = False
+    out["Pick"] = ""
+
+    cluster_mask = out["cluster_count"] >= 3
+    if cluster_mask.any():
+        sub = out[cluster_mask].copy()
+
+        # Normalized volume inside each cluster (0.0 to 1.0)
+        max_grp_vol = sub.groupby(group_cols)["Trigger Vol"].transform("max").replace(0, 1)
+        vol_norm = sub["Trigger Vol"] / max_grp_vol
+
+        # Score A: Sweet-Spot Premium Proximity
+        prem_diff_ratio = (sub["Entry (Close)"] - ideal_premium).abs() / max(ideal_premium, 50.0)
+        score_premium = (1.0 / (1.0 + prem_diff_ratio)) * 0.65 + (vol_norm * 0.35)
+
+        # Score B: Closest to ATM Spot Proximity (normalized by index strike step)
+        if sub["strike"].notna().all() and sub["spot_ltp"].notna().all():
+            atm_steps_away = (sub["strike"] - sub["spot_ltp"]).abs() / sub["step"].replace(0, 100.0)
+            score_atm = (1.0 / (1.0 + atm_steps_away)) * 0.65 + (vol_norm * 0.35)
+        else:
+            score_atm = score_premium
+
+        if best_rule == "Closest to ATM Spot + Liquidity":
+            sub["_score"] = score_atm
+        elif best_rule == "Hybrid (ATM on Expiry / Sweet-Spot Otherwise)":
+            sub["_score"] = np.where(sub["is_expiry_day"], score_atm, score_premium)
+        else:
+            sub["_score"] = score_premium
+
+        best_indices = sub.groupby(group_cols)["_score"].idxmax()
+        out.loc[best_indices, "is_best_strike"] = True
+        out.loc[best_indices, "Pick"] = "⭐ BEST STRIKE"
+
+    ordered_cols = [
+        "Day",
+        "Setup",
+        "Cluster",
+        "Pick",
+        "Signal Time",
+        "Index",
+        "Opt",
+        "TradingView Symbol",
+        "Fyers Symbol",
+        "Entry (Close)",
+        "SL",
+        "Target 1 (1:1.5)",
+        "Target 2 (1:2)",
+        "Day High After",
+        "Outcome",
+        "Trigger Vol",
+        "Est. Bar Delta",
+        "rev_ts",
+        "setup_code",
+        "cluster_count",
+        "is_best_strike",
+        "strike",
+        "spot_ltp",
+        "step",
+        "is_expiry_day",
+    ]
+    existing_ordered = [c for c in ordered_cols if c in out.columns]
+    out = out[existing_ordered].sort_values(
+        by=["Signal Time", "cluster_count", "is_best_strike", "TradingView Symbol"],
+        ascending=[False, False, False, True],
+    ).reset_index(drop=True)
+
+    return out
 
 
 def scan_orderflow_setups(
@@ -265,6 +374,10 @@ def scan_orderflow_setups(
         tv_sym = row.tv_symbol
         underlying = row.underlying
         opt_type = row.opt_type
+        strike_val = row.strike
+        spot_val = row.spot_ltp
+        step_val = row.step
+        expiry_flag = row.is_expiry_day
 
         payload = {
             "symbol": sym,
@@ -383,6 +496,10 @@ def scan_orderflow_setups(
                                         "Est. Bar Delta": int(curr_bar["bar_delta"]),
                                         "rev_ts": int(curr_bar["timestamp"]),
                                         "setup_code": "SWEEP",
+                                        "strike": strike_val,
+                                        "spot_ltp": spot_val,
+                                        "step": step_val,
+                                        "is_expiry_day": expiry_flag,
                                     }
                                 )
 
@@ -438,6 +555,10 @@ def scan_orderflow_setups(
                                     "Est. Bar Delta": int(curr_bar["bar_delta"]),
                                     "rev_ts": int(curr_bar["timestamp"]),
                                     "setup_code": "ABSORB",
+                                    "strike": strike_val,
+                                    "spot_ltp": spot_val,
+                                    "step": step_val,
+                                    "is_expiry_day": expiry_flag,
                                 }
                             )
 
@@ -445,44 +566,7 @@ def scan_orderflow_setups(
             continue
 
     progress.empty()
-    res_df = pd.DataFrame(results)
-    if not res_df.empty:
-        # Compute Cluster Confirmation: 3+ strikes of same Index, Opt Type, Setup & Signal Time
-        res_df["cluster_count"] = res_df.groupby(
-            ["Index", "Opt", "Setup", "Signal Time"]
-        )["TradingView Symbol"].transform("nunique")
-
-        res_df["Cluster"] = res_df["cluster_count"].apply(
-            lambda c: f"🔥 CLUSTER ({c}x)" if c >= 3 else f"Single ({c}x)"
-        )
-
-        # Reorder columns to place Cluster badge prominently right after Setup
-        cols = [
-            "Day",
-            "Setup",
-            "Cluster",
-            "Signal Time",
-            "Index",
-            "Opt",
-            "TradingView Symbol",
-            "Fyers Symbol",
-            "Entry (Close)",
-            "SL",
-            "Target 1 (1:1.5)",
-            "Target 2 (1:2)",
-            "Day High After",
-            "Outcome",
-            "Trigger Vol",
-            "Est. Bar Delta",
-            "rev_ts",
-            "setup_code",
-            "cluster_count",
-        ]
-        res_df = res_df[cols].sort_values(
-            by=["Signal Time", "cluster_count", "TradingView Symbol"],
-            ascending=[False, False, True],
-        ).reset_index(drop=True)
-    return res_df
+    return pd.DataFrame(results)
 
 
 def build_pine_payload(df: pd.DataFrame, keep_mode: str = "first") -> str:
@@ -542,40 +626,62 @@ with col4:
 with col5:
     strike_spread = st.slider("ATM +/- Strikes", min_value=2, max_value=8, value=5)
 
-col6, col7, col8, col9, col10, col11 = st.columns(6)
+col6, col7, col8, col9, col10, col11, col12 = st.columns(7)
 with col6:
     min_price_filter = st.number_input(
-        "Min Option Price (₹)",
+        "Min Price (₹)",
         min_value=0.0,
         max_value=500.0,
         value=20.0,
         step=5.0,
-        help="Filters out cheap options below ₹20. Set to 0 to include all strikes.",
+        help="Filters out cheap options below ₹20.",
     )
 with col7:
+    best_strike_rule = st.selectbox(
+        "Best Strike Rule",
+        [
+            "Sweet-Spot Premium (₹) + Liquidity",
+            "Closest to ATM Spot + Liquidity",
+            "Hybrid (ATM on Expiry / Sweet-Spot Otherwise)",
+        ],
+        index=0,
+        help="How ⭐ BEST STRIKE is picked inside each 3+ strike cluster.",
+    )
+with col8:
+    ideal_prem_target = st.number_input(
+        "Ideal Premium (₹)",
+        min_value=50.0,
+        max_value=1500.0,
+        value=350.0,
+        step=50.0,
+        help="Target sweet-spot premium (e.g., ₹300–₹500) used when Sweet-Spot or Hybrid mode is active.",
+    )
+with col9:
     min_vol_filter = st.number_input(
-        "Min Candle Volume",
+        "Min Volume",
         min_value=0,
         max_value=500000,
         value=10000,
         step=2500,
     )
-with col8:
-    lookback_bars = st.number_input("Lookback Bars (5m)", min_value=3, max_value=20, value=6)
-with col9:
-    vol_multiplier = st.number_input("Volume Multiplier", min_value=0.8, max_value=3.0, value=1.2, step=0.1)
 with col10:
+    lookback_bars = st.number_input("Lookback (5m)", min_value=3, max_value=20, value=6)
+with col11:
+    vol_multiplier = st.number_input("Vol Mult", min_value=0.8, max_value=3.0, value=1.2, step=0.1)
+with col12:
     max_box_range_pct = st.number_input(
-        "Max Box Range (%)",
+        "Max Box (%)",
         min_value=3.0,
         max_value=40.0,
         value=15.0,
         step=1.0,
         help="Max consolidation height (%) for Absorption Breakout base.",
     )
-with col11:
-    st.write("")
+
+chk1, chk2 = st.columns(2)
+with chk1:
     same_day_only = st.checkbox("Same-Day Lookback", value=True)
+with chk2:
     use_live_bar = st.checkbox("Include forming bar", value=False)
 
 if st.button("🔍 Scan Active Option Strikes", type="primary"):
@@ -619,29 +725,55 @@ if st.button("🔍 Scan Active Option Strikes", type="primary"):
             if st.session_state["scan_hits_df"].empty:
                 st.warning("No setups matched your current filters.")
 
-hits_df = st.session_state["scan_hits_df"]
+raw_hits_df = st.session_state["scan_hits_df"]
 active_indices = st.session_state["scan_indices"]
 
-if not hits_df.empty and active_indices:
-    cluster_only = st.checkbox(
-        "🔥 Show Cluster Signals Only (3+ Strikes firing simultaneously on same Index & Option Type)",
-        value=False,
+if not raw_hits_df.empty and active_indices:
+    # Dynamically score & tag clusters + Best Strike whenever rule or ideal premium changes
+    hits_df = apply_cluster_and_best_strike(
+        raw_hits_df,
+        best_rule=best_strike_rule,
+        ideal_premium=ideal_prem_target,
     )
-    filtered_df = (
-        hits_df[hits_df["cluster_count"] >= 3].reset_index(drop=True)
-        if cluster_only
-        else hits_df
-    )
+
+    fcol1, fcol2 = st.columns(2)
+    with fcol1:
+        cluster_only = st.checkbox(
+            "🔥 Show Cluster Signals Only (3+ Strikes firing simultaneously)",
+            value=False,
+        )
+    with fcol2:
+        best_only = st.checkbox(
+            "⭐ Show Best Strikes Only (1 Top Pick per Cluster)",
+            value=False,
+        )
+
+    filtered_df = hits_df.copy()
+    if cluster_only:
+        filtered_df = filtered_df[filtered_df["cluster_count"] >= 3]
+    if best_only:
+        filtered_df = filtered_df[filtered_df["is_best_strike"]]
+    filtered_df = filtered_df.reset_index(drop=True)
 
     sweep_cnt = len(filtered_df[filtered_df["Setup"] == "💧 Liquidity Sweep"])
     absorb_cnt = len(filtered_df[filtered_df["Setup"] == "🧲 Absorption Breakout"])
-    cluster_cnt = len(filtered_df[filtered_df["cluster_count"] >= 3])
+    best_cnt = int(filtered_df["is_best_strike"].sum())
 
     st.success(
-        f"Showing {len(filtered_df)} Setups ({sweep_cnt} Liquidity Sweeps | {absorb_cnt} Absorption Breakouts | {cluster_cnt} Cluster Hits)"
+        f"Showing {len(filtered_df)} Setups ({sweep_cnt} Liquidity Sweeps | {absorb_cnt} Absorption Breakouts | {best_cnt} ⭐ Best Picks)"
     )
 
-    hide_cols = ["rev_ts", "setup_code", "cluster_count", "Opt"]
+    hide_cols = [
+        "rev_ts",
+        "setup_code",
+        "cluster_count",
+        "is_best_strike",
+        "Opt",
+        "strike",
+        "spot_ltp",
+        "step",
+        "is_expiry_day",
+    ]
 
     tab_names = [f"All ({len(filtered_df)})"] + [
         f"{idx} ({len(filtered_df[filtered_df['Index'] == idx])})"
@@ -652,7 +784,7 @@ if not hits_df.empty and active_indices:
     # Tab 0: Combined View
     with tabs[0]:
         if filtered_df.empty:
-            st.info("No setups match the current cluster filter.")
+            st.info("No setups match the current filter selection.")
         else:
             display_all = filtered_df.drop(columns=hide_cols, errors="ignore")
             st.dataframe(display_all, use_container_width=True)
