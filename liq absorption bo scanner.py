@@ -137,7 +137,7 @@ def load_fyers_option_masters() -> pd.DataFrame:
         master["expiry_ts"], unit="s", utc=True
     ).dt.tz_convert("Asia/Kolkata")
     now_ist = pd.Timestamp.now(tz="Asia/Kolkata").normalize()
-    master = master[master["expiry_dt"] >= now_ist]
+    master = master[master["expiry_dt"] >= now_ist].copy()
 
     tv_prefix_map = {
         "SENSEX": "BSE:BSX",
@@ -152,7 +152,11 @@ def load_fyers_option_masters() -> pd.DataFrame:
     master["tv_symbol"] = (
         master["tv_prefix"] + master["yymmdd"] + master["cp_code"] + master["strike_int"]
     )
-    return master.drop_duplicates(subset=["symbol"]).reset_index(drop=True)
+    return (
+        master.sort_values(by="symbol")
+        .drop_duplicates(subset=["tv_symbol"], keep="first")
+        .reset_index(drop=True)
+    )
 
 def get_fyers_client():
     app_id = st.session_state["fyers_app_id"]
@@ -171,7 +175,7 @@ def get_active_atm_strikes(
     strike_range: int = 5,
     opt_filter: str = "All (CE & PE)",
 ) -> pd.DataFrame:
-    """Finds live spot price and returns nearest expiry ATM +/- N contracts with twin symbol mapping."""
+    """Finds live spot price and returns nearest expiry ATM +/- N contracts deduplicated by tv_symbol."""
     index_map = {
         "NIFTY": ("NSE:NIFTY50-INDEX", 50),
         "BANKNIFTY": ("NSE:NIFTYBANK-INDEX", 100),
@@ -199,16 +203,18 @@ def get_active_atm_strikes(
     if sub.empty:
         return pd.DataFrame()
 
-    nearest_expiry = sub["expiry_dt"].min()
+    sub["expiry_date"] = sub["expiry_dt"].dt.date
+    nearest_expiry_date = sub["expiry_date"].min()
     today_ist = pd.Timestamp.now(tz="Asia/Kolkata").date()
-    is_expiry = nearest_expiry.date() == today_ist
+    is_expiry = nearest_expiry_date == today_ist
 
     both_legs = (
         sub[
-            (sub["expiry_dt"] == nearest_expiry)
+            (sub["expiry_date"] == nearest_expiry_date)
             & (sub["strike"].isin(target_strikes))
         ]
-        .drop_duplicates(subset=["strike", "opt_type"])
+        .sort_values(by="symbol")
+        .drop_duplicates(subset=["tv_symbol"], keep="first")
         .copy()
     )
 
@@ -245,7 +251,7 @@ def get_active_atm_strikes(
                 "is_expiry_day",
             ]
         ]
-        .drop_duplicates(subset=["symbol"])
+        .drop_duplicates(subset=["tv_symbol"])
         .reset_index(drop=True)
     )
 
@@ -446,9 +452,11 @@ def scan_orderflow_setups(
     today_str = now_ist.strftime("%Y-%m-%d")
     start_date = (now_ist - timedelta(days=5)).strftime("%Y-%m-%d")
 
-    symbols_to_fetch = set(contracts_df["symbol"].dropna().tolist())
-    if "twin_symbol" in contracts_df.columns:
-        symbols_to_fetch.update([s for s in contracts_df["twin_symbol"].dropna().tolist() if s])
+    clean_contracts = contracts_df.drop_duplicates(subset=["tv_symbol"]).reset_index(drop=True)
+
+    symbols_to_fetch = set(clean_contracts["symbol"].dropna().tolist())
+    if "twin_symbol" in clean_contracts.columns:
+        symbols_to_fetch.update([s for s in clean_contracts["twin_symbol"].dropna().tolist() if s])
 
     history_cache: dict[str, pd.DataFrame] = {}
     fetch_list = sorted(symbols_to_fetch)
@@ -499,8 +507,6 @@ def scan_orderflow_setups(
 
     check_sweep = setup_mode in ["All Setups (Sweep + Absorption)", "Liquidity Sweep Only"]
     check_absorb = setup_mode in ["All Setups (Sweep + Absorption)", "Absorption Breakout Only"]
-
-    clean_contracts = contracts_df.drop_duplicates(subset=["symbol"]).reset_index(drop=True)
 
     for row in clean_contracts.itertuples(index=False):
         sym = row.symbol
@@ -672,7 +678,11 @@ def scan_orderflow_setups(
 
     res_df = pd.DataFrame(results)
     if not res_df.empty:
-        res_df = res_df.drop_duplicates(subset=["Fyers Symbol", "Setup", "rev_ts"]).reset_index(drop=True)
+        res_df = (
+            res_df.sort_values(by=["Day High After"], ascending=True)
+            .drop_duplicates(subset=["TradingView Symbol", "Setup", "rev_ts"], keep="first")
+            .reset_index(drop=True)
+        )
     return res_df
 
 def build_pine_payload(df: pd.DataFrame, keep_mode: str = "first") -> str:
@@ -811,7 +821,7 @@ if st.button("🔍 Scan Active Option Strikes", type="primary"):
         if not contract_frames:
             st.error("No active option symbols found. Verify your Fyers token is active.")
         else:
-            all_contracts = pd.concat(contract_frames, ignore_index=True).drop_duplicates(subset=["symbol"])
+            all_contracts = pd.concat(contract_frames, ignore_index=True).drop_duplicates(subset=["tv_symbol"])
             st.info(
                 f"Scanning {len(all_contracts)} unique active contracts | {setup_mode_filter} | Price ≥ ₹{min_price_filter}..."
             )
