@@ -163,7 +163,6 @@ def load_fyers_option_masters() -> pd.DataFrame:
     master["yymmdd"] = master["expiry_dt"].dt.strftime("%y%m%d")
     master["cp_code"] = master["opt_type"].str[0]
 
-    # Format integer strikes cleanly while preserving .5 decimals for stocks like 102.5
     def fmt_strike(val):
         if pd.isna(val):
             return "0"
@@ -284,12 +283,12 @@ def get_active_fo_stock_strikes(
     stock_list: list[str],
     strike_range: int = 2,
     opt_filter: str = "All (CE & PE)",
-    min_spot_move_pct: float = 0.5,
+    min_spot_move_pct: float = 0.75,
     max_stocks_to_scan: int = 15,
 ) -> tuple[pd.DataFrame, list[str]]:
     """
-    Batch-quotes NSE F&O stocks, filters by intraday % spot move, derives exact strike steps
-    from NSE_FO.csv, and returns nearest monthly expiry ATM +/- N option contracts.
+    Batch-quotes NSE F&O stocks (up to 50 per API call), filters by intraday % spot move,
+    derives exact strike steps from NSE_FO.csv, and returns nearest monthly expiry ATM +/- N option contracts.
     """
     master = load_fyers_option_masters()
     if master.empty or not stock_list:
@@ -298,7 +297,6 @@ def get_active_fo_stock_strikes(
     eq_symbols = [f"NSE:{s}-EQ" for s in stock_list]
     spot_records = []
 
-    # Fyers quotes accepts up to 50 symbols per call
     for chunk_start in range(0, len(eq_symbols), 50):
         chunk = eq_symbols[chunk_start : chunk_start + 50]
         resp = fyers.quotes(data={"symbols": ",".join(chunk)})
@@ -351,11 +349,9 @@ def get_active_fo_stock_strikes(
         if len(unique_strikes) < 2:
             continue
 
-        # Dynamically derive exact strike step around ATM
         diffs = np.diff(unique_strikes)
         step = float(np.median(diffs[diffs > 0])) if np.any(diffs > 0) else 10.0
 
-        # Pick strikes closest to LTP (ATM +/- strike_range)
         atm_idx = int(np.argmin(np.abs(unique_strikes - ltp)))
         low_i = max(0, atm_idx - strike_range)
         high_i = min(len(unique_strikes), atm_idx + strike_range + 1)
@@ -874,13 +870,42 @@ def render_results_section(
     min_cluster_size: int,
     prefix_key: str,
     entity_col_label: str = "Index",
+    enable_strict_toggles: bool = False,
+    strict_min_price: float = 15.0,
+    strict_min_vol: int = 5000,
 ):
-    """Shared results table, cluster/best/cross filters, TradingView watchlist & Pine payload exporter."""
+    """Shared results table, cluster/best/cross/strict filters, TradingView watchlist & Pine payload exporter."""
     if raw_df.empty or not group_labels:
         return
 
+    working_df = raw_df.copy()
+
+    # Optional instant post-scan quality toggles (for F&O Stocks)
+    if enable_strict_toggles:
+        tcol1, tcol2 = st.columns(2)
+        with tcol1:
+            enforce_price = st.checkbox(
+                f"🛡️ Enforce Min Option Price ≥ ₹{strict_min_price:.0f} (Avoids wide ₹5–₹8 spreads)",
+                value=False,
+                key=f"{prefix_key}_enf_p",
+            )
+        with tcol2:
+            enforce_vol = st.checkbox(
+                f"📊 Enforce Min Trigger Volume ≥ {strict_min_vol:,} (Ensures deep liquidity)",
+                value=False,
+                key=f"{prefix_key}_enf_v",
+            )
+        if enforce_price:
+            working_df = working_df[working_df["Entry (Close)"] >= strict_min_price]
+        if enforce_vol:
+            working_df = working_df[working_df["Trigger Vol"] >= strict_min_vol]
+
+    if working_df.empty:
+        st.warning("No setups remain after applying the strict price/volume toggle filters.")
+        return
+
     hits_df = apply_cluster_and_best_strike(
-        raw_df,
+        working_df,
         best_rule=best_rule,
         ideal_premium=ideal_prem,
         min_cluster_size=min_cluster_size,
@@ -940,7 +965,6 @@ def render_results_section(
         "is_expiry_day",
     ]
 
-    # Only show tabs for symbols/indices that have hits (or all selected indices)
     active_tabs = [
         lbl for lbl in group_labels
         if prefix_key == "idx" or len(filtered_df[filtered_df["Index"] == lbl]) > 0
@@ -1169,10 +1193,11 @@ with main_tab_index:
         min_cluster_size=3,
         prefix_key="idx",
         entity_col_label="Index",
+        enable_strict_toggles=False,
     )
 
 # =========================================================================
-# TAB 2: F&O STOCKS OPTIONS SCANNER (STOCK-TUNED DEFAULTS & DYNAMIC STEPS)
+# TAB 2: F&O STOCKS OPTIONS SCANNER (ALL 180+ UNIVERSE + STRICT TOGGLES)
 # =========================================================================
 with main_tab_stocks:
     st.caption(
@@ -1192,15 +1217,25 @@ with main_tab_stocks:
 
     default_selection = [s for s in DEFAULT_FO_STOCKS if s in available_stocks]
 
+    scan_all_fo = st.checkbox(
+        f"🌐 Scan All {len(available_stocks)} Active NSE F&O Stocks (1-Click Full Universe — ranks all & scans Top N movers)",
+        value=False,
+        key="stk_all_universe",
+    )
+
     scol1, scol2, scol3, scol4 = st.columns([2, 1, 1, 1])
     with scol1:
-        selected_stocks = st.multiselect(
-            "F&O Stock Basket",
-            options=available_stocks,
-            default=default_selection,
-            key="stk_select",
-            help="Select stocks to evaluate. Only the Top N movers meeting Min Spot Move (%) will have option candles fetched.",
-        )
+        if scan_all_fo:
+            selected_stocks = available_stocks
+            st.info(f"Full NSE F&O Universe Active ({len(selected_stocks)} stocks queued for momentum ranking).")
+        else:
+            selected_stocks = st.multiselect(
+                "F&O Stock Basket",
+                options=available_stocks,
+                default=default_selection,
+                key="stk_select",
+                help="Select stocks to evaluate, or check 'Scan All NSE F&O Stocks' above.",
+            )
     with scol2:
         stk_setup_mode = st.selectbox(
             "Order Flow Setup",
@@ -1266,9 +1301,10 @@ with main_tab_stocks:
             "Min Price (₹)",
             min_value=1.0,
             max_value=300.0,
-            value=5.0,
+            value=15.0,
             step=1.0,
             key="stk_min_p",
+            help="Default ₹15.0 avoids wide bid-ask spreads on ₹5–₹8 options.",
         )
     with scol9:
         stk_ideal_prem = st.number_input(
@@ -1285,10 +1321,10 @@ with main_tab_stocks:
             "Min Volume",
             min_value=0,
             max_value=200000,
-            value=2500,
-            step=500,
+            value=5000,
+            step=1000,
             key="stk_min_v",
-            help="Stock-tuned minimum 5m option volume.",
+            help="Default 5,000 ensures smooth order-book depth.",
         )
     with scol11:
         stk_best_rule = st.selectbox(
@@ -1323,7 +1359,7 @@ with main_tab_stocks:
             st.warning("Please select at least one F&O stock.")
         else:
             fyers = get_fyers_client()
-            with st.spinner("Ranking F&O stocks by live spot momentum & deriving exact strike steps..."):
+            with st.spinner(f"Ranking {len(selected_stocks)} F&O stocks by live spot momentum & deriving exact strike steps..."):
                 stock_contracts, active_movers = get_active_fo_stock_strikes(
                     fyers,
                     stock_list=selected_stocks,
@@ -1366,4 +1402,7 @@ with main_tab_stocks:
         min_cluster_size=2,
         prefix_key="stk",
         entity_col_label="Stock",
+        enable_strict_toggles=True,
+        strict_min_price=stk_min_price,
+        strict_min_vol=stk_min_vol,
     )
