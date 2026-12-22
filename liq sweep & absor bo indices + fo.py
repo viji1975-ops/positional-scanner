@@ -445,19 +445,23 @@ def evaluate_ce_pe_crossover(
     twin_df: pd.DataFrame | None,
     bar_idx: int,
     lookback: int,
-) -> tuple[str, float]:
-    """Compares active leg (CE or PE) against its opposite strike twin around bar_idx."""
+) -> tuple[str, float, float]:
+    """
+    Compares active leg (CE or PE) against its opposite strike twin around bar_idx.
+    Returns (display_status, crossover_boost_score, own_to_twin_ratio).
+    """
     if twin_df is None or twin_df.empty:
-        return "—", 0.0
+        return "—", 0.0, 1.0
 
     curr_ts = int(own_df.iloc[bar_idx]["timestamp"])
     own_curr = float(own_df.iloc[bar_idx]["close"])
 
     twin_match = twin_df[twin_df["timestamp"] == curr_ts]
     if twin_match.empty:
-        return "—", 0.0
+        return "—", 0.0, 1.0
 
     twin_curr = float(twin_match.iloc[0]["close"])
+    own_twin_ratio = own_curr / max(twin_curr, 0.5)
 
     prior_slice = own_df.iloc[max(0, bar_idx - lookback) : bar_idx]
     was_below_prior = False
@@ -484,14 +488,14 @@ def evaluate_ce_pe_crossover(
     spread_pct = abs(own_curr - twin_curr) / max(twin_curr, 1.0)
 
     if own_curr > twin_curr and was_below_prior:
-        return f"⚔️ CROSSED ({own_curr:.1f} > {twin_curr:.1f})", 1.0
+        return f"⚔️ CROSSED ({own_curr:.1f} > {twin_curr:.1f})", 1.0, own_twin_ratio
     if crossed_next_bar:
-        return f"⚔️ CROSS +1 Bar ({own_curr:.1f} vs {twin_curr:.1f})", 0.95
+        return f"⚔️ CROSS +1 Bar ({own_curr:.1f} vs {twin_curr:.1f})", 0.95, own_twin_ratio
     if own_curr <= twin_curr and spread_pct <= 0.30:
-        return f"🔥 CONVERGING ({own_curr:.1f} vs {twin_curr:.1f})", 0.75
+        return f"🔥 CONVERGING ({own_curr:.1f} vs {twin_curr:.1f})", 0.75, own_twin_ratio
     if own_curr > twin_curr:
-        return f"✅ ITM Lead ({own_curr:.1f} > {twin_curr:.1f})", 0.35
-    return f"⏳ OTM ({own_curr:.1f} < {twin_curr:.1f})", 0.10
+        return f"✅ ITM Lead ({own_curr:.1f} > {twin_curr:.1f})", 0.35, own_twin_ratio
+    return f"⏳ OTM ({own_curr:.1f} < {twin_curr:.1f})", 0.10, own_twin_ratio
 
 
 def apply_cluster_and_best_strike(
@@ -512,6 +516,8 @@ def apply_cluster_and_best_strike(
         ("is_expiry_day", False),
         ("CE/PE Cross", "—"),
         ("cross_score", 0.0),
+        ("risk_pct", 10.0),
+        ("own_twin_ratio", 1.0),
     ]:
         if col not in out.columns:
             out[col] = default
@@ -578,6 +584,8 @@ def apply_cluster_and_best_strike(
         "cluster_count",
         "is_best_strike",
         "cross_score",
+        "risk_pct",
+        "own_twin_ratio",
         "strike",
         "spot_ltp",
         "step",
@@ -601,11 +609,12 @@ def scan_orderflow_setups(
     max_box_pct: float = 15.0,
     min_volume: int = 10000,
     min_price: float = 20.0,
+    sl_buffer_pct: float = 1.0,
     scan_scope: str = "Today Full Day (09:15 AM onwards)",
     same_day_only: bool = True,
     use_forming_bar: bool = False,
 ) -> pd.DataFrame:
-    """Scans 5m candles for Liquidity Sweep Reversals & Passive Absorption Delta Breakouts."""
+    """Scans 5m candles for Liquidity Sweep Reversals & Passive Absorption Delta Breakouts with SL Buffer."""
     results = []
     now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
     today_str = now_ist.strftime("%Y-%m-%d")
@@ -738,12 +747,14 @@ def scan_orderflow_setups(
 
                         if swept_low and reclaimed and (sweep_vol_ok or rev_vol_ok):
                             entry = round(curr_bar["close"], 2)
-                            sl = round(prev_bar["low"], 2)
+                            raw_sl = float(prev_bar["low"])
+                            sl = round(raw_sl * (1.0 - (sl_buffer_pct / 100.0)), 2)
                             risk = max(entry - sl, 0.5)
+                            risk_pct = (risk / max(entry, 1.0)) * 100.0
                             t1 = round(entry + (risk * 1.5), 2)
                             t2 = round(entry + (risk * 2.0), 2)
                             post_high, outcome = evaluate_post_outcome(df, i, bar_date, entry, sl, t1, t2)
-                            cross_label, cross_score = evaluate_ce_pe_crossover(df, twin_df, i, lookback)
+                            cross_label, cross_score, own_twin_ratio = evaluate_ce_pe_crossover(df, twin_df, i, lookback)
 
                             results.append(
                                 {
@@ -766,6 +777,8 @@ def scan_orderflow_setups(
                                     "rev_ts": int(curr_bar["timestamp"]),
                                     "setup_code": "SWEEP",
                                     "cross_score": cross_score,
+                                    "risk_pct": risk_pct,
+                                    "own_twin_ratio": own_twin_ratio,
                                     "strike": strike_val,
                                     "spot_ltp": spot_val,
                                     "step": step_val,
@@ -800,12 +813,14 @@ def scan_orderflow_setups(
 
                     if cond_absorbed and cond_delta_flip and cond_vol_surge and cond_breakout and cond_vwap:
                         entry = round(curr_bar["close"], 2)
-                        sl = round(max(box_low, curr_bar["low"] - (entry - curr_bar["low"]) * 0.25), 2)
+                        raw_sl = float(max(box_low, curr_bar["low"] - (entry - curr_bar["low"]) * 0.25))
+                        sl = round(raw_sl * (1.0 - (sl_buffer_pct / 100.0)), 2)
                         risk = max(entry - sl, 0.5)
+                        risk_pct = (risk / max(entry, 1.0)) * 100.0
                         t1 = round(entry + (risk * 1.5), 2)
                         t2 = round(entry + (risk * 2.0), 2)
                         post_high, outcome = evaluate_post_outcome(df, i, bar_date, entry, sl, t1, t2)
-                        cross_label, cross_score = evaluate_ce_pe_crossover(df, twin_df, i, lookback)
+                        cross_label, cross_score, own_twin_ratio = evaluate_ce_pe_crossover(df, twin_df, i, lookback)
 
                         results.append(
                             {
@@ -828,6 +843,8 @@ def scan_orderflow_setups(
                                 "rev_ts": int(curr_bar["timestamp"]),
                                 "setup_code": "ABSORB",
                                 "cross_score": cross_score,
+                                "risk_pct": risk_pct,
+                                "own_twin_ratio": own_twin_ratio,
                                 "strike": strike_val,
                                 "spot_ltp": spot_val,
                                 "step": step_val,
@@ -870,28 +887,45 @@ def render_results_section(
     min_cluster_size: int,
     prefix_key: str,
     entity_col_label: str = "Index",
+    min_anti_hunt_risk_pct: float = 6.0,
     enable_strict_toggles: bool = False,
     strict_min_price: float = 15.0,
     strict_min_vol: int = 5000,
 ):
-    """Shared results table, cluster/best/cross/strict filters, TradingView watchlist & Pine payload exporter."""
+    """Shared results table, Anti-SL-Hunt filter, cluster/best/cross filters, TradingView watchlist & Pine payload exporter."""
     if raw_df.empty or not group_labels:
         return
 
     working_df = raw_df.copy()
 
-    # Optional instant post-scan quality toggles (for F&O Stocks)
+    # Ensure backward-compatible columns if older session_state exists
+    if "risk_pct" not in working_df.columns:
+        working_df["risk_pct"] = (
+            (working_df["Entry (Close)"] - working_df["SL"])
+            / working_df["Entry (Close)"].replace(0, 1.0)
+        ) * 100.0
+    if "own_twin_ratio" not in working_df.columns:
+        working_df["own_twin_ratio"] = 1.0
+
+    # --- Anti-SL-Hunt & Quality Toggles ---
     if enable_strict_toggles:
-        tcol1, tcol2 = st.columns(2)
+        tcol1, tcol2, tcol3 = st.columns(3)
         with tcol1:
+            anti_sl_hunt = st.checkbox(
+                f"🛡️ Anti-SL-Hunt Filter (Risk ≥ {min_anti_hunt_risk_pct:.0f}%, Delta > 0, No Deep-ITM Chase)",
+                value=False,
+                key=f"{prefix_key}_antihunt",
+                help="Removes micro-SL traps (<8% risk), negative-delta upper-wick rejections, and exhausted ITM options (>2.5x twin price).",
+            )
+        with tcol2:
             enforce_price = st.checkbox(
-                f"🛡️ Enforce Min Option Price ≥ ₹{strict_min_price:.0f} (Avoids wide ₹5–₹8 spreads)",
+                f"💰 Enforce Min Option Price ≥ ₹{strict_min_price:.0f}",
                 value=False,
                 key=f"{prefix_key}_enf_p",
             )
-        with tcol2:
+        with tcol3:
             enforce_vol = st.checkbox(
-                f"📊 Enforce Min Trigger Volume ≥ {strict_min_vol:,} (Ensures deep liquidity)",
+                f"📊 Enforce Min Trigger Volume ≥ {strict_min_vol:,}",
                 value=False,
                 key=f"{prefix_key}_enf_v",
             )
@@ -899,9 +933,23 @@ def render_results_section(
             working_df = working_df[working_df["Entry (Close)"] >= strict_min_price]
         if enforce_vol:
             working_df = working_df[working_df["Trigger Vol"] >= strict_min_vol]
+    else:
+        anti_sl_hunt = st.checkbox(
+            f"🛡️ Anti-SL-Hunt Filter (Risk ≥ {min_anti_hunt_risk_pct:.0f}%, Delta > 0, No Deep-ITM Chase)",
+            value=False,
+            key=f"{prefix_key}_antihunt",
+            help="Removes micro-SL traps (<6% risk), negative-delta upper-wick rejections, and exhausted ITM options (>2.5x twin price).",
+        )
+
+    if anti_sl_hunt:
+        working_df = working_df[
+            (working_df["risk_pct"] >= min_anti_hunt_risk_pct)
+            & (working_df["Est. Bar Delta"] > 0)
+            & (working_df["own_twin_ratio"] <= 2.5)
+        ]
 
     if working_df.empty:
-        st.warning("No setups remain after applying the strict price/volume toggle filters.")
+        st.warning("No setups remain after applying the active filter toggles.")
         return
 
     hits_df = apply_cluster_and_best_strike(
@@ -958,6 +1006,8 @@ def render_results_section(
         "cluster_count",
         "is_best_strike",
         "cross_score",
+        "risk_pct",
+        "own_twin_ratio",
         "Opt",
         "strike",
         "spot_ltp",
@@ -1042,7 +1092,7 @@ main_tab_index, main_tab_stocks = st.tabs(
 )
 
 # =========================================================================
-# TAB 1: INDEX OPTIONS SCANNER (100% PRESERVED)
+# TAB 1: INDEX OPTIONS SCANNER
 # =========================================================================
 with main_tab_index:
     col1, col2, col3, col4, col5 = st.columns(5)
@@ -1138,10 +1188,22 @@ with main_tab_index:
             key="idx_box",
         )
 
-    chk1, chk2 = st.columns(2)
+    chk1, chk2, chk3 = st.columns([1, 1, 2])
     with chk1:
-        same_day_only = st.checkbox("Same-Day Lookback", value=True, key="idx_sameday")
+        sl_buf_idx = st.number_input(
+            "SL Buffer (%)",
+            min_value=0.0,
+            max_value=10.0,
+            value=1.0,
+            step=0.5,
+            key="idx_sl_buf",
+            help="Pads SL slightly below raw candle low to prevent exact double-bottom wick stop-outs.",
+        )
     with chk2:
+        st.write("")
+        same_day_only = st.checkbox("Same-Day Lookback", value=True, key="idx_sameday")
+    with chk3:
+        st.write("")
         use_live_bar = st.checkbox("Include forming bar", value=False, key="idx_forming")
 
     if st.button("🔍 Scan Active Option Strikes", type="primary", key="idx_scan_btn"):
@@ -1177,6 +1239,7 @@ with main_tab_index:
                     max_box_pct=max_box_range_pct,
                     min_volume=min_vol_filter,
                     min_price=min_price_filter,
+                    sl_buffer_pct=sl_buf_idx,
                     scan_scope=scan_scope,
                     same_day_only=same_day_only,
                     use_forming_bar=use_live_bar,
@@ -1193,11 +1256,12 @@ with main_tab_index:
         min_cluster_size=3,
         prefix_key="idx",
         entity_col_label="Index",
+        min_anti_hunt_risk_pct=6.0,
         enable_strict_toggles=False,
     )
 
 # =========================================================================
-# TAB 2: F&O STOCKS OPTIONS SCANNER (ALL 180+ UNIVERSE + STRICT TOGGLES)
+# TAB 2: F&O STOCKS OPTIONS SCANNER
 # =========================================================================
 with main_tab_stocks:
     st.caption(
@@ -1275,7 +1339,6 @@ with main_tab_stocks:
             value=0.75,
             step=0.25,
             key="stk_move",
-            help="Pre-filters to stocks moving at least X% from previous close.",
         )
     with scol6:
         stk_max_stocks = st.number_input(
@@ -1285,7 +1348,6 @@ with main_tab_stocks:
             value=15,
             step=1,
             key="stk_max",
-            help="Limits deep 5m option candle scan to Top N moving stocks for fast execution.",
         )
     with scol7:
         stk_strike_spread = st.slider(
@@ -1294,7 +1356,6 @@ with main_tab_stocks:
             max_value=4,
             value=2,
             key="stk_spread",
-            help="ATM ± 2 keeps stock options in liquid strikes.",
         )
     with scol8:
         stk_min_price = st.number_input(
@@ -1304,7 +1365,6 @@ with main_tab_stocks:
             value=15.0,
             step=1.0,
             key="stk_min_p",
-            help="Default ₹15.0 avoids wide bid-ask spreads on ₹5–₹8 options.",
         )
     with scol9:
         stk_ideal_prem = st.number_input(
@@ -1314,7 +1374,6 @@ with main_tab_stocks:
             value=35.0,
             step=5.0,
             key="stk_ideal_p",
-            help="Stock-tuned sweet-spot option premium (e.g., ₹25–₹60).",
         )
     with scol10:
         stk_min_vol = st.number_input(
@@ -1324,7 +1383,6 @@ with main_tab_stocks:
             value=5000,
             step=1000,
             key="stk_min_v",
-            help="Default 5,000 ensures smooth order-book depth.",
         )
     with scol11:
         stk_best_rule = st.selectbox(
@@ -1338,7 +1396,7 @@ with main_tab_stocks:
             key="stk_best_rule",
         )
 
-    scol12, scol13, scol14, scol15, scol16 = st.columns(5)
+    scol12, scol13, scol14, scol15, scol16, scol17 = st.columns(6)
     with scol12:
         stk_lookback = st.number_input("Lookback (5m)", min_value=3, max_value=20, value=6, key="stk_lb")
     with scol13:
@@ -1346,9 +1404,19 @@ with main_tab_stocks:
     with scol14:
         stk_max_box = st.number_input("Max Box (%)", min_value=3.0, max_value=40.0, value=15.0, step=1.0, key="stk_box")
     with scol15:
+        stk_sl_buf = st.number_input(
+            "SL Buffer (%)",
+            min_value=0.0,
+            max_value=15.0,
+            value=1.5,
+            step=0.5,
+            key="stk_sl_buf",
+            help="Pads SL slightly below raw candle low to prevent stock option wick stop-outs.",
+        )
+    with scol16:
         st.write("")
         stk_same_day = st.checkbox("Same-Day Lookback", value=True, key="stk_sameday")
-    with scol16:
+    with scol17:
         st.write("")
         stk_forming = st.checkbox("Include forming bar", value=False, key="stk_forming")
 
@@ -1386,6 +1454,7 @@ with main_tab_stocks:
                     max_box_pct=stk_max_box,
                     min_volume=stk_min_vol,
                     min_price=stk_min_price,
+                    sl_buffer_pct=stk_sl_buf,
                     scan_scope=stk_scan_scope,
                     same_day_only=stk_same_day,
                     use_forming_bar=stk_forming,
@@ -1402,6 +1471,7 @@ with main_tab_stocks:
         min_cluster_size=2,
         prefix_key="stk",
         entity_col_label="Stock",
+        min_anti_hunt_risk_pct=8.0,
         enable_strict_toggles=True,
         strict_min_price=stk_min_price,
         strict_min_vol=stk_min_vol,
