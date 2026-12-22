@@ -213,7 +213,7 @@ def get_active_atm_strikes(
     elif opt_filter == "PE Only":
         sub = sub[sub["opt_type"] == "PE"]
 
-    return sub[["symbol", "tv_symbol", "underlying"]].drop_duplicates()
+    return sub[["symbol", "tv_symbol", "underlying", "opt_type"]].drop_duplicates()
 
 
 def evaluate_post_outcome(df: pd.DataFrame, bar_idx: int, bar_date, entry: float, t1: float, t2: float):
@@ -264,6 +264,7 @@ def scan_orderflow_setups(
         sym = row.symbol
         tv_sym = row.tv_symbol
         underlying = row.underlying
+        opt_type = row.opt_type
 
         payload = {
             "symbol": sym,
@@ -369,6 +370,7 @@ def scan_orderflow_setups(
                                         "Setup": "💧 Liquidity Sweep",
                                         "Signal Time": curr_bar["datetime"].strftime("%d-%b %H:%M"),
                                         "Index": underlying,
+                                        "Opt": opt_type,
                                         "TradingView Symbol": tv_sym,
                                         "Fyers Symbol": sym,
                                         "Entry (Close)": entry,
@@ -380,6 +382,7 @@ def scan_orderflow_setups(
                                         "Trigger Vol": int(curr_bar["volume"]),
                                         "Est. Bar Delta": int(curr_bar["bar_delta"]),
                                         "rev_ts": int(curr_bar["timestamp"]),
+                                        "setup_code": "SWEEP",
                                     }
                                 )
 
@@ -410,7 +413,6 @@ def scan_orderflow_setups(
 
                         if cond_absorbed and cond_delta_flip and cond_vol_surge and cond_breakout and cond_vwap:
                             entry = round(curr_bar["close"], 2)
-                            # Use breakout candle low or absorption box low (whichever keeps risk realistic)
                             sl = round(max(box_low, curr_bar["low"] - (entry - curr_bar["low"]) * 0.25), 2)
                             risk = max(entry - sl, 1.0)
                             t1 = round(entry + (risk * 1.5), 2)
@@ -423,6 +425,7 @@ def scan_orderflow_setups(
                                     "Setup": "🧲 Absorption Breakout",
                                     "Signal Time": curr_bar["datetime"].strftime("%d-%b %H:%M"),
                                     "Index": underlying,
+                                    "Opt": opt_type,
                                     "TradingView Symbol": tv_sym,
                                     "Fyers Symbol": sym,
                                     "Entry (Close)": entry,
@@ -434,6 +437,7 @@ def scan_orderflow_setups(
                                     "Trigger Vol": int(curr_bar["volume"]),
                                     "Est. Bar Delta": int(curr_bar["bar_delta"]),
                                     "rev_ts": int(curr_bar["timestamp"]),
+                                    "setup_code": "ABSORB",
                                 }
                             )
 
@@ -443,20 +447,55 @@ def scan_orderflow_setups(
     progress.empty()
     res_df = pd.DataFrame(results)
     if not res_df.empty:
-        res_df = res_df.sort_values(by="Signal Time", ascending=False).reset_index(drop=True)
+        # Compute Cluster Confirmation: 3+ strikes of same Index, Opt Type, Setup & Signal Time
+        res_df["cluster_count"] = res_df.groupby(
+            ["Index", "Opt", "Setup", "Signal Time"]
+        )["TradingView Symbol"].transform("nunique")
+
+        res_df["Cluster"] = res_df["cluster_count"].apply(
+            lambda c: f"🔥 CLUSTER ({c}x)" if c >= 3 else f"Single ({c}x)"
+        )
+
+        # Reorder columns to place Cluster badge prominently right after Setup
+        cols = [
+            "Day",
+            "Setup",
+            "Cluster",
+            "Signal Time",
+            "Index",
+            "Opt",
+            "TradingView Symbol",
+            "Fyers Symbol",
+            "Entry (Close)",
+            "SL",
+            "Target 1 (1:1.5)",
+            "Target 2 (1:2)",
+            "Day High After",
+            "Outcome",
+            "Trigger Vol",
+            "Est. Bar Delta",
+            "rev_ts",
+            "setup_code",
+            "cluster_count",
+        ]
+        res_df = res_df[cols].sort_values(
+            by=["Signal Time", "cluster_count", "TradingView Symbol"],
+            ascending=[False, False, True],
+        ).reset_index(drop=True)
     return res_df
 
 
 def build_pine_payload(df: pd.DataFrame, keep_mode: str = "first") -> str:
-    """Builds pipe-separated string with exact timestamp: SYMBOL,ENTRY,SL,T1,T2,UNIX_MS,TIME_STR"""
+    """Builds pipe-separated string: SYMBOL,ENTRY,SL,T1,T2,UNIX_MS,TIME_STR,SETUP_CODE"""
     dedup_df = df.drop_duplicates(subset=["TradingView Symbol"], keep=keep_mode)
     entries = []
     for _, r in dedup_df.iterrows():
         clean_tv = str(r["TradingView Symbol"]).split(":")[-1]
         ts_ms = int(r["rev_ts"]) * 1000
         time_only = str(r["Signal Time"]).split(" ")[-1]
+        s_code = str(r.get("setup_code", "SWEEP"))
         entries.append(
-            f"{clean_tv},{r['Entry (Close)']},{r['SL']},{r['Target 1 (1:1.5)']},{r['Target 2 (1:2)']},{ts_ms},{time_only}"
+            f"{clean_tv},{r['Entry (Close)']},{r['SL']},{r['Target 1 (1:1.5)']},{r['Target 2 (1:2)']},{ts_ms},{time_only},{s_code}"
         )
     return "|".join(entries)
 
@@ -464,7 +503,7 @@ def build_pine_payload(df: pd.DataFrame, keep_mode: str = "first") -> str:
 # --- Main App UI ---
 st.title("⚡ Intraday Liquidity Sweep & Absorption Breakout Scanner (5m)")
 st.caption(
-    "Scans 09:15 AM onwards & yesterday's sessions for institutional stop-loss sweeps and passive absorption delta breakouts."
+    "Scans 09:15 AM onwards & yesterday's sessions for institutional stop-loss sweeps, passive absorption breakouts, and multi-strike clusters."
 )
 
 col1, col2, col3, col4, col5 = st.columns(5)
@@ -584,48 +623,65 @@ hits_df = st.session_state["scan_hits_df"]
 active_indices = st.session_state["scan_indices"]
 
 if not hits_df.empty and active_indices:
-    sweep_cnt = len(hits_df[hits_df["Setup"] == "💧 Liquidity Sweep"])
-    absorb_cnt = len(hits_df[hits_df["Setup"] == "🧲 Absorption Breakout"])
-    st.success(
-        f"Found {len(hits_df)} Total Setups ({sweep_cnt} Liquidity Sweeps | {absorb_cnt} Absorption Breakouts)!"
+    cluster_only = st.checkbox(
+        "🔥 Show Cluster Signals Only (3+ Strikes firing simultaneously on same Index & Option Type)",
+        value=False,
+    )
+    filtered_df = (
+        hits_df[hits_df["cluster_count"] >= 3].reset_index(drop=True)
+        if cluster_only
+        else hits_df
     )
 
-    tab_names = [f"All ({len(hits_df)})"] + [
-        f"{idx} ({len(hits_df[hits_df['Index'] == idx])})"
+    sweep_cnt = len(filtered_df[filtered_df["Setup"] == "💧 Liquidity Sweep"])
+    absorb_cnt = len(filtered_df[filtered_df["Setup"] == "🧲 Absorption Breakout"])
+    cluster_cnt = len(filtered_df[filtered_df["cluster_count"] >= 3])
+
+    st.success(
+        f"Showing {len(filtered_df)} Setups ({sweep_cnt} Liquidity Sweeps | {absorb_cnt} Absorption Breakouts | {cluster_cnt} Cluster Hits)"
+    )
+
+    hide_cols = ["rev_ts", "setup_code", "cluster_count", "Opt"]
+
+    tab_names = [f"All ({len(filtered_df)})"] + [
+        f"{idx} ({len(filtered_df[filtered_df['Index'] == idx])})"
         for idx in active_indices
     ]
     tabs = st.tabs(tab_names)
 
     # Tab 0: Combined View
     with tabs[0]:
-        display_all = hits_df.drop(columns=["rev_ts"], errors="ignore")
-        st.dataframe(display_all, use_container_width=True)
-        all_tv_syms = hits_df["TradingView Symbol"].drop_duplicates().tolist()
-        st.download_button(
-            label="📥 Export All TradingView Watchlist (.txt)",
-            data="\n".join(all_tv_syms),
-            file_name=f"all_orderflow_setups_{datetime.now().strftime('%H%M')}.txt",
-            mime="text/plain",
-            key="dl_all",
-        )
-        with st.expander("📋 Copy Levels for TradingView Indicator (Entry, SL, T1, T2)"):
-            mode_all = st.radio(
-                "Signal Priority per Strike:",
-                ["Latest Setup of Day", "First Morning Setup"],
-                horizontal=True,
-                key="mode_all",
+        if filtered_df.empty:
+            st.info("No setups match the current cluster filter.")
+        else:
+            display_all = filtered_df.drop(columns=hide_cols, errors="ignore")
+            st.dataframe(display_all, use_container_width=True)
+            all_tv_syms = filtered_df["TradingView Symbol"].drop_duplicates().tolist()
+            st.download_button(
+                label="📥 Export All TradingView Watchlist (.txt)",
+                data="\n".join(all_tv_syms),
+                file_name=f"all_orderflow_setups_{datetime.now().strftime('%H%M')}.txt",
+                mime="text/plain",
+                key="dl_all",
             )
-            keep_all = "first" if mode_all == "Latest Setup of Day" else "last"
-            st.code(build_pine_payload(hits_df, keep_all), language="text")
+            with st.expander("📋 Copy Levels for TradingView Indicator (Entry, SL, T1, T2)"):
+                mode_all = st.radio(
+                    "Signal Priority per Strike:",
+                    ["Latest Setup of Day", "First Morning Setup"],
+                    horizontal=True,
+                    key="mode_all",
+                )
+                keep_all = "first" if mode_all == "Latest Setup of Day" else "last"
+                st.code(build_pine_payload(filtered_df, keep_all), language="text")
 
     # Tabs 1..N: Individual Index Views
     for tab_idx, idx_name in enumerate(active_indices, start=1):
         with tabs[tab_idx]:
-            sub_df = hits_df[hits_df["Index"] == idx_name].reset_index(drop=True)
+            sub_df = filtered_df[filtered_df["Index"] == idx_name].reset_index(drop=True)
             if sub_df.empty:
                 st.info(f"No {idx_name} setups matched your current filters.")
             else:
-                display_sub = sub_df.drop(columns=["rev_ts"], errors="ignore")
+                display_sub = sub_df.drop(columns=hide_cols, errors="ignore")
                 st.dataframe(display_sub, use_container_width=True)
                 idx_tv_syms = sub_df["TradingView Symbol"].drop_duplicates().tolist()
                 st.download_button(
