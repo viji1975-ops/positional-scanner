@@ -152,7 +152,7 @@ def load_fyers_option_masters() -> pd.DataFrame:
     master["tv_symbol"] = (
         master["tv_prefix"] + master["yymmdd"] + master["cp_code"] + master["strike_int"]
     )
-    return master
+    return master.drop_duplicates(subset=["symbol"]).reset_index(drop=True)
 
 def get_fyers_client():
     app_id = st.session_state["fyers_app_id"]
@@ -203,12 +203,15 @@ def get_active_atm_strikes(
     today_ist = pd.Timestamp.now(tz="Asia/Kolkata").date()
     is_expiry = nearest_expiry.date() == today_ist
 
-    both_legs = sub[
-        (sub["expiry_dt"] == nearest_expiry)
-        & (sub["strike"].isin(target_strikes))
-    ].copy()
+    both_legs = (
+        sub[
+            (sub["expiry_dt"] == nearest_expiry)
+            & (sub["strike"].isin(target_strikes))
+        ]
+        .drop_duplicates(subset=["strike", "opt_type"])
+        .copy()
+    )
 
-    # Map each contract to its opposite leg (CE <-> PE) at the exact same strike
     ce_map = both_legs[both_legs["opt_type"] == "CE"].set_index("strike")["symbol"].to_dict()
     pe_map = both_legs[both_legs["opt_type"] == "PE"].set_index("strike")["symbol"].to_dict()
 
@@ -228,19 +231,23 @@ def get_active_atm_strikes(
     filtered_legs["step"] = float(step)
     filtered_legs["is_expiry_day"] = is_expiry
 
-    return filtered_legs[
-        [
-            "symbol",
-            "twin_symbol",
-            "tv_symbol",
-            "underlying",
-            "opt_type",
-            "strike",
-            "spot_ltp",
-            "step",
-            "is_expiry_day",
+    return (
+        filtered_legs[
+            [
+                "symbol",
+                "twin_symbol",
+                "tv_symbol",
+                "underlying",
+                "opt_type",
+                "strike",
+                "spot_ltp",
+                "step",
+                "is_expiry_day",
+            ]
         ]
-    ].drop_duplicates(subset=["symbol"]).reset_index(drop=True)
+        .drop_duplicates(subset=["symbol"])
+        .reset_index(drop=True)
+    )
 
 def evaluate_post_outcome(df: pd.DataFrame, bar_idx: int, bar_date, entry: float, sl: float, t1: float, t2: float):
     """Walks forward bar-by-bar on the same day to check whether SL, T1, or T2 was hit first."""
@@ -257,7 +264,6 @@ def evaluate_post_outcome(df: pd.DataFrame, bar_idx: int, bar_date, entry: float
         bar_low = float(fbar["low"])
         bar_high = float(fbar["high"])
 
-        # Check Stop Loss first (conservative intrabar assumption)
         if bar_low <= sl:
             if hit_t1:
                 return post_high, "⚠️ Hit T1 then SL"
@@ -278,11 +284,7 @@ def evaluate_ce_pe_crossover(
     bar_idx: int,
     lookback: int,
 ) -> tuple[str, float]:
-    """
-    Compares active leg (CE or PE) against its opposite strike twin around bar_idx.
-    Returns (display_status, crossover_boost_score [0.0 to 1.0]).
-    Works identically for CE buys (CE crossing above PE) and PE buys (PE crossing above CE).
-    """
+    """Compares active leg (CE or PE) against its opposite strike twin around bar_idx."""
     if twin_df is None or twin_df.empty:
         return "—", 0.0
 
@@ -295,7 +297,6 @@ def evaluate_ce_pe_crossover(
 
     twin_curr = float(twin_match.iloc[0]["close"])
 
-    # Look at prior bar(s) to see if active leg was below twin before triggering
     prior_slice = own_df.iloc[max(0, bar_idx - lookback) : bar_idx]
     was_below_prior = False
     if not prior_slice.empty:
@@ -308,7 +309,6 @@ def evaluate_ce_pe_crossover(
         if not merged_prior.empty:
             was_below_prior = bool((merged_prior["close_own"] <= merged_prior["close_twin"]).any())
 
-    # Also check 1 bar forward (if available) for immediate post-trigger crossover (like 14:25 -> 14:30)
     crossed_next_bar = False
     if bar_idx + 1 < len(own_df):
         next_ts = int(own_df.iloc[bar_idx + 1]["timestamp"])
@@ -336,12 +336,7 @@ def apply_cluster_and_best_strike(
     best_rule: str = "Sweet-Spot Premium (₹) + Liquidity",
     ideal_premium: float = 350.0,
 ) -> pd.DataFrame:
-    """
-    Computes 3+ strike cluster counts and tags 1 ⭐ BEST STRIKE per cluster using:
-      - Selected rule (Sweet-Spot Premium vs Closest to ATM vs Hybrid)
-      - Trigger Volume liquidity
-      - CE/PE Crossover & Convergence boost
-    """
+    """Computes 3+ strike cluster counts and tags 1 ⭐ BEST STRIKE per cluster."""
     if df.empty:
         return df
 
@@ -373,11 +368,9 @@ def apply_cluster_and_best_strike(
         max_grp_vol = sub.groupby(group_cols)["Trigger Vol"].transform("max").replace(0, 1)
         vol_norm = sub["Trigger Vol"] / max_grp_vol
 
-        # Score A: Sweet-Spot Premium Proximity
         prem_diff_ratio = (sub["Entry (Close)"] - ideal_premium).abs() / max(ideal_premium, 50.0)
         base_premium = 1.0 / (1.0 + prem_diff_ratio)
 
-        # Score B: Closest to ATM Spot Proximity
         if sub["strike"].notna().all() and sub["spot_ltp"].notna().all():
             atm_steps_away = (sub["strike"] - sub["spot_ltp"]).abs() / sub["step"].replace(0, 100.0)
             base_atm = 1.0 / (1.0 + atm_steps_away)
@@ -391,7 +384,6 @@ def apply_cluster_and_best_strike(
         else:
             rule_base = base_premium
 
-        # Combined score: 50% Rule Proximity + 30% Volume Liquidity + 20% CE/PE Crossover Boost
         sub["_score"] = (rule_base * 0.50) + (vol_norm * 0.30) + (sub["cross_score"] * 0.20)
 
         best_indices = sub.groupby(group_cols)["_score"].idxmax()
@@ -448,13 +440,12 @@ def scan_orderflow_setups(
     same_day_only: bool = True,
     use_forming_bar: bool = False,
 ) -> pd.DataFrame:
-    """Scans 5m candles for Liquidity Sweep Reversals & Passive Absorption Delta Breakouts with CE/PE Crossover check."""
+    """Scans 5m candles for Liquidity Sweep Reversals & Passive Absorption Delta Breakouts."""
     results = []
     now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
     today_str = now_ist.strftime("%Y-%m-%d")
     start_date = (now_ist - timedelta(days=5)).strftime("%Y-%m-%d")
 
-    # Collect unique symbols (selected contracts + their opposite strike twins) so each symbol is fetched only once
     symbols_to_fetch = set(contracts_df["symbol"].dropna().tolist())
     if "twin_symbol" in contracts_df.columns:
         symbols_to_fetch.update([s for s in contracts_df["twin_symbol"].dropna().tolist() if s])
@@ -482,6 +473,7 @@ def scan_orderflow_setups(
                 resp["candles"],
                 columns=["timestamp", "open", "high", "low", "close", "volume"],
             )
+            df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
             df["datetime"] = pd.to_datetime(
                 df["timestamp"], unit="s", utc=True
             ).dt.tz_convert("Asia/Kolkata")
@@ -508,7 +500,9 @@ def scan_orderflow_setups(
     check_sweep = setup_mode in ["All Setups (Sweep + Absorption)", "Liquidity Sweep Only"]
     check_absorb = setup_mode in ["All Setups (Sweep + Absorption)", "Absorption Breakout Only"]
 
-    for row in contracts_df.itertuples(index=False):
+    clean_contracts = contracts_df.drop_duplicates(subset=["symbol"]).reset_index(drop=True)
+
+    for row in clean_contracts.itertuples(index=False):
         sym = row.symbol
         twin_sym = getattr(row, "twin_symbol", "")
         tv_sym = row.tv_symbol
@@ -676,7 +670,10 @@ def scan_orderflow_setups(
                             }
                         )
 
-    return pd.DataFrame(results)
+    res_df = pd.DataFrame(results)
+    if not res_df.empty:
+        res_df = res_df.drop_duplicates(subset=["Fyers Symbol", "Setup", "rev_ts"]).reset_index(drop=True)
+    return res_df
 
 def build_pine_payload(df: pd.DataFrame, keep_mode: str = "first") -> str:
     """Builds pipe-separated string: SYMBOL,ENTRY,SL,T1,T2,UNIX_MS,TIME_STR,SETUP_CODE,BEST_FLAG"""
@@ -814,9 +811,9 @@ if st.button("🔍 Scan Active Option Strikes", type="primary"):
         if not contract_frames:
             st.error("No active option symbols found. Verify your Fyers token is active.")
         else:
-            all_contracts = pd.concat(contract_frames, ignore_index=True)
+            all_contracts = pd.concat(contract_frames, ignore_index=True).drop_duplicates(subset=["symbol"])
             st.info(
-                f"Scanning {len(all_contracts)} active contracts | {setup_mode_filter} | Price ≥ ₹{min_price_filter}..."
+                f"Scanning {len(all_contracts)} unique active contracts | {setup_mode_filter} | Price ≥ ₹{min_price_filter}..."
             )
             st.session_state["scan_hits_df"] = scan_orderflow_setups(
                 fyers,
@@ -874,9 +871,13 @@ if not raw_hits_df.empty and active_indices:
     sweep_cnt = len(filtered_df[filtered_df["Setup"] == "💧 Liquidity Sweep"])
     absorb_cnt = len(filtered_df[filtered_df["Setup"] == "🧲 Absorption Breakout"])
     best_cnt = int(filtered_df["is_best_strike"].sum())
+    t2_cnt = int((filtered_df["Outcome"] == "✅ Hit T2 (1:2)").sum())
+    t1_cnt = int((filtered_df["Outcome"] == "✅ Hit T1 (1:1.5)").sum())
+    sl_cnt = int((filtered_df["Outcome"] == "❌ Hit SL").sum())
 
     st.success(
-        f"Showing {len(filtered_df)} Setups ({sweep_cnt} Liquidity Sweeps | {absorb_cnt} Absorption Breakouts | {best_cnt} ⭐ Best Picks)"
+        f"Showing {len(filtered_df)} Setups ({sweep_cnt} Sweeps | {absorb_cnt} Absorption | {best_cnt} ⭐ Best Picks) — "
+        f"Outcomes: ✅ T2: {t2_cnt} | ✅ T1: {t1_cnt} | ❌ SL: {sl_cnt}"
     )
 
     hide_cols = [
