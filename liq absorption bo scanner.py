@@ -583,7 +583,7 @@ def scan_orderflow_setups(
                             risk = max(entry - sl, 1.0)
                             t1 = round(entry + (risk * 1.5), 2)
                             t2 = round(entry + (risk * 2.0), 2)
-                            post_high, outcome = evaluate_post_outcome(df, i, bar_date, entry, t1, t2)
+                            post_high, outcome = evaluate_post_outcome(df, i, bar_date, entry, sl, t1, t2)
                             cross_label, cross_score = evaluate_ce_pe_crossover(df, twin_df, i, lookback)
 
                             results.append(
@@ -645,7 +645,7 @@ def scan_orderflow_setups(
                         risk = max(entry - sl, 1.0)
                         t1 = round(entry + (risk * 1.5), 2)
                         t2 = round(entry + (risk * 2.0), 2)
-                        post_high, outcome = evaluate_post_outcome(df, i, bar_date, entry, t1, t2)
+                        post_high, outcome = evaluate_post_outcome(df, i, bar_date, entry, sl, t1, t2)
                         cross_label, cross_score = evaluate_ce_pe_crossover(df, twin_df, i, lookback)
 
                         results.append(
