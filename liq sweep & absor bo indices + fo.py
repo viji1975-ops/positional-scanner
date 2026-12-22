@@ -22,6 +22,13 @@ DEFAULT_FO_STOCKS = [
     "HAL", "BEL", "BHEL", "DLF", "INDIGO", "ZOMATO",
 ]
 
+DEFAULT_INDEX_LOT_SIZES = {
+    "NIFTY": 75,
+    "BANKNIFTY": 30,
+    "SENSEX": 20,
+    "BANKEX": 30,
+}
+
 # --- Session State Initialization ---
 for key, default in [
     ("fyers_app_id", ""),
@@ -112,10 +119,9 @@ active_token = st.sidebar.text_input(
 )
 st.session_state["fyers_access_token"] = active_token.strip()
 
-
 @st.cache_data(ttl=3600)
 def load_fyers_option_masters() -> pd.DataFrame:
-    """Fetches active NSE & BSE F&O masters (Indices + Stocks) from Fyers public symbol CSVs."""
+    """Fetches active NSE & BSE F&O masters (Indices + Stocks + Lot Sizes) from Fyers public symbol CSVs."""
     host = "".join(["https://", "public.", "fyers.", "in", "/sym_details/"])
     urls = [
         host + "NSE_FO.csv",
@@ -127,9 +133,11 @@ def load_fyers_option_masters() -> pd.DataFrame:
     for url in urls:
         try:
             df = pd.read_csv(url, header=None, storage_options=headers)
-            sub = df[[1, 8, 9, 13, 15, 16]].copy()
+            # Column 3 in Fyers sym_details is Lot Size
+            sub = df[[1, 3, 8, 9, 13, 15, 16]].copy()
             sub.columns = [
                 "desc",
+                "lot_size",
                 "expiry_ts",
                 "symbol",
                 "underlying",
@@ -146,6 +154,7 @@ def load_fyers_option_masters() -> pd.DataFrame:
 
     master = pd.concat(dfs, ignore_index=True)
     master["strike"] = pd.to_numeric(master["strike"], errors="coerce")
+    master["lot_size"] = pd.to_numeric(master["lot_size"], errors="coerce").fillna(1).astype(int)
     master["expiry_dt"] = pd.to_datetime(
         master["expiry_ts"], unit="s", utc=True
     ).dt.tz_convert("Asia/Kolkata")
@@ -178,7 +187,6 @@ def load_fyers_option_masters() -> pd.DataFrame:
         .reset_index(drop=True)
     )
 
-
 def get_fyers_client():
     app_id = st.session_state["fyers_app_id"]
     token = st.session_state["fyers_access_token"]
@@ -189,7 +197,6 @@ def get_fyers_client():
         is_async=False,
         log_path="",
     )
-
 
 def get_active_atm_strikes(
     fyers,
@@ -258,6 +265,8 @@ def get_active_atm_strikes(
     filtered_legs["spot_ltp"] = ltp
     filtered_legs["step"] = float(step)
     filtered_legs["is_expiry_day"] = is_expiry
+    default_lot = DEFAULT_INDEX_LOT_SIZES.get(index_name, 30)
+    filtered_legs["lot_size"] = filtered_legs["lot_size"].apply(lambda x: x if x > 1 else default_lot)
 
     return (
         filtered_legs[
@@ -271,12 +280,12 @@ def get_active_atm_strikes(
                 "spot_ltp",
                 "step",
                 "is_expiry_day",
+                "lot_size",
             ]
         ]
         .drop_duplicates(subset=["tv_symbol"])
         .reset_index(drop=True)
     )
-
 
 def get_active_fo_stock_strikes(
     fyers,
@@ -288,7 +297,7 @@ def get_active_fo_stock_strikes(
 ) -> tuple[pd.DataFrame, list[str]]:
     """
     Batch-quotes NSE F&O stocks (up to 50 per API call), filters by intraday % spot move,
-    derives exact strike steps from NSE_FO.csv, and returns nearest monthly expiry ATM +/- N option contracts.
+    derives exact strike steps & lot sizes from NSE_FO.csv, and returns nearest monthly expiry ATM +/- N contracts.
     """
     master = load_fyers_option_masters()
     if master.empty or not stock_list:
@@ -395,6 +404,7 @@ def get_active_fo_stock_strikes(
                     "spot_ltp",
                     "step",
                     "is_expiry_day",
+                    "lot_size",
                 ]
             ]
         )
@@ -408,7 +418,6 @@ def get_active_fo_stock_strikes(
         .reset_index(drop=True)
     )
     return all_stock_contracts, selected_stocks
-
 
 def evaluate_post_outcome(df: pd.DataFrame, bar_idx: int, bar_date, entry: float, sl: float, t1: float, t2: float):
     """Walks forward bar-by-bar on the same day to check whether SL, T1, or T2 was hit first."""
@@ -439,17 +448,13 @@ def evaluate_post_outcome(df: pd.DataFrame, bar_idx: int, bar_date, entry: float
         return post_high, "✅ Hit T1 (1:1.5)"
     return post_high, "⏳ Active / Open"
 
-
 def evaluate_ce_pe_crossover(
     own_df: pd.DataFrame,
     twin_df: pd.DataFrame | None,
     bar_idx: int,
     lookback: int,
 ) -> tuple[str, float, float]:
-    """
-    Compares active leg (CE or PE) against its opposite strike twin around bar_idx.
-    Returns (display_status, crossover_boost_score, own_to_twin_ratio).
-    """
+    """Compares active leg (CE or PE) against its opposite strike twin around bar_idx."""
     if twin_df is None or twin_df.empty:
         return "—", 0.0, 1.0
 
@@ -497,6 +502,30 @@ def evaluate_ce_pe_crossover(
         return f"✅ ITM Lead ({own_curr:.1f} > {twin_curr:.1f})", 0.35, own_twin_ratio
     return f"⏳ OTM ({own_curr:.1f} < {twin_curr:.1f})", 0.10, own_twin_ratio
 
+def compute_trade_points_and_pnl(df: pd.DataFrame) -> pd.DataFrame:
+    """Calculates realized option points and 1-lot rupee P&L for every row."""
+    out = df.copy()
+    if "lot_size" not in out.columns:
+        out["lot_size"] = out["Index"].map(DEFAULT_INDEX_LOT_SIZES).fillna(1).astype(int)
+
+    def calc_pts(r):
+        outcome = str(r["Outcome"])
+        entry = float(r["Entry (Close)"])
+        sl = float(r["SL"])
+        t1 = float(r["Target 1 (1:1.5)"])
+        t2 = float(r["Target 2 (1:2)"])
+
+        if "Hit T2" in outcome:
+            return round(t2 - entry, 2)
+        if "Hit T1" in outcome:
+            return round(t1 - entry, 2)
+        if "Hit SL" in outcome:
+            return round(sl - entry, 2)
+        return 0.0
+
+    out["Net Pts"] = out.apply(calc_pts, axis=1)
+    out["1-Lot P&L (₹)"] = (out["Net Pts"] * out["lot_size"]).round(0).astype(int)
+    return out
 
 def apply_cluster_and_best_strike(
     df: pd.DataFrame,
@@ -504,11 +533,11 @@ def apply_cluster_and_best_strike(
     ideal_premium: float = 350.0,
     min_cluster_size: int = 3,
 ) -> pd.DataFrame:
-    """Computes strike cluster counts and tags 1 ⭐ BEST STRIKE per cluster."""
+    """Computes strike cluster counts, tags 1 ⭐ BEST STRIKE per cluster, and computes Net Pts & P&L."""
     if df.empty:
         return df
 
-    out = df.copy()
+    out = compute_trade_points_and_pnl(df)
     for col, default in [
         ("strike", np.nan),
         ("spot_ltp", np.nan),
@@ -577,6 +606,8 @@ def apply_cluster_and_best_strike(
         "Target 2 (1:2)",
         "Day High After",
         "Outcome",
+        "Net Pts",
+        "1-Lot P&L (₹)",
         "Trigger Vol",
         "Est. Bar Delta",
         "rev_ts",
@@ -590,6 +621,7 @@ def apply_cluster_and_best_strike(
         "spot_ltp",
         "step",
         "is_expiry_day",
+        "lot_size",
     ]
     existing_ordered = [c for c in ordered_cols if c in out.columns]
     out = out[existing_ordered].sort_values(
@@ -598,7 +630,6 @@ def apply_cluster_and_best_strike(
     ).reset_index(drop=True)
 
     return out
-
 
 def scan_orderflow_setups(
     fyers,
@@ -686,6 +717,7 @@ def scan_orderflow_setups(
         spot_val = row.spot_ltp
         step_val = row.step
         expiry_flag = row.is_expiry_day
+        lot_val = int(getattr(row, "lot_size", DEFAULT_INDEX_LOT_SIZES.get(underlying, 1)))
 
         df = history_cache.get(sym)
         if df is None or len(df) < lookback + 4:
@@ -783,6 +815,7 @@ def scan_orderflow_setups(
                                     "spot_ltp": spot_val,
                                     "step": step_val,
                                     "is_expiry_day": expiry_flag,
+                                    "lot_size": lot_val,
                                 }
                             )
 
@@ -849,6 +882,7 @@ def scan_orderflow_setups(
                                 "spot_ltp": spot_val,
                                 "step": step_val,
                                 "is_expiry_day": expiry_flag,
+                                "lot_size": lot_val,
                             }
                         )
 
@@ -860,7 +894,6 @@ def scan_orderflow_setups(
             .reset_index(drop=True)
         )
     return res_df
-
 
 def build_pine_payload(df: pd.DataFrame, keep_mode: str = "first") -> str:
     """Builds pipe-separated string: SYMBOL,ENTRY,SL,T1,T2,UNIX_MS,TIME_STR,SETUP_CODE,BEST_FLAG"""
@@ -878,6 +911,58 @@ def build_pine_payload(df: pd.DataFrame, keep_mode: str = "first") -> str:
         )
     return "|".join(entries)
 
+def render_pnl_summary_card(df: pd.DataFrame, scope_label: str = "Filtered Setups"):
+    """Renders a live KPI summary card showing Win Rate, Gross Won/Lost Points, Net Points, and 1-Lot Net P&L."""
+    if df.empty:
+        return
+
+    t2_cnt = int((df["Outcome"] == "✅ Hit T2 (1:2)").sum())
+    t1_cnt = int((df["Outcome"] == "✅ Hit T1 (1:1.5)").sum())
+    sl_cnt = int((df["Outcome"] == "❌ Hit SL").sum())
+    open_cnt = int((df["Outcome"] == "⏳ Active / Open").sum())
+
+    closed_cnt = t2_cnt + t1_cnt + sl_cnt
+    win_rate = ((t2_cnt + t1_cnt) / closed_cnt * 100.0) if closed_cnt > 0 else 0.0
+
+    gross_won_pts = float(df[df["Net Pts"] > 0]["Net Pts"].sum())
+    gross_lost_pts = float(df[df["Net Pts"] < 0]["Net Pts"].sum())
+    net_pts = float(df["Net Pts"].sum())
+    net_pnl_rs = int(df["1-Lot P&L (₹)"].sum())
+
+    with st.container(border=True):
+        st.markdown(f"#### 💰 Live Net Points & 1-Lot P&L Summary — *{scope_label}*")
+        m1, m2, m3, m4, m5, m6 = st.columns(6)
+        m1.metric(
+            label="Closed Trades (W / L)",
+            value=f"{closed_cnt} ({t2_cnt + t1_cnt}W / {sl_cnt}L)",
+            delta=f"{open_cnt} Open" if open_cnt > 0 else "All Closed",
+            delta_color="off",
+        )
+        m2.metric(
+            label="Win Rate (%)",
+            value=f"{win_rate:.1f}%",
+            delta=f"T2: {t2_cnt} | T1: {t1_cnt}",
+        )
+        m3.metric(
+            label="Gross Points Won",
+            value=f"+{gross_won_pts:,.2f} pts",
+        )
+        m4.metric(
+            label="Gross Points Lost",
+            value=f"{gross_lost_pts:,.2f} pts",
+        )
+        m5.metric(
+            label="Net Points Captured",
+            value=f"{net_pts:+,.2f} pts",
+            delta="Profit" if net_pts >= 0 else "Loss",
+            delta_color="normal" if net_pts >= 0 else "inverse",
+        )
+        m6.metric(
+            label="Est. 1-Lot Net P&L",
+            value=f"₹{net_pnl_rs:+,}",
+            delta="Before Brokerage",
+            delta_color="normal" if net_pnl_rs >= 0 else "inverse",
+        )
 
 def render_results_section(
     raw_df: pd.DataFrame,
@@ -892,13 +977,12 @@ def render_results_section(
     strict_min_price: float = 15.0,
     strict_min_vol: int = 5000,
 ):
-    """Shared results table, Anti-SL-Hunt filter, cluster/best/cross filters, TradingView watchlist & Pine payload exporter."""
+    """Shared results table, Anti-SL-Hunt filter, Live P&L Card, cluster/best/cross filters, and TradingView exports."""
     if raw_df.empty or not group_labels:
         return
 
     working_df = raw_df.copy()
 
-    # Ensure backward-compatible columns if older session_state exists
     if "risk_pct" not in working_df.columns:
         working_df["risk_pct"] = (
             (working_df["Entry (Close)"] - working_df["SL"])
@@ -988,17 +1072,8 @@ def render_results_section(
         filtered_df = filtered_df[filtered_df["cross_score"] >= 0.75]
     filtered_df = filtered_df.reset_index(drop=True)
 
-    sweep_cnt = len(filtered_df[filtered_df["Setup"] == "💧 Liquidity Sweep"])
-    absorb_cnt = len(filtered_df[filtered_df["Setup"] == "🧲 Absorption Breakout"])
-    best_cnt = int(filtered_df["is_best_strike"].sum())
-    t2_cnt = int((filtered_df["Outcome"] == "✅ Hit T2 (1:2)").sum())
-    t1_cnt = int((filtered_df["Outcome"] == "✅ Hit T1 (1:1.5)").sum())
-    sl_cnt = int((filtered_df["Outcome"] == "❌ Hit SL").sum())
-
-    st.success(
-        f"Showing {len(filtered_df)} Setups ({sweep_cnt} Sweeps | {absorb_cnt} Absorption | {best_cnt} ⭐ Best Picks) — "
-        f"Outcomes: ✅ T2: {t2_cnt} | ✅ T1: {t1_cnt} | ❌ SL: {sl_cnt}"
-    )
+    # Render Live P&L Summary Card right above tabs
+    render_pnl_summary_card(filtered_df, scope_label=f"All Active {entity_col_label} Filters")
 
     hide_cols = [
         "rev_ts",
@@ -1013,6 +1088,7 @@ def render_results_section(
         "spot_ltp",
         "step",
         "is_expiry_day",
+        "lot_size",
     ]
 
     active_tabs = [
@@ -1058,6 +1134,7 @@ def render_results_section(
             if sub_df.empty:
                 st.info(f"No {lbl} setups matched your current filters.")
             else:
+                render_pnl_summary_card(sub_df, scope_label=f"{lbl} Only")
                 display_sub = sub_df.drop(columns=hide_cols, errors="ignore").rename(
                     columns={"Index": entity_col_label}
                 )
@@ -1079,7 +1156,6 @@ def render_results_section(
                     )
                     keep_lbl = "first" if mode_lbl == "Latest Setup of Day" else "last"
                     st.code(build_pine_payload(sub_df, keep_lbl), language="text")
-
 
 # --- Main App Header & Top-Level Tabs ---
 st.title("⚡ Intraday Liquidity Sweep & Absorption Breakout Scanner (5m)")
