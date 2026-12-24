@@ -11,7 +11,7 @@ from fyers_apiv3 import fyersModel
 # ==========================================
 st.set_page_config(page_title="Fyers Delta Surge & Trap Scanner", layout="wide")
 
-SCHEMA_VERSION = "v3_precision"
+SCHEMA_VERSION = "v5_complete"
 if st.session_state.get("schema_version") != SCHEMA_VERSION:
     st.session_state.pop("delta_surge_results", None)
     st.session_state["schema_version"] = SCHEMA_VERSION
@@ -87,11 +87,13 @@ with st.sidebar:
         st.session_state["fyers_token"] = active_token
 
     st.divider()
-    st.markdown("### Precision Surge & Risk Settings")
+    st.markdown("### Precision Surge & Liquidity Settings")
     surge_mult = st.slider("Delta Surge Multiplier (vs Prev Bar)", 2.0, 8.0, 3.0, 0.5)
     vol_mult = st.slider("Volume Spike Multiplier (vs 5-Bar Avg)", 1.2, 4.0, 1.5, 0.1)
-    min_ltp = st.number_input("Min Active Leg Entry (₹)", value=70.0, step=10.0)
-    min_opp_ltp = st.number_input("Min Opposite Leg LTP (₹) [Avoids Deep-ITM]", value=50.0, step=10.0)
+    min_trig_vol = st.number_input("Min Trigger Candle Volume [Avoids Illiquid Strikes]", value=5000, step=1000)
+    min_ltp = st.number_input("Min Active Leg Entry (₹) [Non-Expiry]", value=70.0, step=10.0)
+    min_opp_ltp = st.number_input("Min Opposite Leg LTP (₹) [Avoids Deep-ITM]", value=40.0, step=5.0)
+    auto_expiry_adj = st.checkbox("Auto-Lower Min Entry on Expiry Day (₹35+)", value=True)
     max_sl_pct = st.slider("Max SL Risk Cap (%)", 6.0, 20.0, 12.0, 1.0)
     strike_range = st.slider("ATM ± Strikes to Scan", 2, 8, 5)
     only_aplus = st.checkbox("A+ Setups Only (Surge + Opposite Breakdown)", value=True)
@@ -119,17 +121,17 @@ def get_auto_expiry_details(ref_date: date = None):
     if ref_date is None:
         ref_date = datetime.now().date()
 
-    # 1. NIFTY Weekly (Tuesday)
+    # 1. NIFTY Weekly (Tuesday = 1)
     nifty_exp = get_next_weekday(ref_date, 1)
     nifty_last_tue = get_last_weekday_of_month(nifty_exp.year, nifty_exp.month, 1)
     yy_n = str(nifty_exp.year)[-2:]
     nifty_code = f"{yy_n}{nifty_exp.strftime('%b').upper()}" if nifty_exp == nifty_last_tue else f"{yy_n}{FYERS_MONTH_CODES[nifty_exp.month]}{nifty_exp.strftime('%d')}"
 
-    # 2. SENSEX Weekly (Thursday)
+    # 2. SENSEX Weekly (Thursday = 3)
     sensex_exp = get_next_weekday(ref_date, 3)
     sensex_code = sensex_exp.strftime("%y%m%d")
 
-    # 3. BANKNIFTY Monthly (Last Tuesday)
+    # 3. BANKNIFTY Monthly (Last Tuesday = 1)
     bn_exp = get_last_weekday_of_month(ref_date.year, ref_date.month, 1)
     if bn_exp < ref_date:
         next_m = ref_date.month + 1 if ref_date.month < 12 else 1
@@ -138,9 +140,9 @@ def get_auto_expiry_details(ref_date: date = None):
     bn_code = f"{str(bn_exp.year)[-2:]}{bn_exp.strftime('%b').upper()}"
 
     return {
-        "NIFTY": {"date": nifty_exp.strftime("%d-%b-%Y (Tue)"), "code": nifty_code},
-        "SENSEX": {"date": sensex_exp.strftime("%d-%b-%Y (Thu)"), "code": sensex_code},
-        "BANKNIFTY": {"date": bn_exp.strftime("%d-%b-%Y (Monthly)"), "code": bn_code},
+        "NIFTY": {"date": nifty_exp.strftime("%d-%b-%Y (Tue)"), "code": nifty_code, "is_today": nifty_exp == ref_date},
+        "SENSEX": {"date": sensex_exp.strftime("%d-%b-%Y (Thu)"), "code": sensex_code, "is_today": sensex_exp == ref_date},
+        "BANKNIFTY": {"date": bn_exp.strftime("%d-%b-%Y (Monthly)"), "code": bn_code, "is_today": bn_exp == ref_date},
     }
 
 LOT_SIZES = {"NIFTY": 75, "BANKNIFTY": 30, "SENSEX": 20}
@@ -209,7 +211,7 @@ def fetch_5m_candles(fyers, symbol: str) -> pd.DataFrame:
 # ==========================================
 # HIGH-PRECISION FULL-DAY SCANNER
 # ==========================================
-def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
+def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params, is_expiry_day):
     today_date = datetime.now().date()
     ce_today = ce_df[ce_df["date"] == today_date].reset_index(drop=True)
     pe_today = pe_df[pe_df["date"] == today_date].reset_index(drop=True)
@@ -224,6 +226,10 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
     if end_idx < 4:
         return []
 
+    # Auto-adjust minimum premiums on Expiry Day (₹70 -> ₹35 for active leg, ₹40 -> ₹25 for opposite leg)
+    eff_min_ltp = min(params["min_ltp"], 35.0) if (is_expiry_day and params["auto_expiry_adj"]) else params["min_ltp"]
+    eff_min_opp = min(params["min_opp_ltp"], 25.0) if (is_expiry_day and params["auto_expiry_adj"]) else params["min_opp_ltp"]
+
     signals = []
     lot_size = LOT_SIZES[index_name]
 
@@ -233,7 +239,7 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
         p_curr, p_prev, p_prev2 = pe_today.iloc[i], pe_today.iloc[i - 1], pe_today.iloc[i - 2]
 
         # Skip dead deep-ITM chases where opposite leg has no liquidity left
-        if c_curr["close"] < params["min_opp_ltp"] or p_curr["close"] < params["min_opp_ltp"]:
+        if c_curr["close"] < eff_min_opp or p_curr["close"] < eff_min_opp:
             continue
 
         # CE/PE Crossover or Parity Status
@@ -249,12 +255,12 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
         # -------------------------------------------------------
         # 1. CE DELTA SURGE + OPPOSITE PE TRAP / BREAKDOWN
         # -------------------------------------------------------
-        # Absorption check: prior 2 bars had negative/shrinking delta OR price just reclaimed VWAP/EMA9
         ce_absorption = (c_prev["bar_delta"] <= 0 or c_prev2["bar_delta"] < 0 or c_prev["close"] <= c_prev["vwap"])
         ce_base_delta = max(abs(c_prev["bar_delta"]), c_curr["avg_vol_5"] * 0.12)
 
         ce_surge = (
-            c_curr["close"] >= params["min_ltp"] and
+            c_curr["close"] >= eff_min_ltp and
+            c_curr["volume"] >= params["min_trig_vol"] and
             c_curr["close"] > c_prev["high"] and
             c_curr["body_pct"] >= 0.45 and
             c_curr["bar_delta"] > 0 and
@@ -265,7 +271,6 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
             ce_absorption
         )
 
-        # Opposite PE Trap: PE closes red AND breaks below its prior bar low or VWAP
         pe_trapped = (
             p_curr["close"] < p_curr["open"] and
             (p_curr["close"] < p_prev["low"] or p_curr["close"] < p_curr["vwap"] or p_curr["upper_wick_pct"] > 0.35)
@@ -287,7 +292,8 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
         pe_base_delta = max(abs(p_prev["bar_delta"]), p_curr["avg_vol_5"] * 0.12)
 
         pe_surge = (
-            p_curr["close"] >= params["min_ltp"] and
+            p_curr["close"] >= eff_min_ltp and
+            p_curr["volume"] >= params["min_trig_vol"] and
             p_curr["close"] > p_prev["high"] and
             p_curr["body_pct"] >= 0.45 and
             p_curr["bar_delta"] > 0 and
@@ -316,14 +322,13 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
 
 def build_trade_row(df_day, idx, symbol, strike, leg, index_name, lot_size, grade, ce_pe_label, prev_bar, curr_bar, max_sl_pct):
     entry = round(float(curr_bar["close"]), 2)
-    # Use midpoint/low of breakout structure capped at max_sl_pct so targets stay realistic
     structural_sl = float(min(prev_bar["low"], curr_bar["low"]))
     max_allowed_sl = entry * (1.0 - max_sl_pct / 100.0)
     sl = round(max(structural_sl, max_allowed_sl), 2)
 
     risk = max(entry - sl, 3.0)
-    t1 = round(entry + (1.2 * risk), 2)   # Realistic 1:1.2 first target
-    t2 = round(entry + (2.0 * risk), 2)   # Extended 1:2 runner target
+    t1 = round(entry + (1.2 * risk), 2)
+    t2 = round(entry + (2.0 * risk), 2)
 
     future_bars = df_day.iloc[idx + 1:]
     day_high_after = round(float(future_bars["high"].max()), 2) if not future_bars.empty else entry
@@ -350,7 +355,7 @@ def build_trade_row(df_day, idx, symbol, strike, leg, index_name, lot_size, grad
 
         if fbar["high"] >= t1 and not t1_hit:
             t1_hit = True
-            active_sl = entry  # Trail SL to cost once T1 is achieved
+            active_sl = entry
             outcome = "Hit T1 (1:1.2)"
             net_pts = round(t1 - entry, 2)
 
@@ -400,7 +405,7 @@ def render_summary_and_table(df_view, title_label):
 
     preferred_cols = [
         "CE/PE Cross", "Signal Time", "Index", "TradingView Symbol", "Setup Grade",
-        "Entry (Close)", "SL", "Target 1 (1:1.2)", "Target 1 (1:1.5)", "Target 2 (1:2)",
+        "Entry (Close)", "SL", "Target 1 (1:1.2)", "Target 2 (1:2)",
         "Day High After", "Outcome", "Net Pts", "1-Lot P&L (₹)", "Trigger Vol", "Est. Bar Delta", "Surge"
     ]
     display_cols = [c for c in preferred_cols if c in df_view.columns]
@@ -454,8 +459,10 @@ if run_scan:
         scan_params = {
             "surge_mult": surge_mult,
             "vol_mult": vol_mult,
+            "min_trig_vol": min_trig_vol,
             "min_ltp": min_ltp,
             "min_opp_ltp": min_opp_ltp,
+            "auto_expiry_adj": auto_expiry_adj,
             "max_sl_pct": max_sl_pct,
             "only_aplus": only_aplus,
             "include_forming": include_forming,
@@ -473,6 +480,7 @@ if run_scan:
             atm = round(spot_ltp / cfg["step"]) * cfg["step"]
             strikes = [atm + (s * cfg["step"]) for s in range(-strike_range, strike_range + 1)]
             exp_code = EXPIRY_MAP[idx_name]
+            is_exp_today = auto_exp[idx_name]["is_today"] or (idx_name == "SENSEX" and datetime.now().weekday() == 3)
 
             for strike in strikes:
                 ce_sym = build_option_symbol(idx_name, exp_code, strike, "CE")
@@ -484,7 +492,7 @@ if run_scan:
                 if not ce_df.empty and not pe_df.empty:
                     rows = scan_full_day(
                         ce_df, pe_df, ce_sym, pe_sym,
-                        strike, idx_name, scan_params
+                        strike, idx_name, scan_params, is_exp_today
                     )
                     all_signals.extend(rows)
 
@@ -496,7 +504,7 @@ if "delta_surge_results" in st.session_state:
     df_all = st.session_state["delta_surge_results"]
 
     if df_all.empty:
-        st.warning("No high-probability Delta Surge setups found. Try unchecking 'Cluster Signals Only' or lowering 'Min Opposite Leg LTP (₹)'.")
+        st.warning("No high-liquidity Delta Surge setups found. Try lowering 'Min Trigger Candle Volume' or unchecking 'Cluster Signals Only'.")
     else:
         df_filtered = df_all.copy()
 
