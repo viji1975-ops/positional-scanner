@@ -435,7 +435,7 @@ def run_footprint_scanner(fyers, expiry_map, strike_width, tf_min, same_day_only
                 # Liquid sweet-spot options only (₹100 to ₹850) & Dominant/Converging leg
                 if not (100 <= c_p <= 850):
                     continue
-                if c_p < opp_close * 0.85:
+                if c_p < opp_close:
                     continue
 
                 # CONFIRMED 12:20-STYLE FOOTPRINT BREAKOUT (OR CONFIRMED POST-ABSORPTION REVERSAL)
