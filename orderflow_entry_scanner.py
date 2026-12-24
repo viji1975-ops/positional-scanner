@@ -9,7 +9,7 @@ from fyers_apiv3 import fyersModel
 st.set_page_config(page_title="Institutional Delta Surge & Opposite-Leg Trap Scanner", layout="wide")
 
 # ==========================================
-# 1. SIDEBAR: FYERS LIVE CONNECTION
+# 1. SIDEBAR: FYERS LIVE CONNECTION ONLY
 # ==========================================
 st.sidebar.header("2. Fyers Live Connection")
 app_id = st.sidebar.text_input("Fyers App ID", value="D2B1MP5NVR-100")
@@ -51,11 +51,6 @@ with st.sidebar.expander("Generate Fyers Token", expanded=True):
         else:
             st.sidebar.warning("Enter Secret ID and Redirected URL first.")
 
-st.sidebar.divider()
-tf_min = st.sidebar.selectbox("Candle Timeframe (Min)", [3, 5, 15], index=1)
-strike_width = st.sidebar.slider("Strikes Around ATM (±)", 3, 10, 6)
-min_surge_mult = st.sidebar.number_input("Min Volume Surge (x)", value=2.5, step=0.5)
-
 # ==========================================
 # 2. DEFAULT EXPIRY CODE HELPERS
 # ==========================================
@@ -68,6 +63,12 @@ LOT_SIZES = {
     "NIFTY": 75,
     "BANKNIFTY": 30,
     "SENSEX": 20
+}
+
+MIN_DELTA_BY_INDEX = {
+    "NIFTY": 75000,
+    "BANKNIFTY": 30000,
+    "SENSEX": 100000
 }
 
 def get_default_expiry_codes():
@@ -108,7 +109,7 @@ def get_default_expiry_codes():
     return (nifty_code, nifty_dt), (sensex_code, sensex_dt), (bn_code, bn_dt)
 
 # ==========================================
-# 3. HISTORICAL DATA & CE/PE TRAP ENGINE
+# 3. HISTORICAL DATA & HIGH-PRECISION TRAP ENGINE
 # ==========================================
 def fetch_session_bars(fyers, symbol, tf_minutes, same_day_only=True, include_forming=True):
     end_dt = datetime.now().date()
@@ -144,12 +145,14 @@ def fetch_session_bars(fyers, symbol, tf_minutes, same_day_only=True, include_fo
     df["ask_vol"] = (df["volume"] * buy_ratio).astype(int)
     df["bid_vol"] = df["volume"] - df["ask_vol"]
     df["bar_delta"] = df["ask_vol"] - df["bid_vol"]
-    df["vol_ma"] = df["volume"].rolling(5, min_periods=1).mean().shift(1).fillna(df["volume"])
-    df["surge"] = (df["volume"] / df["vol_ma"].replace(0, 1)).round(1)
+    df["body_pct"] = (df["close"] - df["open"]) / rng
+
+    # Rolling 5-bar baseline volume (excluding current bar)
+    df["vol_ma"] = df["volume"].rolling(5, min_periods=2).mean().shift(1)
+    df["surge"] = (df["volume"] / df["vol_ma"]).replace([np.inf, -np.inf], 0).fillna(0).round(1)
     return df
 
 def evaluate_trade_outcome(df_after, entry_price, sl_price, t1_price, t2_price):
-    """Simulates forward price action after signal bar to compute Outcome & Net Pts."""
     if df_after.empty:
         return entry_price, "Open", 0.0, False
 
@@ -170,7 +173,7 @@ def evaluate_trade_outcome(df_after, entry_price, sl_price, t1_price, t2_price):
         return round(day_high, 2), "Hit T1 + Trail BE", round(max(t1_price - entry_price, last_close - entry_price), 2), True
     return round(day_high, 2), "Open", round(last_close - entry_price, 2), False
 
-def scan_all_indices(fyers, expiry_map, strike_width, tf_min, same_day_only, include_forming, min_surge):
+def scan_all_indices(fyers, expiry_map, strike_width, tf_min, same_day_only, include_forming, min_surge, skip_open_chop):
     spot_symbols = {
         "NIFTY": "NSE:NIFTY50-INDEX",
         "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
@@ -198,6 +201,7 @@ def scan_all_indices(fyers, expiry_map, strike_width, tf_min, same_day_only, inc
         exch = exch_map[idx_name]
         atm = round(spot / step) * step
         strikes = [atm + i * step for i in range(-strike_width, strike_width + 1)]
+        min_delta_req = MIN_DELTA_BY_INDEX[idx_name]
 
         for k in strikes:
             ce_sym = f"{exch}:{idx_name}{exp_code.strip()}{int(k)}CE"
@@ -210,9 +214,14 @@ def scan_all_indices(fyers, expiry_map, strike_width, tf_min, same_day_only, inc
 
             merged = pd.merge(df_ce, df_pe, on="dt", suffixes=("_ce", "_pe")).sort_values("dt").reset_index(drop=True)
 
-            for i in range(1, len(merged)):
+            for i in range(2, len(merged)):
                 row = merged.iloc[i]
-                # Check both CE and PE legs for Institutional Delta Surge + Opposite-Leg Trap
+                prev_row = merged.iloc[i - 1]
+
+                # Skip volatile 09:15 - 09:30 opening chop if enabled
+                if skip_open_chop and row["dt"].hour == 9 and row["dt"].minute < 30:
+                    continue
+
                 for active_leg, opp_leg, sym in [("ce", "pe", ce_sym), ("pe", "ce", pe_sym)]:
                     act_close = row[f"close_{active_leg}"]
                     act_open = row[f"open_{active_leg}"]
@@ -220,18 +229,35 @@ def scan_all_indices(fyers, expiry_map, strike_width, tf_min, same_day_only, inc
                     act_delta = row[f"bar_delta_{active_leg}"]
                     act_vol = row[f"volume_{active_leg}"]
                     act_surge = row[f"surge_{active_leg}"]
+                    act_body = row[f"body_pct_{active_leg}"]
 
                     opp_close = row[f"close_{opp_leg}"]
                     opp_open = row[f"open_{opp_leg}"]
                     opp_delta = row[f"bar_delta_{opp_leg}"]
+                    opp_body = row[f"body_pct_{opp_leg}"]
 
-                    # Surge + Opposite-Leg Trap condition
-                    is_green = act_close > act_open
-                    opp_trapped = (opp_close < opp_open) or (opp_delta < 0)
-                    if is_green and opp_trapped and act_delta > 0 and act_surge >= min_surge and act_close >= 15:
+                    # 1. Strong Institutional Breakout Candle on Active Leg
+                    strong_active = (
+                        act_close > act_open
+                        and act_body >= 0.55
+                        and act_close > prev_row[f"high_{active_leg}"]
+                        and act_delta >= min_delta_req
+                        and act_surge >= min_surge
+                        and 20 <= act_close <= 900
+                    )
+
+                    # 2. True Opposite-Leg Trap (Opposite leg dumps with negative delta)
+                    opp_trapped = (
+                        opp_close < opp_open
+                        and opp_body <= -0.35
+                        and opp_delta <= -(min_delta_req * 0.25)
+                    )
+
+                    if strong_active and opp_trapped:
                         entry = round(act_close, 2)
-                        sl = round(min(act_low, act_open) * 0.98, 2)
-                        risk = max(entry - sl, entry * 0.08)
+                        # Structure-based SL below breakout bar low (capped at 12% risk)
+                        raw_sl = round(act_low * 0.99, 2)
+                        risk = np.clip(entry - raw_sl, entry * 0.08, entry * 0.14)
                         sl = round(entry - risk, 2)
                         t1 = round(entry + risk * 1.2, 2)
                         t2 = round(entry + risk * 2.0, 2)
@@ -243,12 +269,11 @@ def scan_all_indices(fyers, expiry_map, strike_width, tf_min, same_day_only, inc
                         })
                         day_high, outcome, net_pts, is_closed = evaluate_trade_outcome(df_after, entry, sl, t1, t2)
 
-                        # Cross / Converging check
                         ratio = act_close / max(opp_close, 0.05)
                         is_crossed_or_conv = ratio >= 0.85
                         cross_label = f"ACTIVE ({act_close:.1f} vs {opp_close:.1f})" if act_close >= opp_close else f"UNDER ({act_close:.1f} vs {opp_close:.1f})"
 
-                        grade = "A+ Surge + Trap" if (act_surge >= 4.0 and opp_delta < -act_delta * 0.25) else "A Surge + Trap"
+                        grade = "A+ Surge + Trap" if (act_surge >= 5.0 and abs(opp_delta) >= min_delta_req * 0.5) else "A Surge + Trap"
                         lot_pnl = int(round(net_pts * LOT_SIZES[idx_name]))
 
                         all_signals.append({
@@ -277,7 +302,7 @@ def scan_all_indices(fyers, expiry_map, strike_width, tf_min, same_day_only, inc
     return pd.DataFrame(all_signals)
 
 # ==========================================
-# 4. MAIN DASHBOARD UI (EXACT IMAGE 1 LAYOUT)
+# 4. MAIN DASHBOARD UI (MATCHING IMAGE 1)
 # ==========================================
 st.title("⚡ Institutional Delta Surge & Opposite-Leg Trap Scanner")
 
@@ -288,31 +313,34 @@ nifty_exp = exp_col1.text_input(f"NIFTY Weekly ({dt_nifty.strftime('%a: %d-%b-%Y
 sensex_exp = exp_col2.text_input(f"SENSEX Weekly ({dt_sensex.strftime('%a: %d-%b-%Y (%a)')})", value=def_sensex)
 bn_exp = exp_col3.text_input(f"BANKNIFTY Monthly ({dt_bn.strftime('%d-%b-%Y (Monthly)')})", value=def_bn)
 
-opt_col1, opt_col2 = st.columns([1, 1])
+opt_col1, opt_col2, opt_col3, opt_col4, opt_col5 = st.columns([1.2, 1, 0.8, 0.8, 0.8])
 same_day = opt_col1.checkbox("Same Day Lookback (9:15 AM Onwards)", value=True)
 include_forming = opt_col2.checkbox("Include forming bar", value=True)
+tf_min = opt_col3.selectbox("Timeframe (Min)", [5, 15], index=1)
+min_surge_mult = opt_col4.number_input("Min Surge (x)", value=4.5, step=0.5)
+strike_width = opt_col5.number_input("Strikes (±)", min_value=3, max_value=10, value=6, step=1)
 
 if "fyers_token" not in st.session_state:
     st.info("👈 Connect your Fyers account in the sidebar to run the scan.")
 else:
     if st.button("🚨 Scan Active Option Strikes", type="primary"):
         fyers = fyersModel.FyersModel(client_id=app_id, token=st.session_state["fyers_token"], is_async=False)
-        with st.spinner("Scanning CE & PE order flow across NIFTY, BANKNIFTY & SENSEX..."):
+        with st.spinner("Scanning high-conviction CE/PE institutional delta surges & opposite-leg traps..."):
             res_df = scan_all_indices(
                 fyers,
                 {"NIFTY": nifty_exp, "BANKNIFTY": bn_exp, "SENSEX": sensex_exp},
-                strike_width,
-                tf_min,
+                int(strike_width),
+                int(tf_min),
                 same_day,
                 include_forming,
-                min_surge_mult
+                float(min_surge_mult),
+                skip_open_chop=True
             )
             st.session_state["scan_results"] = res_df
 
     if "scan_results" in st.session_state and not st.session_state["scan_results"].empty:
         df = st.session_state["scan_results"].copy()
 
-        # Filter checkboxes matching Image 1
         f1, f2, f3 = st.columns(3)
         cluster_only = f1.checkbox("🎯 Cluster Signals Only (3+ Strikes)", value=True)
         best_only = f2.checkbox("⭐ Best Strikes Only (1 Top Pick/Cluster)", value=False)
@@ -328,7 +356,6 @@ else:
         if crossed_only and not df.empty:
             df = df[df["is_crossed_or_conv"]]
 
-        # Index Tabs with live counts
         all_cnt = len(df)
         nifty_cnt = len(df[df["Index"] == "NIFTY"])
         bn_cnt = len(df[df["Index"] == "BANKNIFTY"])
@@ -381,6 +408,6 @@ else:
                     sub_sorted = sub.sort_values(["dt_raw", "surge_num"], ascending=[True, False])
                     st.dataframe(sub_sorted[display_cols], use_container_width=True, hide_index=True)
                 else:
-                    st.info("No signals match the active filter checkboxes for this index.")
+                    st.info("No high-conviction signals match the active filters for this index.")
     elif "scan_results" in st.session_state:
-        st.warning("No surge + trap signals found for the selected expiry codes. Verify the expiry strings at the top.")
+        st.warning("No high-conviction A/A+ signals found. Try lowering 'Min Surge (x)' to 3.5 or switching Timeframe to 5m.")
