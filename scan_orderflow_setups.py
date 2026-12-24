@@ -1176,11 +1176,11 @@ def render_results_section(
     if enable_strict_toggles:
         tcol1, tcol2, tcol3 = st.columns(3)
         with tcol1:
-            anti_sl_hunt = st.checkbox(
-                f"🛡️ Anti-SL-Hunt Filter (Risk ≥ {min_anti_hunt_risk_pct:.0f}%, Delta > 0, No Deep-ITM Chase)",
-                value=False,
-                key=f"{prefix_key}_antihunt",
-            )
+        anti_sl_hunt = st.checkbox(
+            f"🛡️ Anti-SL-Hunt Filter (Risk ≥ {min_anti_hunt_risk_pct:.0f}%, Delta > 0, No Deep-ITM Chase)",
+            value=True,
+            key=f"{prefix_key}_antihunt",
+        )
         with tcol2:
             enforce_price = st.checkbox(
                 f"💰 Enforce Min Option Price ≥ ₹{strict_min_price:.0f}",
@@ -1350,7 +1350,7 @@ with main_tab_index:
         selected_indices = st.multiselect(
             "Select Indices",
             ["NIFTY", "BANKNIFTY", "SENSEX", "BANKEX"],
-            default=["NIFTY", "BANKNIFTY", "SENSEX"],
+            default=["NIFTY", "SENSEX"],
             key="idx_select",
         )
     with col2:
@@ -1404,7 +1404,7 @@ with main_tab_index:
     with col8:
         ideal_prem_target = st.number_input("Ideal Premium (₹)", min_value=50.0, max_value=1500.0, value=350.0, step=50.0, key="idx_ideal_p")
     with col9:
-        min_vol_filter = st.number_input("Min Volume", min_value=0, max_value=500000, value=10000, step=2500, key="idx_min_v")
+        min_vol_filter = st.number_input("Min Volume", min_value=0, max_value=500000, value=25000, step=2500, key="idx_min_v")
     with col10:
         lookback_bars = st.number_input("Lookback (5m)", min_value=3, max_value=20, value=6, key="idx_lb")
     with col11:
