@@ -17,8 +17,6 @@ if st.session_state.get("schema_version") != SCHEMA_VERSION:
     st.session_state["schema_version"] = SCHEMA_VERSION
 
 st.markdown("""
-
-st.markdown("""
 <style>
     .stApp { background-color: #0e1117; color: #fafafa; }
     div[data-testid="stMetric"] {
