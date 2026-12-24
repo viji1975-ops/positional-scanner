@@ -11,6 +11,13 @@ from fyers_apiv3 import fyersModel
 # ==========================================
 st.set_page_config(page_title="Fyers Delta Surge & Trap Scanner", layout="wide")
 
+SCHEMA_VERSION = "v3_precision"
+if st.session_state.get("schema_version") != SCHEMA_VERSION:
+    st.session_state.pop("delta_surge_results", None)
+    st.session_state["schema_version"] = SCHEMA_VERSION
+
+st.markdown("""
+
 st.markdown("""
 <style>
     .stApp { background-color: #0e1117; color: #fafafa; }
@@ -380,7 +387,7 @@ def render_summary_and_table(df_view, title_label):
     wins = closed[closed["Net Pts"] > 0]
     losses = closed[closed["Net Pts"] < 0]
     t2_count = len(closed[closed["Outcome"] == "Hit T2 (1:2)"])
-    t1_count = len(closed[closed["Outcome"].str.contains("Hit T1")])
+    t1_count = len(closed[closed["Outcome"].str.contains("Hit T1", na=False)])
 
     win_rate = (len(wins) / len(closed) * 100) if len(closed) > 0 else 0.0
     net_pts_total = df_view["Net Pts"].sum()
@@ -393,11 +400,12 @@ def render_summary_and_table(df_view, title_label):
     m4.metric("Gross Points Lost", f"{losses['Net Pts'].sum():.2f} pts")
     m5.metric("Est. 1-Lot Net P&L", f"₹{net_pnl_total:,}", f"{net_pts_total:+.2f} pts")
 
-    display_cols = [
+    preferred_cols = [
         "CE/PE Cross", "Signal Time", "Index", "TradingView Symbol", "Setup Grade",
-        "Entry (Close)", "SL", "Target 1 (1:1.2)", "Target 2 (1:2)",
+        "Entry (Close)", "SL", "Target 1 (1:1.2)", "Target 1 (1:1.5)", "Target 2 (1:2)",
         "Day High After", "Outcome", "Net Pts", "1-Lot P&L (₹)", "Trigger Vol", "Est. Bar Delta", "Surge"
     ]
+    display_cols = [c for c in preferred_cols if c in df_view.columns]
     st.dataframe(df_view[display_cols], use_container_width=True, hide_index=True)
 
 # ==========================================
