@@ -151,6 +151,83 @@ max_delta_sl_pct = st.sidebar.slider(
 )
 
 @st.cache_data(ttl=3600)
+def load_fyers_option_masters() -> pd.DataFrame:
+    """Fetches active NSE & BSE F&O masters (Indices + Stocks + Lot Sizes) from Fyers public symbol CSVs."""
+    host = "".join(["https://", "public.", "fyers.", "in", "/sym_details/"])
+    urls = [
+        host + "NSE_FO.csv",
+        host + "BSE_FO.csv",
+    ]
+    dfs = []
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    for url in urls:
+        try:
+            df = pd.read_csv(url, header=None, storage_options=headers)
+            sub = df[[1, 3, 8, 9, 13, 15, 16]].copy()
+            sub.columns = [
+                "desc",
+                "lot_size",
+                "expiry_ts",
+                "symbol",
+                "underlying",
+                "strike",
+                "opt_type",
+            ]
+            sub = sub[sub["opt_type"].isin(["CE", "PE"])]
+            dfs.append(sub)
+        except Exception as e:
+            st.warning(f"Failed loading {url}: {e}")
+
+    if not dfs:
+        return pd.DataFrame()
+
+    master = pd.concat(dfs, ignore_index=True)
+    master["strike"] = pd.to_numeric(master["strike"], errors="coerce")
+    master["lot_size"] = pd.to_numeric(master["lot_size"], errors="coerce").fillna(1).astype(int)
+    master["expiry_dt"] = pd.to_datetime(
+        master["expiry_ts"], unit="s", utc=True
+    ).dt.tz_convert("Asia/Kolkata")
+    now_ist = pd.Timestamp.now(tz="Asia/Kolkata").normalize()
+    master = master[master["expiry_dt"] >= now_ist].copy()
+
+    def map_tv_prefix(u: str) -> str:
+        if u == "SENSEX":
+            return "BSE:BSX"
+        if u == "BANKEX":
+            return "BSE:BKX"
+        return f"NSE:{u}"
+
+    master["tv_prefix"] = master["underlying"].apply(map_tv_prefix)
+    master["yymmdd"] = master["expiry_dt"].dt.strftime("%y%m%d")
+    master["cp_code"] = master["opt_type"].str[0]
+
+    def fmt_strike(val):
+        if pd.isna(val):
+            return "0"
+        return str(int(val)) if float(val).is_integer() else str(val)
+
+    master["strike_str"] = master["strike"].apply(fmt_strike)
+    master["tv_symbol"] = (
+        master["tv_prefix"] + master["yymmdd"] + master["cp_code"] + master["strike_str"]
+    )
+    return (
+        master.sort_values(by="symbol")
+        .drop_duplicates(subset=["tv_symbol"], keep="first")
+        .reset_index(drop=True)
+    )
+
+def get_fyers_client():
+    app_id = st.session_state["fyers_app_id"]
+    token = st.session_state["fyers_access_token"]
+    clean_token = token.split(":")[1] if ":" in token else token
+    return fyersModel.FyersModel(
+        client_id=app_id,
+        token=clean_token,
+        is_async=False,
+        log_path="",
+    )
+
 SPOT_INDEX_SYMBOLS = {
     "NIFTY": "NSE:NIFTY50-INDEX",
     "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
