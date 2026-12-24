@@ -39,6 +39,8 @@ for key, default in [
     ("scan_indices", []),
     ("stock_hits_df", pd.DataFrame()),
     ("scanned_stocks", []),
+    ("custom_hits_df", pd.DataFrame()),
+    ("custom_stocks", []),
 ]:
     if key not in st.session_state:
         st.session_state[key] = default
@@ -1339,8 +1341,12 @@ st.caption(
     "Scans 09:15 AM onwards & yesterday's sessions for stop-loss sweeps, passive absorption breakouts, 3x-10x Delta Surges + Opposite-Leg Traps, multi-strike clusters, and CE/PE crossovers."
 )
 
-main_tab_index, main_tab_stocks = st.tabs(
-    ["Index Options (NIFTY / BANKNIFTY / SENSEX)", "F&O Stocks Options"]
+main_tab_index, main_tab_stocks, main_tab_custom = st.tabs(
+    [
+        "📊 Index Options (NIFTY / BANKNIFTY / SENSEX)",
+        "📈 F&O Stocks Momentum Scanner",
+        "🎯 Custom Stock Watchlist (1–10 Stocks)",
+    ]
 )
 
 # --- TAB 1: INDEX OPTIONS SCANNER ---
@@ -1649,4 +1655,146 @@ with main_tab_stocks:
         enable_strict_toggles=True,
         strict_min_price=stk_min_price,
         strict_min_vol=stk_min_vol,
+    )
+# --- TAB 3: CUSTOM STOCK WATCHLIST (1 TO 10 SPECIFIC STOCKS) ---
+with main_tab_custom:
+    st.caption(
+        "Enter or select 1 to 10 specific NSE F&O stocks to scan directly (bypasses the % spot move pre-filter)."
+    )
+
+    c_col1, c_col2 = st.columns([2, 1])
+    with c_col1:
+        custom_multi = st.multiselect(
+            "Select Specific Stocks (Max 10)",
+            options=available_stocks,
+            default=[s for s in ["PERSISTENT", "HINDUNILVR", "BHARTIARTL", "INFY"] if s in available_stocks],
+            max_selections=10,
+            key="cust_multi",
+        )
+    with c_col2:
+        custom_text = st.text_input(
+            "Or Type Comma-Separated Symbols (e.g. RELIANCE, TCS, HAL)",
+            value="",
+            key="cust_text",
+        )
+
+    # Combine multiselect + typed symbols, capped at 10 unique valid F&O stocks
+    typed_list = [s.strip().upper() for s in custom_text.split(",") if s.strip()]
+    combined_custom = []
+    for s in custom_multi + typed_list:
+        if s in available_stocks and s not in combined_custom:
+            combined_custom.append(s)
+    combined_custom = combined_custom[:10]
+
+    if typed_list:
+        invalid_syms = [s for s in typed_list if s not in available_stocks]
+        if invalid_syms:
+            st.warning(f"Skipped non-F&O or unrecognized symbols: {', '.join(invalid_syms)}")
+
+    cc1, cc2, cc3, cc4 = st.columns(4)
+    with cc1:
+        cust_setup_mode = st.selectbox(
+            "Order Flow Setup",
+            [
+                "All Setups (Sweep + Absorption + Delta Surge)",
+                "Delta Surge + Trap Only",
+                "Sweep + Absorption Only",
+                "Liquidity Sweep Only",
+                "Absorption Breakout Only",
+            ],
+            index=0,
+            key="cust_setup",
+        )
+    with cc2:
+        cust_opt_filter = st.selectbox(
+            "Option Type",
+            ["All (CE & PE)", "CE Only", "PE Only"],
+            index=0,
+            key="cust_opt",
+        )
+    with cc3:
+        cust_scan_scope = st.selectbox(
+            "Scan Window",
+            [
+                "Today Full Day (09:15 AM onwards)",
+                "Yesterday + Today",
+                "Latest Candle Only",
+            ],
+            index=0,
+            key="cust_scope",
+        )
+    with cc4:
+        cust_spread = st.slider("ATM +/- Strikes", min_value=1, max_value=5, value=3, key="cust_spread")
+
+    cc5, cc6, cc7, cc8, cc9, cc10 = st.columns(6)
+    with cc5:
+        cust_min_price = st.number_input("Min Price (₹)", min_value=1.0, max_value=300.0, value=15.0, step=1.0, key="cust_min_p")
+    with cc6:
+        cust_ideal_prem = st.number_input("Ideal Premium (₹)", min_value=5.0, max_value=500.0, value=40.0, step=5.0, key="cust_ideal_p")
+    with cc7:
+        cust_min_vol = st.number_input("Min Volume", min_value=0, max_value=200000, value=3000, step=1000, key="cust_min_v")
+    with cc8:
+        cust_sl_buf = st.number_input("SL Buffer (%)", min_value=0.0, max_value=15.0, value=1.5, step=0.5, key="cust_sl_buf")
+    with cc9:
+        st.write("")
+        cust_same_day = st.checkbox("Same-Day Lookback", value=True, key="cust_sameday")
+    with cc10:
+        st.write("")
+        cust_forming = st.checkbox("Include forming bar", value=False, key="cust_forming")
+
+    if st.button(f"🎯 Scan Selected Stocks ({len(combined_custom)}/10)", type="primary", key="cust_scan_btn"):
+        if not st.session_state["fyers_app_id"] or not st.session_state["fyers_access_token"]:
+            st.warning("Please enter your Fyers App ID and Active Access Token in the sidebar first.")
+        elif not combined_custom:
+            st.warning("Please select or type 1 to 10 valid F&O stock symbols above.")
+        else:
+            fyers = get_fyers_client()
+            with st.spinner(f"Fetching strikes for {', '.join(combined_custom)}..."):
+                cust_contracts, active_cust = get_active_fo_stock_strikes(
+                    fyers,
+                    stock_list=combined_custom,
+                    strike_range=cust_spread,
+                    opt_filter=cust_opt_filter,
+                    min_spot_move_pct=0.0,  # 0.0 ensures all 1-10 chosen stocks are scanned regardless of % move
+                    max_stocks_to_scan=10,
+                )
+
+            if cust_contracts.empty:
+                st.warning("No active option contracts found for the chosen stocks.")
+            else:
+                st.info(f"Scanning {len(active_cust)} custom stocks ({', '.join(active_cust)}) across {len(cust_contracts)} contracts...")
+                st.session_state["custom_hits_df"] = scan_orderflow_setups(
+                    fyers,
+                    cust_contracts,
+                    setup_mode=cust_setup_mode,
+                    lookback=6,
+                    vol_mult=1.2,
+                    max_box_pct=15.0,
+                    min_volume=cust_min_vol,
+                    min_price=cust_min_price,
+                    sl_buffer_pct=cust_sl_buf,
+                    scan_scope=cust_scan_scope,
+                    same_day_only=cust_same_day,
+                    use_forming_bar=cust_forming,
+                    surge_mult=delta_surge_mult,
+                    opp_trap_only=require_opp_trap,
+                    max_opp_ratio=min_opp_price_ratio,
+                    delta_sl_cap_pct=max_delta_sl_pct,
+                )
+                st.session_state["custom_stocks"] = active_cust
+                if st.session_state["custom_hits_df"].empty:
+                    st.warning("No setups matched your current filters for these stocks.")
+
+    render_results_section(
+        raw_df=st.session_state["custom_hits_df"],
+        group_labels=st.session_state["custom_stocks"],
+        best_rule="Closest to ATM Spot + Liquidity",
+        ideal_prem=cust_ideal_prem,
+        min_cluster_size=2,
+        prefix_key="cust",
+        entity_col_label="Stock",
+        min_anti_hunt_risk_pct=8.0,
+        enable_strict_toggles=True,
+        strict_min_price=cust_min_price,
+        strict_min_vol=cust_min_vol,
     )
