@@ -151,82 +151,52 @@ max_delta_sl_pct = st.sidebar.slider(
 )
 
 @st.cache_data(ttl=3600)
-def load_fyers_option_masters() -> pd.DataFrame:
-    """Fetches active NSE & BSE F&O masters (Indices + Stocks + Lot Sizes) from Fyers public symbol CSVs."""
-    host = "".join(["https://", "public.", "fyers.", "in", "/sym_details/"])
-    urls = [
-        host + "NSE_FO.csv",
-        host + "BSE_FO.csv",
-    ]
-    dfs = []
-    headers = {"User-Agent": "Mozilla/5.0"}
+SPOT_INDEX_SYMBOLS = {
+    "NIFTY": "NSE:NIFTY50-INDEX",
+    "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
+    "SENSEX": "BSE:SENSEX-INDEX",
+    "BANKEX": "BSE:BANKEX-INDEX",
+}
 
-    for url in urls:
+def fetch_spot_trend_map(fyers, underlyings: list[str], start_date: str, today_str: str) -> dict[str, dict[int, bool]]:
+    """Returns {underlying: {timestamp: is_bullish}} using Spot EMA9/EMA21 (and VWAP when volume exists)."""
+    trend_map: dict[str, dict[int, bool]] = {}
+    for u in set(underlyings):
+        spot_sym = SPOT_INDEX_SYMBOLS.get(u, f"NSE:{u}-EQ")
         try:
-            df = pd.read_csv(url, header=None, storage_options=headers)
-            sub = df[[1, 3, 8, 9, 13, 15, 16]].copy()
-            sub.columns = [
-                "desc",
-                "lot_size",
-                "expiry_ts",
-                "symbol",
-                "underlying",
-                "strike",
-                "opt_type",
-            ]
-            sub = sub[sub["opt_type"].isin(["CE", "PE"])]
-            dfs.append(sub)
-        except Exception as e:
-            st.warning(f"Failed loading {url}: {e}")
+            resp = fyers.history(data={
+                "symbol": spot_sym,
+                "resolution": "5",
+                "date_format": "1",
+                "range_from": start_date,
+                "range_to": today_str,
+                "cont_flag": "1",
+            })
+            if resp.get("s") != "ok" or not resp.get("candles"):
+                continue
+            sdf = pd.DataFrame(resp["candles"], columns=["timestamp", "open", "high", "low", "close", "volume"])
+            sdf = sdf.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+            sdf["dt"] = pd.to_datetime(sdf["timestamp"], unit="s", utc=True).dt.tz_convert("Asia/Kolkata")
+            sdf["d_only"] = sdf["dt"].dt.date
+            sdf["ema9"] = sdf.groupby("d_only")["close"].transform(lambda s: s.ewm(span=9, adjust=False).mean())
+            sdf["ema21"] = sdf.groupby("d_only")["close"].transform(lambda s: s.ewm(span=21, adjust=False).mean())
 
-    if not dfs:
-        return pd.DataFrame()
+            tp = (sdf["high"] + sdf["low"] + sdf["close"]) / 3.0
+            if sdf["volume"].sum() > 0:
+                vwap = (
+                    sdf.groupby("d_only")
+                    .apply(lambda g: (tp.loc[g.index] * g["volume"]).cumsum() / g["volume"].cumsum())
+                    .reset_index(level=0, drop=True)
+                )
+                sdf["bullish"] = (sdf["close"] > vwap) & (sdf["close"] > sdf["ema9"])
+            else:
+                sdf["bullish"] = (sdf["close"] > sdf["ema9"]) & (sdf["ema9"] >= sdf["ema21"])
 
-    master = pd.concat(dfs, ignore_index=True)
-    master["strike"] = pd.to_numeric(master["strike"], errors="coerce")
-    master["lot_size"] = pd.to_numeric(master["lot_size"], errors="coerce").fillna(1).astype(int)
-    master["expiry_dt"] = pd.to_datetime(
-        master["expiry_ts"], unit="s", utc=True
-    ).dt.tz_convert("Asia/Kolkata")
-    now_ist = pd.Timestamp.now(tz="Asia/Kolkata").normalize()
-    master = master[master["expiry_dt"] >= now_ist].copy()
+            trend_map[u] = dict(zip(sdf["timestamp"].astype(int), sdf["bullish"].astype(bool)))
+        except Exception:
+            continue
+    return trend_map
 
-    def map_tv_prefix(u: str) -> str:
-        if u == "SENSEX":
-            return "BSE:BSX"
-        if u == "BANKEX":
-            return "BSE:BKX"
-        return f"NSE:{u}"
-
-    master["tv_prefix"] = master["underlying"].apply(map_tv_prefix)
-    master["yymmdd"] = master["expiry_dt"].dt.strftime("%y%m%d")
-    master["cp_code"] = master["opt_type"].str[0]
-
-    def fmt_strike(val):
-        if pd.isna(val):
-            return "0"
-        return str(int(val)) if float(val).is_integer() else str(val)
-
-    master["strike_str"] = master["strike"].apply(fmt_strike)
-    master["tv_symbol"] = (
-        master["tv_prefix"] + master["yymmdd"] + master["cp_code"] + master["strike_str"]
-    )
-    return (
-        master.sort_values(by="symbol")
-        .drop_duplicates(subset=["tv_symbol"], keep="first")
-        .reset_index(drop=True)
-    )
-
-def get_fyers_client():
-    app_id = st.session_state["fyers_app_id"]
-    token = st.session_state["fyers_access_token"]
-    clean_token = token.split(":")[1] if ":" in token else token
-    return fyersModel.FyersModel(
-        client_id=app_id,
-        token=clean_token,
-        is_async=False,
-        log_path="",
-    )
 def get_active_atm_strikes(
     fyers,
     index_name: str,
@@ -446,7 +416,7 @@ def get_active_fo_stock_strikes(
     return all_stock_contracts, selected_stocks
 
 def evaluate_post_outcome(df: pd.DataFrame, bar_idx: int, bar_date, entry: float, sl: float, t1: float, t2: float):
-    """Walks forward bar-by-bar on the same day to check whether SL, T1, or T2 was hit first."""
+    """Walks forward bar-by-bar with Breakeven Trailing SL once T1 is achieved."""
     future_bars = df.iloc[bar_idx + 1 :]
     same_day_future = future_bars[future_bars["date_only"] == bar_date]
 
@@ -455,20 +425,22 @@ def evaluate_post_outcome(df: pd.DataFrame, bar_idx: int, bar_date, entry: float
 
     post_high = round(float(same_day_future["high"].max()), 2)
     hit_t1 = False
+    active_sl = sl
 
     for _, fbar in same_day_future.iterrows():
         bar_low = float(fbar["low"])
         bar_high = float(fbar["high"])
 
-        if bar_low <= sl:
+        if bar_low <= active_sl:
             if hit_t1:
-                return post_high, "⚠️ Hit T1 then SL"
+                return post_high, "✅ Hit T1 (1:1.5)"
             return post_high, "❌ Hit SL"
 
         if bar_high >= t2:
             return post_high, "✅ Hit T2 (1:2)"
-        if bar_high >= t1:
+        if bar_high >= t1 and not hit_t1:
             hit_t1 = True
+            active_sl = entry  # Trail SL to breakeven cost once T1 is reached
 
     if hit_t1:
         return post_high, "✅ Hit T1 (1:1.5)"
@@ -618,6 +590,7 @@ def apply_cluster_and_best_strike(
     ordered_cols = [
         "Day",
         "Setup",
+        "Confluence",
         "Cluster",
         "Pick",
         "CE/PE Cross",
@@ -675,7 +648,7 @@ def scan_orderflow_setups(
     max_opp_ratio: float = 10.0,
     delta_sl_cap_pct: float = 12.0,
 ) -> pd.DataFrame:
-    """Scans 5m candles for Liquidity Sweep, Passive Absorption Breakout, AND Delta Surge + Opposite-Leg Trap."""
+    """Scans 5m candles with Underlying Spot Trend Alignment for Sweep, Absorption & Delta Surge + Trap."""
     results = []
     now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
     today_str = now_ist.strftime("%Y-%m-%d")
@@ -690,7 +663,7 @@ def scan_orderflow_setups(
     history_cache: dict[str, pd.DataFrame] = {}
     fetch_list = sorted(symbols_to_fetch)
 
-    progress = st.progress(0, text="Fetching 5m option candle histories...")
+    progress = st.progress(0, text="Fetching 5m option & spot trend histories...")
     for idx, sym in enumerate(fetch_list):
         progress.progress((idx + 1) / max(len(fetch_list), 1))
         payload = {
@@ -736,6 +709,12 @@ def scan_orderflow_setups(
         except Exception:
             continue
 
+    spot_trend_map = fetch_spot_trend_map(
+        fyers,
+        clean_contracts["underlying"].dropna().unique().tolist(),
+        start_date,
+        today_str,
+    )
     progress.empty()
 
     check_sweep = "Sweep" in setup_mode
@@ -758,6 +737,7 @@ def scan_orderflow_setups(
         if df is None or len(df) < lookback + 4:
             continue
 
+        u_trend = spot_trend_map.get(underlying, {})
         twin_df = history_cache.get(twin_sym) if twin_sym else None
         twin_ts_map = twin_df.set_index("timestamp").to_dict("index") if (twin_df is not None and not twin_df.empty) else {}
 
@@ -787,6 +767,15 @@ def scan_orderflow_setups(
 
             if curr_bar["close"] < min_price:
                 continue
+
+            # Underlying Spot Trend Alignment (CE requires Bullish Spot, PE requires Bearish Spot)
+            curr_ts = int(curr_bar["timestamp"])
+            if curr_ts in u_trend:
+                spot_is_bullish = u_trend[curr_ts]
+                if opt_type == "CE" and not spot_is_bullish:
+                    continue
+                if opt_type == "PE" and spot_is_bullish:
+                    continue
 
             prev_bar = df.iloc[i - 1]
             prev2_bar = df.iloc[i - 2]
@@ -841,7 +830,7 @@ def scan_orderflow_setups(
                                     "Outcome": outcome,
                                     "Trigger Vol": int(curr_bar["volume"]),
                                     "Est. Bar Delta": int(curr_bar["bar_delta"]),
-                                    "rev_ts": int(curr_bar["timestamp"]),
+                                    "rev_ts": curr_ts,
                                     "setup_code": "SWEEP",
                                     "cross_score": cross_score,
                                     "risk_pct": risk_pct,
@@ -906,7 +895,7 @@ def scan_orderflow_setups(
                                 "Outcome": outcome,
                                 "Trigger Vol": int(curr_bar["volume"]),
                                 "Est. Bar Delta": int(curr_bar["bar_delta"]),
-                                "rev_ts": int(curr_bar["timestamp"]),
+                                "rev_ts": curr_ts,
                                 "setup_code": "ABSORB",
                                 "cross_score": cross_score,
                                 "risk_pct": risk_pct,
@@ -922,7 +911,6 @@ def scan_orderflow_setups(
             # 3. DELTA SURGE + OPPOSITE-LEG TRAP
             if check_delta_surge and curr_bar["volume"] >= min_volume:
                 same_day_surge_ok = (not same_day_only) or (prev_bar["date_only"] == bar_date)
-                curr_ts = int(curr_bar["timestamp"])
                 prev_ts = int(prev_bar["timestamp"])
 
                 twin_curr = twin_ts_map.get(curr_ts)
@@ -990,7 +978,7 @@ def scan_orderflow_setups(
                                 "Outcome": outcome,
                                 "Trigger Vol": int(curr_bar["volume"]),
                                 "Est. Bar Delta": int(curr_bar["bar_delta"]),
-                                "rev_ts": int(curr_bar["timestamp"]),
+                                "rev_ts": curr_ts,
                                 "setup_code": "DELTA_SURGE",
                                 "cross_score": cross_score,
                                 "risk_pct": risk_pct,
@@ -1011,6 +999,7 @@ def scan_orderflow_setups(
             .reset_index(drop=True)
         )
     return res_df
+
 def build_pine_payload(df: pd.DataFrame, keep_mode: str = "first") -> str:
     """Builds pipe-separated string: SYMBOL,ENTRY,SL,T1,T2,UNIX_MS,TIME_STR,SETUP_CODE,BEST_FLAG"""
     sorted_df = df.sort_values(by=["is_best_strike"], ascending=False) if "is_best_strike" in df.columns else df
