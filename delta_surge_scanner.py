@@ -127,9 +127,14 @@ def get_auto_expiry_details(ref_date: date = None):
     yy_n = str(nifty_exp.year)[-2:]
     nifty_code = f"{yy_n}{nifty_exp.strftime('%b').upper()}" if nifty_exp == nifty_last_tue else f"{yy_n}{FYERS_MONTH_CODES[nifty_exp.month]}{nifty_exp.strftime('%d')}"
 
-    # 2. SENSEX Weekly (Thursday = 3)
+    # 2. SENSEX Weekly (Thursday = 3) -> Fyers BSE Weekly Format: YYMDD (e.g., 26D24)
     sensex_exp = get_next_weekday(ref_date, 3)
-    sensex_code = sensex_exp.strftime("%y%m%d")
+    sensex_last_thu = get_last_weekday_of_month(sensex_exp.year, sensex_exp.month, 3)
+    yy_s = str(sensex_exp.year)[-2:]
+    if sensex_exp == sensex_last_thu:
+        sensex_code = f"{yy_s}{sensex_exp.strftime('%b').upper()}"
+    else:
+        sensex_code = f"{yy_s}{FYERS_MONTH_CODES[sensex_exp.month]}{sensex_exp.strftime('%d')}"
 
     # 3. BANKNIFTY Monthly (Last Tuesday = 1)
     bn_exp = get_last_weekday_of_month(ref_date.year, ref_date.month, 1)
