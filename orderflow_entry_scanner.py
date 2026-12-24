@@ -11,6 +11,20 @@ from fyers_apiv3.FyersWebsocket import data_ws
 st.set_page_config(page_title="Fyers Multi-Index Order Flow Scanner", layout="wide")
 
 # ==========================================
+# 0. THREAD-SAFE SHARED STORE (LIVE + POST-MARKET)
+# ==========================================
+@st.cache_resource
+def get_shared_store():
+    return {
+        "ticks": [],
+        "last_vol": {},
+        "ws_running": False,
+        "active_symbols": []
+    }
+
+store = get_shared_store()
+
+# ==========================================
 # 1. SIDEBAR: FYERS LIVE CONNECTION
 # ==========================================
 st.sidebar.header("2. Fyers Live Connection")
@@ -62,13 +76,14 @@ MONTH_CODE_WEEKLY = {
 }
 
 def get_next_weekday(target_weekday):
-    """0=Mon, 1=Tue, 2=Wed, 3=Thu, 4=Fri"""
     today = datetime.now().date()
     days_ahead = (target_weekday - today.weekday() + 7) % 7
+    # If today is expiry day and market is closed (>15:30), roll to next week
+    if days_ahead == 0 and datetime.now().hour >= 16:
+        days_ahead = 7
     return today + timedelta(days=days_ahead)
 
 def get_last_weekday_of_month(target_weekday):
-    """Returns last target_weekday of current month (or next month if passed)."""
     today = datetime.now().date()
     for offset in [0, 1]:
         year = today.year + (today.month + offset - 1) // 12
@@ -77,7 +92,7 @@ def get_last_weekday_of_month(target_weekday):
         dt = datetime(year, month, last_day).date()
         while dt.weekday() != target_weekday:
             dt -= timedelta(days=1)
-        if dt >= today:
+        if dt > today or (dt == today and datetime.now().hour < 16):
             return dt
     return today
 
@@ -89,12 +104,6 @@ def is_last_weekday_of_month(dt, target_weekday):
     return dt == check
 
 def build_fyers_option_symbols(index_name, spot_price, strike_range=2):
-    """
-    Generates Fyers Option Symbols:
-    - NIFTY: Weekly Tuesday (Monthly format if last Tuesday of month)
-    - SENSEX: Weekly Thursday (Monthly format if last Thursday of month)
-    - BANKNIFTY: Monthly Last Tuesday
-    """
     yy_str = lambda d: str(d.year)[-2:]
     mmm_str = lambda d: d.strftime("%b").upper()
 
@@ -132,13 +141,65 @@ def build_fyers_option_symbols(index_name, spot_price, strike_range=2):
     return symbols, expiry
 
 # ==========================================
-# 3. FOOTPRINT & ABSORPTION ENGINE
+# 3. POST-MARKET HISTORICAL INTRADAY BACKFILL
 # ==========================================
-if "ticks_log" not in st.session_state:
-    st.session_state["ticks_log"] = []
-if "ws_running" not in st.session_state:
-    st.session_state["ws_running"] = False
+def fetch_post_market_ticks(fyers, symbols_list, lookback_days=4):
+    """
+    Reconstructs sub-bar order flow ticks from 1-minute intraday candles
+    so the scanner works identically after market close (3:30 PM IST).
+    """
+    end_dt = datetime.now().date()
+    start_dt = end_dt - timedelta(days=lookback_days)
+    synthetic_ticks = []
 
+    for sym in symbols_list:
+        data = {
+            "symbol": sym,
+            "resolution": "1",
+            "date_format": "1",
+            "range_from": start_dt.strftime("%Y-%m-%d"),
+            "range_to": end_dt.strftime("%Y-%m-%d"),
+            "cont_flag": "1"
+        }
+        res = fyers.history(data=data)
+        if res.get("s") == "ok" and res.get("candles"):
+            df = pd.DataFrame(res["candles"], columns=["ts", "open", "high", "low", "close", "volume"])
+            df["dt"] = pd.to_datetime(df["ts"], unit="s", utc=True).dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
+            # Keep only the most recent trading session
+            latest_session = df["dt"].dt.date.max()
+            df = df[df["dt"].dt.date == latest_session]
+
+            for _, row in df.iterrows():
+                vol = int(row["volume"])
+                if vol <= 0:
+                    continue
+                rng = max(row["high"] - row["low"], 0.05)
+                # Close Location Value (CLV) splits 1-min volume into aggressive Ask (Buy) vs Bid (Sell)
+                buy_ratio = np.clip((row["close"] - row["low"]) / rng, 0.10, 0.90)
+                ask_vol = int(vol * buy_ratio)
+                bid_vol = vol - ask_vol
+
+                if ask_vol > 0:
+                    synthetic_ticks.append({
+                        "timestamp": row["dt"],
+                        "symbol": sym,
+                        "ltp": float(row["close"]),
+                        "vol_delta": ask_vol,
+                        "side": "BUY"
+                    })
+                if bid_vol > 0:
+                    synthetic_ticks.append({
+                        "timestamp": row["dt"],
+                        "symbol": sym,
+                        "ltp": float(row["open"]),
+                        "vol_delta": bid_vol,
+                        "side": "SELL"
+                    })
+    return synthetic_ticks
+
+# ==========================================
+# 4. FOOTPRINT & ABSORPTION ENGINE
+# ==========================================
 def analyze_multi_symbol_footprint(ticks_df, tf_minutes=5, min_delta=5000):
     if ticks_df.empty:
         return pd.DataFrame(), []
@@ -190,16 +251,19 @@ def analyze_multi_symbol_footprint(ticks_df, tf_minutes=5, min_delta=5000):
             lower_wick = min(open_p, close_p) - low_p
 
             signal = "Neutral"
-            if body > 0 and (body / rng) >= 0.70 and bar_delta >= min_delta and max_stacked >= 3:
+            if body > 0 and (body / rng) >= 0.65 and bar_delta >= min_delta and max_stacked >= 2:
                 signal = "🚀 INSTITUTIONAL BREAKOUT"
                 alerts.append((bar_time, sym, close_p, poc_price, signal, bar_delta))
-            elif bar_delta <= -(min_delta * 0.4) and close_p >= open_p and (lower_wick / rng) >= 0.40:
+            elif bar_delta <= -(min_delta * 0.4) and close_p >= open_p and (lower_wick / rng) >= 0.35:
                 signal = "🛡️ BULLISH ABSORPTION"
                 alerts.append((bar_time, sym, close_p, poc_price, signal, bar_delta))
 
             summary_rows.append({
-                "Time": bar_time.strftime("%H:%M"),
+                "Time": bar_time.strftime("%Y-%m-%d %H:%M"),
                 "Symbol": sym,
+                "Open": round(open_p, 2),
+                "High": round(high_p, 2),
+                "Low": round(low_p, 2),
                 "Close": round(close_p, 2),
                 "Bid Vol": int(bid_vol),
                 "Ask Vol": int(ask_vol),
@@ -213,9 +277,9 @@ def analyze_multi_symbol_footprint(ticks_df, tf_minutes=5, min_delta=5000):
     return pd.DataFrame(summary_rows), alerts
 
 # ==========================================
-# 4. STREAMLIT UI & MULTI-INDEX STREAMER
+# 5. STREAMLIT UI & MULTI-INDEX STREAMER
 # ==========================================
-st.title("📊 Multi-Index Live Footprint & Absorption Scanner")
+st.title("📊 Multi-Index Live & Post-Market Footprint Scanner")
 
 c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
 selected_indices = c1.multiselect(
@@ -227,8 +291,6 @@ strike_width = c2.selectbox("Strikes Around ATM (±)", [1, 2, 3], index=1)
 tf_min = c3.selectbox("Timeframe (Min)", [1, 3, 5], index=2)
 min_breakout_delta = c4.number_input("Min Breakout Delta", value=5000, step=1000)
 
-last_vol_map = {}
-
 def on_message(message):
     if "ltp" in message and "vol_traded_today" in message and "symbol" in message:
         sym = message["symbol"]
@@ -237,9 +299,9 @@ def on_message(message):
         bid_p = float(message.get("bid_price", ltp))
         ask_p = float(message.get("ask_price", ltp))
 
-        prev_vol = last_vol_map.get(sym, vol_today)
+        prev_vol = store["last_vol"].get(sym, vol_today)
         vol_delta = max(0, vol_today - prev_vol)
-        last_vol_map[sym] = vol_today
+        store["last_vol"][sym] = vol_today
 
         if vol_delta > 0:
             if ltp >= ask_p:
@@ -249,7 +311,7 @@ def on_message(message):
             else:
                 side = "BUY" if (ltp - bid_p) >= (ask_p - ltp) else "SELL"
 
-            st.session_state["ticks_log"].append({
+            store["ticks"].append({
                 "timestamp": datetime.now(),
                 "symbol": sym,
                 "ltp": ltp,
@@ -271,8 +333,11 @@ def start_multi_ws(token, symbols_list):
     fyers_ws.keep_running()
 
 if "fyers_token" in st.session_state:
-    if st.button("▶️ Fetch ATM Strikes & Start Live Multi-Index Stream") and not st.session_state["ws_running"]:
-        fyers = fyersModel.FyersModel(client_id=app_id, token=st.session_state["fyers_token"], is_async=False)
+    fyers = fyersModel.FyersModel(client_id=app_id, token=st.session_state["fyers_token"], is_async=False)
+
+    col_btn1, col_btn2 = st.columns(2)
+
+    if col_btn1.button("▶️ Fetch ATM Strikes & Start Live / Post-Market Scan"):
         spot_map = {
             "NIFTY": "NSE:NIFTY50-INDEX",
             "SENSEX": "BSE:SENSEX-INDEX",
@@ -289,36 +354,46 @@ if "fyers_token" in st.session_state:
                 if lp:
                     opts, exp = build_fyers_option_symbols(idx, lp, strike_width)
                     all_option_symbols.extend(opts)
-                    st.write(f"**{idx}** Spot: `{lp}` | Expiry: `{exp}` | Subscribed `{len(opts)}` contracts")
+                    st.write(f"**{idx}** Spot: `{lp}` | Expiry: `{exp}` | Contracts: `{len(opts)}`")
 
-            if all_option_symbols:
-                st.session_state["ws_running"] = True
+            store["active_symbols"] = all_option_symbols
+
+            # Start Live WebSocket if not already running
+            if all_option_symbols and not store["ws_running"]:
+                store["ws_running"] = True
                 t = threading.Thread(
                     target=start_multi_ws,
                     args=(st.session_state["fyers_token"], all_option_symbols),
                     daemon=True
                 )
                 t.start()
-                st.success(f"Streaming {len(all_option_symbols)} live option contracts across {', '.join(selected_indices)}!")
-        else:
-            st.error(f"Failed to fetch index spot quotes: {quote_resp}")
 
-    if st.button("🔄 Refresh Footprint Table"):
-        df_ticks = pd.DataFrame(st.session_state["ticks_log"])
+            # Automatically load today's session history if market is closed or no live ticks yet
+            if not store["ticks"] and all_option_symbols:
+                with st.spinner("Market closed or waiting for live ticks — loading today's session intraday candles..."):
+                    store["ticks"] = fetch_post_market_ticks(fyers, all_option_symbols)
+                    st.info(f"Loaded {len(store['ticks'])} reconstructed order flow records from the latest trading session.")
+
+    if col_btn2.button("🔄 Refresh Footprint Table"):
+        if not store["ticks"] and store["active_symbols"]:
+            store["ticks"] = fetch_post_market_ticks(fyers, store["active_symbols"])
+
+    if store["ticks"]:
+        df_ticks = pd.DataFrame(store["ticks"])
         bars_df, alerts = analyze_multi_symbol_footprint(df_ticks, tf_minutes=tf_min, min_delta=min_breakout_delta)
 
         if not bars_df.empty:
             if alerts:
-                st.subheader("🎯 Live Institutional Entry Signals")
+                st.subheader("🎯 Detected Institutional Entries (Breakouts & Absorption)")
                 for a in reversed(alerts):
                     st.success(
-                        f"**{a[0].strftime('%H:%M')}** | **{a[1]}** | {a[4]} | "
+                        f"**{a[0].strftime('%Y-%m-%d %H:%M')}** | **{a[1]}** | {a[4]} | "
                         f"Entry: **{a[2]}** | POC Stop-Loss: **{a[3]}** | Bar Delta: **{a[5]:+}**"
                     )
 
-            st.subheader("Live Multi-Index Option Footprint Table")
-            st.dataframe(bars_df.iloc[::-1], use_container_width=True)
-        else:
-            st.warning("Waiting for live ticks... (Make sure market is open or try refreshing in a few seconds)")
+            st.subheader("Multi-Index Option Footprint Table")
+            filter_signals_only = st.checkbox("Show Only Breakout & Absorption Candles", value=False)
+            display_df = bars_df[bars_df["Signal"] != "Neutral"] if filter_signals_only else bars_df
+            st.dataframe(display_df.iloc[::-1], use_container_width=True)
 else:
     st.info("👈 Connect your Fyers account in the sidebar first.")
