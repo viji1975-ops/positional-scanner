@@ -613,7 +613,8 @@ else:
 
                 if not sub.empty:
                     sub_sorted = sub.sort_values(["dt_raw", "Bar Delta"], ascending=[True, False])
-                    st.dataframe(sub_sorted[display_cols], use_container_width=True, hide_index=True)
+                    valid_cols = [c for c in display_cols if c in sub_sorted.columns]
+                    st.dataframe(sub_sorted[valid_cols], width="stretch", hide_index=True)
                 else:
                     st.info("No confirmed setups match the active filters for this index.")
     elif "fp_results" in st.session_state:
