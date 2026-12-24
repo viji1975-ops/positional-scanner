@@ -150,7 +150,7 @@ LOT_SIZES = {"NIFTY": 75, "BANKNIFTY": 30, "SENSEX": 20}
 INDEX_CONFIG = {
     "NIFTY": {"spot": "NSE:NIFTY50-INDEX", "prefix": "NSE:NIFTY", "step": 50, "bse_style": False},
     "BANKNIFTY": {"spot": "NSE:NIFTYBANK-INDEX", "prefix": "NSE:BANKNIFTY", "step": 100, "bse_style": False},
-    "SENSEX": {"spot": "BSE:SENSEX-INDEX", "prefix": "BSE:BSX", "step": 100, "bse_style": True},
+    "SENSEX": {"spot": "BSE:SENSEX-INDEX", "prefix": "BSE:SENSEX", "step": 100, "bse_style": False},
 }
 
 def build_option_symbol(index_name: str, expiry_code: str, strike: int, opt_type: str) -> str:
