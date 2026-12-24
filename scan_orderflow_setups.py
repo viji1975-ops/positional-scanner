@@ -1176,11 +1176,11 @@ def render_results_section(
     if enable_strict_toggles:
         tcol1, tcol2, tcol3 = st.columns(3)
         with tcol1:
-        anti_sl_hunt = st.checkbox(
-            f"🛡️ Anti-SL-Hunt Filter (Risk ≥ {min_anti_hunt_risk_pct:.0f}%, Delta > 0, No Deep-ITM Chase)",
-            value=True,
-            key=f"{prefix_key}_antihunt",
-        )
+            anti_sl_hunt = st.checkbox(
+                f"🛡️ Anti-SL-Hunt Filter (Risk ≥ {min_anti_hunt_risk_pct:.0f}%, Delta > 0, No Deep-ITM Chase)",
+                value=True,
+                key=f"{prefix_key}_antihunt",
+            )
         with tcol2:
             enforce_price = st.checkbox(
                 f"💰 Enforce Min Option Price ≥ ₹{strict_min_price:.0f}",
