@@ -23,28 +23,15 @@ def compute_max_pain(df_exp: pd.DataFrame) -> float:
     if not strikes:
         return 0.0
 
-    # Group by Strike first so duplicate rows never raise ValueError
-    ce_series = (
-        df_exp[df_exp["Option_Type"] == "CE"]
-        .groupby("Strike")["OI"]
-        .sum()
-    )
-    pe_series = (
-        df_exp[df_exp["Option_Type"] == "PE"]
-        .groupby("Strike")["OI"]
-        .sum()
-    )
+    ce_series = df_exp[df_exp["Option_Type"] == "CE"].groupby("Strike")["OI"].sum()
+    pe_series = df_exp[df_exp["Option_Type"] == "PE"].groupby("Strike")["OI"].sum()
 
     min_pain = float("inf")
     max_pain_strike = strikes[len(strikes) // 2]
 
     for test_strike in strikes:
-        ce_loss = sum(
-            max(0.0, test_strike - k) * ce_series.get(k, 0.0) for k in strikes
-        )
-        pe_loss = sum(
-            max(0.0, k - test_strike) * pe_series.get(k, 0.0) for k in strikes
-        )
+        ce_loss = sum(max(0.0, test_strike - k) * ce_series.get(k, 0.0) for k in strikes)
+        pe_loss = sum(max(0.0, k - test_strike) * pe_series.get(k, 0.0) for k in strikes)
         total_pain = ce_loss + pe_loss
         if total_pain < min_pain:
             min_pain = total_pain
@@ -77,11 +64,9 @@ def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
     for up_file in uploaded_files:
         raw_list = read_csv_or_zip(up_file)
         for raw in raw_list:
-            # Skip Equity Bhavcopy files that do not have Options columns
             if "FinInstrmTp" not in raw.columns or "OptnTp" not in raw.columns:
                 continue
 
-            # Keep strictly Index Options (IDO)
             sub = raw[raw["FinInstrmTp"].astype(str).str.strip() == "IDO"].copy()
             if sub.empty:
                 continue
@@ -89,6 +74,14 @@ def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
             prev_close = pd.to_numeric(sub["PrvsClsgPric"], errors="coerce").replace(0, np.nan)
             close_price = pd.to_numeric(sub["ClsPric"], errors="coerce").fillna(0.0)
             chg_pct = ((close_price - prev_close) / prev_close * 100).fillna(0.0)
+            vol = pd.to_numeric(sub["TtlTradgVol"], errors="coerce").fillna(0)
+
+            # Use exchange-reported Turnover (TtlTrfVal) if available, else Close * Volume
+            if "TtlTrfVal" in sub.columns:
+                trf_val = pd.to_numeric(sub["TtlTrfVal"], errors="coerce").fillna(0.0)
+                cr_val = np.where(trf_val > 0, trf_val / 1e7, (close_price * vol) / 1e7)
+            else:
+                cr_val = (close_price * vol) / 1e7
 
             trade_dt = (
                 sub["TradDt"].astype(str).str.strip()
@@ -104,14 +97,14 @@ def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
                 "Option_Type": sub["OptnTp"].astype(str).str.strip(),
                 "Close": close_price,
                 "Chg%": chg_pct.round(4),
-                "Volume": pd.to_numeric(sub["TtlTradgVol"], errors="coerce").fillna(0),
+                "Volume": vol,
                 "OI": pd.to_numeric(sub["OpnIntrst"], errors="coerce").fillna(0),
                 "OI_Chg": pd.to_numeric(sub["ChngInOpnIntrst"], errors="coerce").fillna(0),
                 "Spot": pd.to_numeric(sub["UndrlygPric"], errors="coerce").fillna(0.0),
+                "Cr": np.round(cr_val, 2),
             })
 
             mapped = mapped.dropna(subset=["Strike"])
-            mapped["Cr"] = (mapped["Close"] * mapped["Volume"]) / 1e7
             mapped["Activity"] = mapped.apply(
                 lambda r: classify_activity(r["Chg%"], r["OI_Chg"]), axis=1
             )
@@ -121,22 +114,42 @@ def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
         return pd.DataFrame()
 
     combined = pd.concat(frames, ignore_index=True)
-    # Remove exact duplicate rows if the same file was uploaded twice
     combined = combined.drop_duplicates(
         subset=["Trade_Date", "Index", "Expiry", "Strike", "Option_Type"]
     )
     return combined
 
 
-def analyze_index_action_plan(df: pd.DataFrame, index_name: str, selected_expiry: str) -> dict:
-    """Combines Activity, Top-10 Turnover, and OI Drill-Down for the selected index & expiry."""
-    sub = df[(df["Index"] == index_name) & (df["Expiry"] == selected_expiry)].copy()
-    if sub.empty:
-        return {}
-
+def filter_strike_window(sub: pd.DataFrame, strike_window: str) -> tuple[pd.DataFrame, float, float]:
+    """Filters dataframe to ±N strikes around ATM if requested."""
     spot = float(sub["Spot"].iloc[0]) if sub["Spot"].iloc[0] > 0 else float(sub["Strike"].median())
     strikes = sorted(sub["Strike"].unique())
     atm_strike = float(min(strikes, key=lambda x: abs(x - spot)))
+
+    if strike_window == "All Strikes" or not strikes:
+        return sub, spot, atm_strike
+
+    n_strikes = int(strike_window.replace("±", "").split()[0])
+    atm_idx = strikes.index(atm_strike)
+    low_idx = max(0, atm_idx - n_strikes)
+    high_idx = min(len(strikes) - 1, atm_idx + n_strikes)
+    allowed_strikes = set(strikes[low_idx : high_idx + 1])
+
+    filtered = sub[sub["Strike"].isin(allowed_strikes)].copy()
+    return filtered, spot, atm_strike
+
+
+def analyze_index_action_plan(
+    df: pd.DataFrame, index_name: str, selected_expiry: str, strike_window: str
+) -> dict:
+    """Combines Activity, Top-10 Turnover, and OI Drill-Down for the selected index, expiry & strike window."""
+    raw_sub = df[(df["Index"] == index_name) & (df["Expiry"] == selected_expiry)].copy()
+    if raw_sub.empty:
+        return {}
+
+    sub, spot, atm_strike = filter_strike_window(raw_sub, strike_window)
+    strikes = sorted(sub["Strike"].unique())
+    strike_step = float(np.median(np.diff(strikes))) if len(strikes) > 1 else 50.0
 
     atm_ce_rows = sub[(sub["Strike"] == atm_strike) & (sub["Option_Type"] == "CE")]
     atm_pe_rows = sub[(sub["Strike"] == atm_strike) & (sub["Option_Type"] == "PE")]
@@ -148,14 +161,13 @@ def analyze_index_action_plan(df: pd.DataFrame, index_name: str, selected_expiry
     atm_ce_oi = float(atm_ce_rows["OI"].iloc[0]) if not atm_ce_rows.empty else 0.0
     atm_pe_oi = float(atm_pe_rows["OI"].iloc[0]) if not atm_pe_rows.empty else 0.0
 
-    # Straddle & Writer Breakeven Levels
     straddle_prem = atm_ce_close + atm_pe_close
     naked_ce_be = atm_strike + atm_ce_close
     naked_pe_be = atm_strike - atm_pe_close
     upper_straddle_trap = atm_strike + straddle_prem
     lower_straddle_trap = atm_strike - straddle_prem
 
-    # Top-10 Turnover & Hidden ITM Writing Clues
+    # Top-10 Turnover & True Deep ITM Writing Clues (at least 1 strike step ITM)
     top10_turn = sub.sort_values(by="Cr", ascending=False).head(10)
     top_turn_row = top10_turn.iloc[0]
     top_turn_label = f"{int(top_turn_row['Strike'])} {top_turn_row['Option_Type']}"
@@ -164,12 +176,12 @@ def analyze_index_action_plan(df: pd.DataFrame, index_name: str, selected_expiry
 
     itm_ce_writing = top10_turn[
         (top10_turn["Option_Type"] == "CE")
-        & (top10_turn["Strike"] < spot)
+        & (top10_turn["Strike"] <= spot - strike_step)
         & (top10_turn["Activity"] == "Option Writing")
     ]
     itm_pe_writing = top10_turn[
         (top10_turn["Option_Type"] == "PE")
-        & (top10_turn["Strike"] > spot)
+        & (top10_turn["Strike"] >= spot + strike_step)
         & (top10_turn["Activity"] == "Option Writing")
     ]
 
@@ -271,14 +283,76 @@ def analyze_index_action_plan(df: pd.DataFrame, index_name: str, selected_expiry
         "net_pe_oi_chg": net_pe_oi_chg,
         "top_turn_label": top_turn_label,
         "top_turn_cr": top_turn_cr,
-        "itm_ce_strikes": itm_ce_writing["Strike"].tolist(),
-        "itm_pe_strikes": itm_pe_writing["Strike"].tolist(),
+        "itm_ce_strikes": sorted([int(s) for s in itm_ce_writing["Strike"].tolist()]),
+        "itm_pe_strikes": sorted([int(s) for s in itm_pe_writing["Strike"].tolist()]),
         "regime": regime,
         "primary_bias": primary_bias,
         "cheat_sheet_df": cheat_sheet_df,
         "ultimate_ce_wall": ultimate_ce_wall,
         "ultimate_pe_wall": ultimate_pe_wall,
+        "filtered_sub": sub,
     }
+
+
+def render_multiday_comparison(
+    df: pd.DataFrame, index_name: str, selected_expiry: str, curr_date: str, prev_date: str, strike_window: str
+):
+    """Renders strike-by-strike EOD OI & Price shift between two selected trade dates."""
+    curr_raw = df[(df["Trade_Date"] == curr_date) & (df["Index"] == index_name) & (df["Expiry"] == selected_expiry)].copy()
+    prev_raw = df[(df["Trade_Date"] == prev_date) & (df["Index"] == index_name) & (df["Expiry"] == selected_expiry)].copy()
+
+    if curr_raw.empty or prev_raw.empty:
+        st.info(f"Contract expiry `{selected_expiry}` is not present on both `{prev_date}` and `{curr_date}`.")
+        return
+
+    curr_sub, curr_spot, atm_strike = filter_strike_window(curr_raw, strike_window)
+    prev_sub = prev_raw[prev_raw["Strike"].isin(curr_sub["Strike"].unique())].copy()
+
+    prev_spot = float(prev_raw["Spot"].iloc[0]) if prev_raw["Spot"].iloc[0] > 0 else curr_spot
+    spot_diff = curr_spot - prev_spot
+
+    st.markdown(
+        f"**Spot Shift (`{prev_date}` → `{curr_date}`):** `{prev_spot:,.2f}` → **`{curr_spot:,.2f}`** (`{spot_diff:+,.2f} pts`)"
+    )
+
+    merged = pd.merge(
+        prev_sub[["Strike", "Option_Type", "Close", "OI"]],
+        curr_sub[["Strike", "Option_Type", "Close", "OI", "Activity"]],
+        on=["Strike", "Option_Type"],
+        suffixes=("_Prev", "_Curr"),
+    )
+
+    if merged.empty:
+        st.info("No overlapping strikes found between the two dates.")
+        return
+
+    merged["Price_Diff"] = (merged["Close_Curr"] - merged["Close_Prev"]).round(2)
+    merged["OI_Shift_Lakh"] = ((merged["OI_Curr"] - merged["OI_Prev"]) / 1e5).round(2)
+    merged["Prev_OI_Lakh"] = (merged["OI_Prev"] / 1e5).round(2)
+    merged["Curr_OI_Lakh"] = (merged["OI_Curr"] / 1e5).round(2)
+
+    # Show top 12 strikes by absolute OI shift across the two dates
+    merged["Abs_Shift"] = merged["OI_Shift_Lakh"].abs()
+    top_shifts = (
+        merged.sort_values(by="Abs_Shift", ascending=False)
+        .head(12)
+        .sort_values(by=["Strike", "Option_Type"], ascending=[False, True])
+    )
+
+    display_df = top_shifts[[
+        "Strike", "Option_Type", "Close_Prev", "Close_Curr", "Price_Diff",
+        "Prev_OI_Lakh", "Curr_OI_Lakh", "OI_Shift_Lakh", "Activity"
+    ]].rename(columns={
+        "Option_Type": "Type",
+        "Close_Prev": f"Close ({prev_date})",
+        "Close_Curr": f"Close ({curr_date})",
+        "Price_Diff": "Prem Chg",
+        "Prev_OI_Lakh": f"OI ({prev_date}) L",
+        "Curr_OI_Lakh": f"OI ({curr_date}) L",
+        "OI_Shift_Lakh": "Multi-Day OI Shift (L)",
+    })
+
+    st.dataframe(display_df, use_container_width=True, hide_index=True)
 
 
 def render_combined_action_plan(df: pd.DataFrame):
@@ -295,9 +369,8 @@ def render_combined_action_plan(df: pd.DataFrame):
 
     st.subheader("🧭 Unified Institutional Action Plan (Activity + Turnover + OI Walls)")
 
-    # Date selector (defaults to latest EOD date if multiple days are uploaded)
     trade_dates = sorted(df["Trade_Date"].unique(), reverse=True)
-    col_dt, col_exp = st.columns(2)
+    col_dt, col_exp, col_win = st.columns(3)
     with col_dt:
         selected_date = st.selectbox("Select EOD Trade Date:", options=trade_dates, index=0)
 
@@ -320,7 +393,14 @@ def render_combined_action_plan(df: pd.DataFrame):
     with col_exp:
         selected_expiry = st.selectbox("Select Expiry Date:", options=expiries, index=0)
 
-    plan = analyze_index_action_plan(df_date, selected_idx, selected_expiry)
+    with col_win:
+        strike_window = st.selectbox(
+            "Strike Range Filter (Around ATM):",
+            options=["All Strikes", "±5 Strikes", "±10 Strikes", "±15 Strikes"],
+            index=0,
+        )
+
+    plan = analyze_index_action_plan(df_date, selected_idx, selected_expiry, strike_window)
     if not plan:
         st.info(f"No option chain rows available for {selected_idx}.")
         return
@@ -329,7 +409,7 @@ def render_combined_action_plan(df: pd.DataFrame):
     c1.metric(
         label=f"{plan['index']} Spot (Exp: {plan['expiry']})",
         value=f"{plan['spot']:,.2f}",
-        delta=f"Max Pain: {int(plan['max_pain'])}",
+        delta=f"Max Pain: {int(plan['max_pain'])} ({strike_window})",
     )
     c2.metric(
         label=f"ATM {int(plan['atm_strike'])} Straddle",
@@ -390,25 +470,39 @@ def render_combined_action_plan(df: pd.DataFrame):
     with st.expander("🔍 View Hidden Institutional Clues (Turnover & Net OI Flow)", expanded=True):
         clue_lines = [
             f"- **Highest Rupee Turnover Strike:** `{plan['top_turn_label']}` with **₹{plan['top_turn_cr']:,.2f} Cr** turnover.",
-            f"- **Net Intraday OI Shift:** Net PE OI Change = **`{plan['net_pe_oi_chg']:+,.0f}`** vs. Net CE OI Change = **`{plan['net_ce_oi_chg']:+,.0f}`**.",
+            f"- **Net Intraday OI Shift ({strike_window}):** Net PE OI Change = **`{plan['net_pe_oi_chg']:+,.0f}`** vs. Net CE OI Change = **`{plan['net_ce_oi_chg']:+,.0f}`**.",
         ]
         if plan["itm_ce_strikes"]:
             clue_lines.append(
-                f"- ⚠️ **Deep ITM Call Writing Detected** at `{[int(s) for s in plan['itm_ce_strikes']]}`: "
+                f"- ⚠️ **Deep ITM Call Writing Detected** at `{plan['itm_ce_strikes']}`: "
                 "Institutions sold Calls in-the-money, signaling upside is heavily capped and favoring PE breakdowns."
             )
         if plan["itm_pe_strikes"]:
             clue_lines.append(
-                f"- 🚀 **Deep ITM Put Writing Detected** at `{[int(s) for s in plan['itm_pe_strikes']]}`: "
+                f"- 🚀 **Deep ITM Put Writing Detected** at `{plan['itm_pe_strikes']}`: "
                 "Institutions sold Puts in-the-money, signaling aggressive downside defense and favoring CE breakouts."
             )
         if not plan["itm_ce_strikes"] and not plan["itm_pe_strikes"]:
             clue_lines.append(
-                "- **Balanced OTM/ATM Writing:** No aggressive ITM option writing detected in Top-10 turnover strikes."
+                "- **Balanced OTM/ATM Writing:** No aggressive deep ITM option writing detected in Top-10 turnover strikes."
             )
         st.markdown("\n".join(clue_lines))
 
-    st.markdown(f"#### 📋 Master Cheat-Sheet of Important {plan['index']} Levels")
+    # Multi-Day EOD Comparison Expander (Enabled whenever 2+ dates are uploaded)
+    other_dates = [d for d in trade_dates if d != selected_date]
+    if other_dates:
+        with st.expander("📊 Multi-Day EOD OI & Premium Shift Comparison", expanded=True):
+            prev_date = st.selectbox(
+                f"Compare `{selected_date}` Against Baseline EOD Date:",
+                options=other_dates,
+                index=0,
+                key="multiday_baseline_date",
+            )
+            render_multiday_comparison(
+                df, selected_idx, selected_expiry, selected_date, prev_date, strike_window
+            )
+
+    st.markdown(f"#### 📋 Master Cheat-Sheet of Important {plan['index']} Levels ({strike_window})")
     st.dataframe(
         plan["cheat_sheet_df"],
         use_container_width=True,
@@ -416,9 +510,6 @@ def render_combined_action_plan(df: pd.DataFrame):
     )
 
 
-# =====================================================================
-# STANDALONE RUNNER (Two-Column BSE & NSE .csv / .zip Uploaders)
-# =====================================================================
 if __name__ == "__main__":
     st.set_page_config(page_title="Institutional Option Action Plan", layout="wide")
     st.title("📊 Institutional Option Buying Action Plan")
