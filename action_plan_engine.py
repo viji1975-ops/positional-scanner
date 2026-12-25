@@ -1,12 +1,141 @@
 import io
 import zipfile
+from datetime import datetime
 import streamlit as st
 import pandas as pd
 import numpy as np
 
+try:
+    from fyers_apiv3 import fyersModel
+    FYERS_AVAILABLE = True
+except ImportError:
+    FYERS_AVAILABLE = False
 
+
+# =====================================================================
+# FYERS SYMBOL & EXPIRY HELPERS
+# =====================================================================
+FYERS_SPOT_MAP = {
+    "NIFTY": "NSE:NIFTY50-INDEX",
+    "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
+    "FINNIFTY": "NSE:FINNIFTY-INDEX",
+    "MIDCPNIFTY": "NSE:MIDCPNIFTY-INDEX",
+    "NIFTYNXT50": "NSE:NIFTYNXT50-INDEX",
+    "SENSEX": "BSE:SENSEX-INDEX",
+    "BANKEX": "BSE:BANKEX-INDEX",
+    "SENSEX50": "BSE:SENSEX50-INDEX",
+}
+
+MONTH_CODE_MAP = {
+    1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6",
+    7: "7", 8: "8", 9: "9", 10: "O", 11: "N", 12: "D",
+}
+
+
+def build_fyers_option_symbol(index_name: str, expiry_str: str, strike: float, opt_type: str) -> str:
+    """Builds standard Fyers v3 weekly/monthly option symbol from Bhavcopy fields."""
+    exchange = "BSE" if index_name in ["SENSEX", "BANKEX", "SENSEX50"] else "NSE"
+    dt = datetime.strptime(expiry_str.strip(), "%Y-%m-%d")
+    yy = dt.strftime("%y")
+    mmm = dt.strftime("%b").upper()
+    m_code = MONTH_CODE_MAP[dt.month]
+    dd = dt.strftime("%d")
+    strike_int = int(strike)
+
+    # Monthly indices (BANKNIFTY, FINNIFTY, MIDCPNIFTY, BANKEX) use YYMMM format
+    if index_name in ["BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "BANKEX"]:
+        return f"{exchange}:{index_name}{yy}{mmm}{strike_int}{opt_type}"
+    # Weekly indices (NIFTY, SENSEX) use YYMDD format (falls back to YYMMM on monthly expiry)
+    return f"{exchange}:{index_name}{yy}{m_code}{dd}{strike_int}{opt_type}"
+
+
+def fetch_fyers_live_status(
+    client_id: str,
+    access_token: str,
+    index_name: str,
+    expiry_str: str,
+    atm_strike: float,
+    eod_ce_close: float,
+    eod_pe_close: float,
+    eod_ce_oi: float,
+    eod_pe_oi: float,
+) -> dict:
+    """Fetches live Spot, ATM CE, and ATM PE quotes & OI from Fyers API v3."""
+    if not FYERS_AVAILABLE or not client_id or not access_token:
+        return {"error": "Fyers SDK not installed or credentials missing."}
+
+    spot_sym = FYERS_SPOT_MAP.get(index_name)
+    if not spot_sym:
+        return {"error": f"Spot symbol mapping not configured for {index_name}."}
+
+    ce_sym = build_fyers_option_symbol(index_name, expiry_str, atm_strike, "CE")
+    pe_sym = build_fyers_option_symbol(index_name, expiry_str, atm_strike, "PE")
+
+    try:
+        fyers = fyersModel.FyersModel(
+            client_id=client_id.strip(),
+            token=access_token.strip(),
+            is_async=False,
+            log_path="",
+        )
+        resp = fyers.quotes(data={"symbols": f"{spot_sym},{ce_sym},{pe_sym}"})
+        if resp.get("s") != "ok":
+            return {"error": f"Fyers API Error: {resp.get('message', resp)}"}
+
+        parsed = {}
+        for item in resp.get("d", []):
+            sym = item.get("n", "")
+            v = item.get("v", {})
+            parsed[sym] = {
+                "ltp": float(v.get("lp", 0.0)),
+                "oi": float(v.get("oi", 0.0)),
+                "vol": float(v.get("volume", 0.0)),
+            }
+
+        # Fallback to monthly symbol format if weekly symbol returned 0 LTP
+        if parsed.get(ce_sym, {}).get("ltp", 0.0) == 0.0:
+            dt = datetime.strptime(expiry_str.strip(), "%Y-%m-%d")
+            exch = "BSE" if index_name in ["SENSEX", "BANKEX", "SENSEX50"] else "NSE"
+            alt_ce = f"{exch}:{index_name}{dt.strftime('%y')}{dt.strftime('%b').upper()}{int(atm_strike)}CE"
+            alt_pe = f"{exch}:{index_name}{dt.strftime('%y')}{dt.strftime('%b').upper()}{int(atm_strike)}PE"
+            resp2 = fyers.quotes(data={"symbols": f"{alt_ce},{alt_pe}"})
+            for item in resp2.get("d", []):
+                sym = item.get("n", "")
+                v = item.get("v", {})
+                if sym == alt_ce:
+                    parsed[ce_sym] = {"ltp": float(v.get("lp", 0.0)), "oi": float(v.get("oi", 0.0))}
+                elif sym == alt_pe:
+                    parsed[pe_sym] = {"ltp": float(v.get("lp", 0.0)), "oi": float(v.get("oi", 0.0))}
+
+        live_spot = parsed.get(spot_sym, {}).get("ltp", 0.0)
+        live_ce_ltp = parsed.get(ce_sym, {}).get("ltp", 0.0)
+        live_pe_ltp = parsed.get(pe_sym, {}).get("ltp", 0.0)
+        live_ce_oi = parsed.get(ce_sym, {}).get("oi", eod_ce_oi)
+        live_pe_oi = parsed.get(pe_sym, {}).get("oi", eod_pe_oi)
+
+        return {
+            "spot_sym": spot_sym,
+            "ce_sym": ce_sym,
+            "pe_sym": pe_sym,
+            "live_spot": live_spot,
+            "live_ce_ltp": live_ce_ltp,
+            "live_pe_ltp": live_pe_ltp,
+            "live_ce_oi": live_ce_oi,
+            "live_pe_oi": live_pe_oi,
+            "ce_oi_diff": live_ce_oi - eod_ce_oi,
+            "pe_oi_diff": live_pe_oi - eod_pe_oi,
+            "ce_ltp_diff": live_ce_ltp - eod_ce_close,
+            "pe_ltp_diff": live_pe_ltp - eod_pe_close,
+            "timestamp": datetime.now().strftime("%H:%M:%S"),
+        }
+    except Exception as e:
+        return {"error": str(e)}
+
+
+# =====================================================================
+# CORE EOD ANALYTICS ENGINE
+# =====================================================================
 def classify_activity(chg_pct: float, oi_chg: float) -> str:
-    """Classifies institutional option activity into the 4 standard terms."""
     if chg_pct > 0 and oi_chg > 0:
         return "Option Buying"
     elif chg_pct <= 0 and oi_chg > 0:
@@ -18,7 +147,6 @@ def classify_activity(chg_pct: float, oi_chg: float) -> str:
 
 
 def compute_max_pain(df_exp: pd.DataFrame) -> float:
-    """Calculates the exact Max Pain strike safely even with duplicate rows."""
     strikes = sorted(df_exp["Strike"].dropna().unique())
     if not strikes:
         return 0.0
@@ -41,7 +169,6 @@ def compute_max_pain(df_exp: pd.DataFrame) -> float:
 
 
 def read_csv_or_zip(uploaded_file) -> list[pd.DataFrame]:
-    """Reads a single .csv or .zip file (extracting all CSVs inside) into DataFrames."""
     dfs = []
     name = uploaded_file.name.lower()
 
@@ -58,7 +185,6 @@ def read_csv_or_zip(uploaded_file) -> list[pd.DataFrame]:
 
 
 def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
-    """Parses NSE and BSE UDiFF F&O Bhavcopy (.csv or .zip) into unified format."""
     frames = []
 
     for up_file in uploaded_files:
@@ -120,7 +246,6 @@ def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
 
 
 def filter_strike_window(sub: pd.DataFrame, strike_window: str) -> tuple[pd.DataFrame, float, float]:
-    """Filters dataframe to ±N strikes around ATM if requested."""
     spot = float(sub["Spot"].iloc[0]) if sub["Spot"].iloc[0] > 0 else float(sub["Strike"].median())
     strikes = sorted(sub["Strike"].unique())
     atm_strike = float(min(strikes, key=lambda x: abs(x - spot)))
@@ -141,7 +266,6 @@ def filter_strike_window(sub: pd.DataFrame, strike_window: str) -> tuple[pd.Data
 def analyze_index_action_plan(
     df: pd.DataFrame, index_name: str, selected_expiry: str, strike_window: str
 ) -> dict:
-    """Combines Activity, Top-10 Turnover, and OI Drill-Down for the selected index, expiry & strike window."""
     raw_sub = df[(df["Index"] == index_name) & (df["Expiry"] == selected_expiry)].copy()
     if raw_sub.empty:
         return {}
@@ -290,8 +414,103 @@ def analyze_index_action_plan(
     }
 
 
+def render_live_fyers_validator(plan: dict, client_id: str, access_token: str):
+    """Compares live Fyers market feed against EOD levels and outputs real-time action adjustment."""
+    st.markdown("#### ⚡ Live Market vs. EOD Plan Validator (Fyers API v3)")
+
+    if not client_id or not access_token:
+        st.info(
+            "Enter your **Fyers App ID** and **Access Token** in the left sidebar to validate "
+            "whether today's live market is confirming or invalidating these EOD levels."
+        )
+        return
+
+    col_btn, col_info = st.columns([1, 3])
+    with col_btn:
+        refresh_live = st.button("🔄 Fetch Live Fyers Quotes", type="primary", use_container_width=True)
+    with col_info:
+        st.caption(
+            f"Monitors Live Spot + ATM `{int(plan['atm_strike'])} CE` (EOD: ₹{plan['atm_ce_close']:.2f}) & "
+            f"`{int(plan['atm_strike'])} PE` (EOD: ₹{plan['atm_pe_close']:.2f}) against EOD Breakevens."
+        )
+
+    if refresh_live or f"live_cache_{plan['index']}" in st.session_state:
+        if refresh_live:
+            live = fetch_fyers_live_status(
+                client_id=client_id,
+                access_token=access_token,
+                index_name=plan["index"],
+                expiry_str=plan["expiry"],
+                atm_strike=plan["atm_strike"],
+                eod_ce_close=plan["atm_ce_close"],
+                eod_pe_close=plan["atm_pe_close"],
+                eod_ce_oi=plan["atm_ce_oi"],
+                eod_pe_oi=plan["atm_pe_oi"],
+            )
+            st.session_state[f"live_cache_{plan['index']}"] = live
+        else:
+            live = st.session_state[f"live_cache_{plan['index']}"]
+
+        if "error" in live:
+            st.error(live["error"])
+            return
+
+        l_spot = live["live_spot"]
+        l_ce = live["live_ce_ltp"]
+        l_pe = live["live_pe_ltp"]
+        ce_oi_diff = live["ce_oi_diff"]
+        pe_oi_diff = live["pe_oi_diff"]
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric(
+            f"Live {plan['index']} Spot ({live['timestamp']})",
+            f"{l_spot:,.2f}",
+            f"{l_spot - plan['spot']:+,.2f} vs EOD",
+        )
+        m2.metric(
+            f"Live {int(plan['atm_strike'])} CE",
+            f"₹{l_ce:,.2f}",
+            f"{live['ce_ltp_diff']:+.2f} | OI: {ce_oi_diff/1e5:+.2f}L",
+        )
+        m3.metric(
+            f"Live {int(plan['atm_strike'])} PE",
+            f"₹{l_pe:,.2f}",
+            f"{live['pe_ltp_diff']:+.2f} | OI: {pe_oi_diff/1e5:+.2f}L",
+        )
+
+        # Live Action Decision Engine (Confirms or Overrides EOD Plan)
+        if l_spot > plan["naked_ce_be"]:
+            if l_ce > plan["atm_ce_close"] and ce_oi_diff < 0:
+                verdict = "🟢 ACTION: BUY CE NOW (EOD Call Writers Trapped — Short Covering!)"
+                detail = f"Spot ({l_spot:,.2f}) broke above EOD CE Breakeven ({plan['naked_ce_be']:,.2f}) AND Call OI dropped ({ce_oi_diff/1e5:+.2f}L). Even if EOD favored PE, FLIP TO CE."
+                m4.metric("Live Verdict", "BUY CE", "Squeeze Active")
+                st.success(f"**{verdict}**\n\n{detail}")
+            else:
+                verdict = "⚠️ CAUTION: SPOT ABOVE CE BREAKEVEN, WAITING FOR OI UNWINDING"
+                detail = f"Spot ({l_spot:,.2f}) crossed {plan['naked_ce_be']:,.2f}, but Call OI has not dropped yet ({ce_oi_diff/1e5:+.2f}L). Wait for CE OI to turn negative before buying CE."
+                m4.metric("Live Verdict", "WAIT CE", "OI Not Dropping")
+                st.warning(f"**{verdict}**\n\n{detail}")
+
+        elif l_spot < plan["naked_pe_be"]:
+            if l_pe > plan["atm_pe_close"] and pe_oi_diff < 0:
+                verdict = "🔴 ACTION: BUY PE NOW (EOD Put Writers Trapped — Breakdown Confirmed!)"
+                detail = f"Spot ({l_spot:,.2f}) broke below EOD PE Breakeven ({plan['naked_pe_be']:,.2f}) AND Put OI dropped ({pe_oi_diff/1e5:+.2f}L). Even if EOD favored CE, FLIP TO PE."
+                m4.metric("Live Verdict", "BUY PE", "Breakdown Active")
+                st.error(f"**{verdict}**\n\n{detail}")
+            else:
+                verdict = "⚠️ CAUTION: SPOT BELOW PE BREAKEVEN, WAITING FOR PUT UNWINDING"
+                detail = f"Spot ({l_spot:,.2f}) broke {plan['naked_pe_be']:,.2f}, but Put OI has not dropped yet ({pe_oi_diff/1e5:+.2f}L). Wait for PE OI to turn negative before buying PE."
+                m4.metric("Live Verdict", "WAIT PE", "OI Not Dropping")
+                st.warning(f"**{verdict}**\n\n{detail}")
+
+        else:
+            verdict = "⛔ ACTION: STAY OUT (INSIDE EOD NO-TRADE CHOP ZONE)"
+            detail = f"Live Spot ({l_spot:,.2f}) is still trapped between {plan['naked_pe_be']:,.2f} and {plan['naked_ce_be']:,.2f}. Option writers are winning theta decay—do not buy CE or PE yet."
+            m4.metric("Live Verdict", "NO TRADE", "Inside Chop Zone")
+            st.info(f"**{verdict}**\n\n{detail}")
+
+
 def render_oi_charts(sub_df: pd.DataFrame, atm_strike: float, index_name: str, strike_window: str):
-    """Renders side-by-side grouped Total OI and Change-in-OI bar charts using native Streamlit charts."""
     st.markdown(f"#### 📊 Visual OI & Intraday OI Shift ({index_name} — {strike_window})")
 
     chart_df = sub_df.copy()
@@ -344,7 +563,6 @@ def render_oi_charts(sub_df: pd.DataFrame, atm_strike: float, index_name: str, s
 def render_multiday_comparison(
     df: pd.DataFrame, index_name: str, selected_expiry: str, curr_date: str, prev_date: str, strike_window: str
 ):
-    """Renders strike-by-strike EOD OI & Price shift between two selected trade dates."""
     curr_raw = df[(df["Trade_Date"] == curr_date) & (df["Index"] == index_name) & (df["Expiry"] == selected_expiry)].copy()
     prev_raw = df[(df["Trade_Date"] == prev_date) & (df["Index"] == index_name) & (df["Expiry"] == selected_expiry)].copy()
 
@@ -401,11 +619,10 @@ def render_multiday_comparison(
     st.dataframe(display_df, use_container_width=True, hide_index=True)
 
 
-def render_combined_action_plan(df: pd.DataFrame):
-    """Renders the Toggleable Complete Option Buying Action Plan in Streamlit."""
+def render_combined_action_plan(df: pd.DataFrame, client_id: str = "", access_token: str = ""):
     st.markdown("---")
     show_plan = st.toggle(
-        "🎯 Toggle Complete Option Buying Action Plan (CE/PE Levels, Traps & Unified Rules)",
+        "🎯 Toggle Complete Option Buying Action Plan (CE/PE Levels, Traps & Live Validator)",
         value=True,
         key="toggle_master_action_plan",
     )
@@ -451,9 +668,13 @@ def render_combined_action_plan(df: pd.DataFrame):
         st.info(f"No option chain rows available for {selected_idx}.")
         return
 
+    # Live Market Validator Block (Confirms or Flips EOD Bias)
+    render_live_fyers_validator(plan, client_id, access_token)
+    st.markdown("---")
+
     c1, c2, c3, c4 = st.columns(4)
     c1.metric(
-        label=f"{plan['index']} Spot (Exp: {plan['expiry']})",
+        label=f"{plan['index']} EOD Spot (Exp: {plan['expiry']})",
         value=f"{plan['spot']:,.2f}",
         delta=f"Max Pain: {int(plan['max_pain'])} ({strike_window})",
     )
@@ -474,12 +695,12 @@ def render_combined_action_plan(df: pd.DataFrame):
     )
 
     if "ILLIQUID" in plan["regime"]:
-        st.error(f"**Regime:** {plan['regime']} — **{plan['primary_bias']}**")
+        st.error(f"**EOD Regime:** {plan['regime']} — **{plan['primary_bias']}**")
         return
     elif "TRAP" in plan["regime"]:
-        st.warning(f"**Regime:** {plan['regime']} | **Edge:** {plan['primary_bias']}")
+        st.warning(f"**EOD Regime:** {plan['regime']} | **EOD Edge:** {plan['primary_bias']}")
     else:
-        st.success(f"**Regime:** {plan['regime']} | **Edge:** {plan['primary_bias']}")
+        st.success(f"**EOD Regime:** {plan['regime']} | **EOD Edge:** {plan['primary_bias']}")
 
     col_chop, col_ce, col_pe = st.columns(3)
 
@@ -570,7 +791,14 @@ def render_combined_action_plan(df: pd.DataFrame):
 
 if __name__ == "__main__":
     st.set_page_config(page_title="Institutional Option Action Plan", layout="wide")
-    st.title("📊 Institutional Option Buying Action Plan")
+    st.title("📊 Institutional Option Buying Action Plan + Live Fyers Validator")
+
+    with st.sidebar:
+        st.header("🔑 Fyers API v3 Live Feed")
+        fyers_client_id = st.text_input("Fyers App ID (e.g., XXXXX-100)", value="")
+        fyers_access_token = st.text_input("Fyers Access Token", type="password", value="")
+        if not FYERS_AVAILABLE:
+            st.caption("⚠️ Add `fyers-apiv3` to `requirements.txt` to enable live quote fetching.")
 
     col_bse, col_nse = st.columns(2)
     with col_bse:
@@ -599,6 +827,6 @@ if __name__ == "__main__":
                 f"Loaded {len(df_combined):,} index option contracts across "
                 f"{df_combined['Index'].nunique()} indices ({df_combined['Trade_Date'].nunique()} trade date(s))."
             )
-            render_combined_action_plan(df_combined)
+            render_combined_action_plan(df_combined, fyers_client_id, fyers_access_token)
     else:
         st.info("👆 Upload your BSE and/or NSE Bhavcopy (.csv or .zip) files above to generate the Action Plan.")
