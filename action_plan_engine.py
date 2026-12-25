@@ -1073,4 +1073,223 @@ def render_deep_study_sheet(
                 "**Fetch Live Fyers Quotes** in Tab 1 to automatically log how these levels played out."
             )
             st.info(msg_latest)
+# =====================================================================
+# MAIN RENDERER (WITH SEPARATE TABS — EXISTING LAYOUT PRESERVED)
+# =====================================================================
+def render_combined_action_plan(df: pd.DataFrame, client_id: str = "", access_token: str = ""):
+    st.markdown("---")
+    show_plan = st.toggle(
+        "🎯 Toggle Complete Option Buying Action Plan (CE/PE Levels, Traps & Study Sheet)",
+        value=True,
+        key="toggle_master_action_plan",
+    )
+
+    if not show_plan:
+        return
+
+    st.subheader("🧭 Unified Institutional Action Plan (Activity + Turnover + OI Walls)")
+
+    trade_dates = sorted(df["Trade_Date"].unique(), reverse=True)
+    col_dt, col_exp, col_win = st.columns(3)
+    with col_dt:
+        selected_date = st.selectbox("Select EOD Trade Date:", options=trade_dates, index=0)
+
+    df_date = df[df["Trade_Date"] == selected_date].copy()
+
+    priority_indices = ["NIFTY", "BANKNIFTY", "SENSEX"]
+    available_indices = list(df_date["Index"].unique())
+    ordered_indices = [i for i in priority_indices if i in available_indices] + [
+        i for i in sorted(available_indices) if i not in priority_indices
+    ]
+
+    selected_idx = st.radio(
+        "Select Index to View Complete Action Plan:",
+        options=ordered_indices,
+        horizontal=True,
+        key="action_plan_index_selector",
+    )
+
+    expiries = sorted(df_date[df_date["Index"] == selected_idx]["Expiry"].unique())
+    with col_exp:
+        selected_expiry = st.selectbox("Select Expiry Date:", options=expiries, index=0)
+
+    with col_win:
+        strike_window = st.selectbox(
+            "Strike Range Filter (Around ATM):",
+            options=["All Strikes", "±5 Strikes", "±10 Strikes", "±15 Strikes"],
+            index=2,
+        )
+
+    plan = analyze_index_action_plan(df_date, selected_idx, selected_expiry, strike_window)
+    if not plan:
+        st.info(f"No option chain rows available for {selected_idx}.")
+        return
+
+    tab_action, tab_study = st.tabs([
+        f"🎯 {selected_idx} Live & EOD Action Plan",
+        f"📚 {selected_idx} Deep Study Sheet (All 5 Modules)",
+    ])
+
+    with tab_action:
+        render_live_fyers_validator(plan, client_id, access_token)
+        st.markdown("---")
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric(
+            label=f"{plan['index']} EOD Spot (Exp: {plan['expiry']})",
+            value=f"{plan['spot']:,.2f}",
+            delta=f"Max Pain: {int(plan['max_pain'])} ({strike_window})",
+        )
+        c2.metric(
+            label=f"ATM {int(plan['atm_strike'])} Straddle",
+            value=f"{plan['straddle_prem']:.2f} pts",
+            delta=f"PCR: {plan['pcr']}",
+        )
+        c3.metric(
+            label="CE Breakout Trigger",
+            value=f"> {plan['naked_ce_be']:,.2f}",
+            delta=f"ATM CE: {plan['atm_ce_act']}",
+        )
+        c4.metric(
+            label="PE Breakdown Trigger",
+            value=f"< {plan['naked_pe_be']:,.2f}",
+            delta=f"ATM PE: {plan['atm_pe_act']}",
+        )
+
+        if "ILLIQUID" in plan["regime"]:
+            st.error(f"**EOD Regime:** {plan['regime']} — **{plan['primary_bias']}**")
+        else:
+            if "TRAP" in plan["regime"]:
+                st.warning(f"**EOD Regime:** {plan['regime']} | **EOD Edge:** {plan['primary_bias']}")
+            else:
+                st.success(f"**EOD Regime:** {plan['regime']} | **EOD Edge:** {plan['primary_bias']}")
+
+            col_chop, col_ce, col_pe = st.columns(3)
+
+            with col_chop:
+                st.markdown("#### ⛔ 1. No-Trade Chop Zone")
+                st.info(
+                    f"**Zone:** `{plan['naked_pe_be']:,.2f}` to `{plan['naked_ce_be']:,.2f}`\n\n"
+                    f"- Spot is pinned near **Max Pain (`{int(plan['max_pain'])}`)**.\n"
+                    f"- ATM `{int(plan['atm_strike'])} CE` (`{plan['atm_ce_close']:.2f}`) & "
+                    f"`PE` (`{plan['atm_pe_close']:.2f}`) decay rapidly inside this band.\n"
+                    f"- **Rule:** Do NOT buy options at 09:15 AM inside this corridor."
+                )
+
+            with col_ce:
+                st.markdown("#### 🟢 2. When to Buy CE (Upside)")
+                st.success(
+                    f"**Entry Trigger:** Spot sustains above **`{plan['naked_ce_be']:,.2f}`**\n\n"
+                    f"- **Confirmation:** `{int(plan['atm_strike'])} CE` breaks above **`{plan['atm_ce_close']:.2f}`** "
+                    f"and OI (`{plan['atm_ce_oi']/1e5:.2f}L`) drops (**Short Covering**).\n"
+                    f"- **Target 1:** `{plan['upper_straddle_trap']:,.2f}` (Full Straddle Trap)\n"
+                    f"- **Target 2:** `{plan['ultimate_ce_wall']:,.2f}` (Major Call Wall)"
+                )
+
+            with col_pe:
+                st.markdown("#### 🔴 3. When to Buy PE (Downside)")
+                st.error(
+                    f"**Entry Trigger:** Spot breaks below **`{plan['naked_pe_be']:,.2f}`**\n\n"
+                    f"- **Confirmation:** `{int(plan['atm_strike'])} PE` breaks above **`{plan['atm_pe_close']:.2f}`** "
+                    f"and OI (`{plan['atm_pe_oi']/1e5:.2f}L`) unwinds.\n"
+                    f"- **Target 1:** `{plan['lower_straddle_trap']:,.2f}` (Full Straddle Trap)\n"
+                    f"- **Target 2:** `{plan['ultimate_pe_wall']:,.2f}` (Major Put Floor)"
+                )
+
+            with st.expander("🔍 View Hidden Institutional Clues (Turnover & Net OI Flow)", expanded=True):
+                clue_lines = [
+                    f"- **Highest Rupee Turnover Strike:** `{plan['top_turn_label']}` with **₹{plan['top_turn_cr']:,.2f} Cr** turnover.",
+                    f"- **Net Intraday OI Shift ({strike_window}):** Net PE OI Change = **`{plan['net_pe_oi_chg']:+,.0f}`** vs. Net CE OI Change = **`{plan['net_ce_oi_chg']:+,.0f}`**.",
+                ]
+                if plan["itm_ce_strikes"]:
+                    clue_lines.append(
+                        f"- ⚠️ **Deep ITM Call Writing Detected** at `{plan['itm_ce_strikes']}`: "
+                        "Institutions sold Calls in-the-money, signaling upside is heavily capped and favoring PE breakdowns."
+                    )
+                if plan["itm_pe_strikes"]:
+                    clue_lines.append(
+                        f"- 🚀 **Deep ITM Put Writing Detected** at `{plan['itm_pe_strikes']}`: "
+                        "Institutions sold Puts in-the-money, signaling aggressive downside defense and favoring CE breakouts."
+                    )
+                if not plan["itm_ce_strikes"] and not plan["itm_pe_strikes"]:
+                    clue_lines.append(
+                        "- **Balanced OTM/ATM Writing:** No aggressive deep ITM option writing detected in Top-10 turnover strikes."
+                    )
+                st.markdown("\n".join(clue_lines))
+
+            render_oi_charts(plan["filtered_sub"], plan["atm_strike"], plan["index"], strike_window)
+
+            other_dates = [d for d in trade_dates if d != selected_date]
+            if other_dates:
+                with st.expander("📊 Multi-Day EOD OI & Premium Shift Comparison", expanded=True):
+                    prev_date = st.selectbox(
+                        f"Compare `{selected_date}` Against Baseline EOD Date:",
+                        options=other_dates,
+                        index=0,
+                        key="multiday_baseline_date",
+                    )
+                    render_multiday_comparison(
+                        df, selected_idx, selected_expiry, selected_date, prev_date, strike_window
+                    )
+
+            col_tbl_hdr, col_tbl_dl = st.columns([3, 1])
+            with col_tbl_hdr:
+                st.markdown(f"#### 📋 Master Cheat-Sheet of Important {plan['index']} Levels ({strike_window})")
+            with col_tbl_dl:
+                csv_data = plan["cheat_sheet_df"].to_csv(index=False).encode("utf-8")
+                st.download_button(
+                    label="📥 Download Cheat-Sheet CSV",
+                    data=csv_data,
+                    file_name=f"{plan['index']}_Action_Plan_{selected_date}.csv",
+                    mime="text/csv",
+                )
+
+            st.dataframe(
+                plan["cheat_sheet_df"],
+                use_container_width=True,
+                hide_index=True,
+            )
+
+    with tab_study:
+        render_deep_study_sheet(df, df_date, plan, selected_date, strike_window)
+
+# =====================================================================
+# STANDALONE RUNNER
+# =====================================================================
+if __name__ == "__main__":
+    st.set_page_config(page_title="Institutional Option Action Plan", layout="wide")
+    st.title("📊 Institutional Option Buying Action Plan + Live Fyers Validator")
+
+    fyers_client_id, fyers_access_token = render_fyers_sidebar()
+
+    col_bse, col_nse = st.columns(2)
+    with col_bse:
+        bse_files = st.file_uploader(
+            "1. Upload BSE Bhavcopy (.csv/.zip)",
+            type=["csv", "zip"],
+            accept_multiple_files=True,
+            key="bse_uploader",
+        )
+    with col_nse:
+        nse_files = st.file_uploader(
+            "2. Upload NSE Bhavcopy Equity & F&O (.csv/.zip)",
+            type=["csv", "zip"],
+            accept_multiple_files=True,
+            key="nse_uploader",
+        )
+
+    all_files = (bse_files or []) + (nse_files or [])
+
+    if all_files:
+        df_combined = parse_bhavcopy_files(all_files)
+        if df_combined.empty:
+            st.error("No Index Options (IDO) rows found. Please ensure F&O Bhavcopy files are included.")
+        else:
+            st.success(
+                f"Loaded {len(df_combined):,} index option contracts across "
+                f"{df_combined['Index'].nunique()} indices ({df_combined['Trade_Date'].nunique()} trade date(s))."
+            )
+            render_combined_action_plan(df_combined, fyers_client_id, fyers_access_token)
+    else:
+        st.info("👆 Upload your BSE and/or NSE Bhavcopy (.csv or .zip) files above to generate the Action Plan.")
 
