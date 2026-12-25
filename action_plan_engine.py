@@ -1426,7 +1426,8 @@ if __name__ == "__main__":
         )
 
     all_files = (bse_files or []) + (nse_files or [])
-        if all_files:
+
+    if all_files:
         df_combined = parse_bhavcopy_files(all_files)
         if df_combined.empty:
             st.error("No Index Options (IDO) or Stock Options (STO) rows found in uploaded files.")
@@ -1441,4 +1442,3 @@ if __name__ == "__main__":
             render_stock_options_action_plan(df_combined)
     else:
         st.info("👆 Upload your BSE and/or NSE Bhavcopy (.csv or .zip) files above to generate the Action Plan.")
-
