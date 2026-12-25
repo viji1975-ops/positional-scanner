@@ -34,6 +34,7 @@ MONTH_CODE_MAP = {
     7: "7", 8: "8", 9: "9", 10: "O", 11: "N", 12: "D",
 }
 
+
 def build_fyers_login_url(client_id: str, secret_key: str, redirect_uri: str) -> str:
     if not FYERS_AVAILABLE or not client_id or not redirect_uri:
         return ""
@@ -45,6 +46,7 @@ def build_fyers_login_url(client_id: str, secret_key: str, redirect_uri: str) ->
         grant_type="authorization_code",
     )
     return session.generate_authcode()
+
 
 def generate_fyers_access_token(
     client_id: str, secret_key: str, redirect_uri: str, redirected_input: str
@@ -82,6 +84,7 @@ def generate_fyers_access_token(
         return False, f"Token error: {resp.get('message', resp)}"
     except Exception as e:
         return False, f"Exception: {e}"
+
 
 def render_fyers_sidebar() -> tuple[str, str]:
     with st.sidebar:
@@ -152,6 +155,7 @@ def render_fyers_sidebar() -> tuple[str, str]:
 
         return client_id.strip(), active_token
 
+
 def build_fyers_option_symbol(index_name: str, expiry_str: str, strike: float, opt_type: str) -> str:
     exchange = "BSE" if index_name in ["SENSEX", "BANKEX", "SENSEX50"] else "NSE"
     dt = datetime.strptime(expiry_str.strip(), "%Y-%m-%d")
@@ -164,6 +168,7 @@ def build_fyers_option_symbol(index_name: str, expiry_str: str, strike: float, o
     if index_name in ["BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "BANKEX"]:
         return f"{exchange}:{index_name}{yy}{mmm}{strike_int}{opt_type}"
     return f"{exchange}:{index_name}{yy}{m_code}{dd}{strike_int}{opt_type}"
+
 
 def fetch_fyers_live_status(
     client_id: str,
@@ -259,7 +264,11 @@ def fetch_fyers_live_status(
                 exch_time_str = exch_dt_ist.strftime("%d-%b-%Y %I:%M:%S %p IST")
                 is_market_closed = (exch_dt_ist.date() < now_ist.date()) or no_live_volume
         else:
-            exch_time_str = fetch_time_ist if not (is_weekend or outside_market_hours or no_live_volume) else "Last Session EOD Close"
+            exch_time_str = (
+                fetch_time_ist
+                if not (is_weekend or outside_market_hours or no_live_volume)
+                else "Last Session EOD Close"
+            )
             is_market_closed = is_weekend or outside_market_hours or no_live_volume
 
         return {
@@ -282,6 +291,7 @@ def fetch_fyers_live_status(
     except Exception as e:
         return {"error": str(e)}
 
+
 # =====================================================================
 # CORE EOD ANALYTICS ENGINE
 # =====================================================================
@@ -294,6 +304,7 @@ def classify_activity(chg_pct: float, oi_chg: float) -> str:
         return "Short Covering"
     else:
         return "Long Unwinding"
+
 
 def compute_max_pain(df_exp: pd.DataFrame) -> float:
     strikes = sorted(df_exp["Strike"].dropna().unique())
@@ -316,6 +327,7 @@ def compute_max_pain(df_exp: pd.DataFrame) -> float:
 
     return float(max_pain_strike)
 
+
 def read_csv_or_zip(uploaded_file) -> list[pd.DataFrame]:
     dfs = []
     name = uploaded_file.name.lower()
@@ -330,6 +342,7 @@ def read_csv_or_zip(uploaded_file) -> list[pd.DataFrame]:
         dfs.append(pd.read_csv(uploaded_file, low_memory=False))
 
     return dfs
+
 
 def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
     frames = []
@@ -391,6 +404,7 @@ def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
     )
     return combined
 
+
 def filter_strike_window(sub: pd.DataFrame, strike_window: str) -> tuple[pd.DataFrame, float, float]:
     spot = float(sub["Spot"].iloc[0]) if sub["Spot"].iloc[0] > 0 else float(sub["Strike"].median())
     strikes = sorted(sub["Strike"].unique())
@@ -407,6 +421,7 @@ def filter_strike_window(sub: pd.DataFrame, strike_window: str) -> tuple[pd.Data
 
     filtered = sub[sub["Strike"].isin(allowed_strikes)].copy()
     return filtered, spot, atm_strike
+
 
 def analyze_index_action_plan(
     df: pd.DataFrame, index_name: str, selected_expiry: str, strike_window: str
@@ -561,7 +576,6 @@ def analyze_index_action_plan(
         "filtered_sub": sub,
         "raw_sub": raw_sub,
     }
-
 # =====================================================================
 # TAB 1 COMPONENTS: LIVE VALIDATOR, OI CHARTS & MULTI-DAY COMPARISON
 # =====================================================================
@@ -679,6 +693,7 @@ def render_live_fyers_validator(plan: dict, client_id: str, access_token: str):
             m4.metric("Verdict", "NO TRADE", "Inside Chop Zone")
             st.info(f"**{verdict}**\n\n{detail}")
 
+
 def render_oi_charts(sub_df: pd.DataFrame, atm_strike: float, index_name: str, strike_window: str):
     st.markdown(f"#### 📊 Visual OI & Intraday OI Shift ({index_name} — {strike_window})")
 
@@ -727,6 +742,7 @@ def render_oi_charts(sub_df: pd.DataFrame, atm_strike: float, index_name: str, s
             stack=False,
             height=320,
         )
+
 
 def render_multiday_comparison(
     df: pd.DataFrame, index_name: str, selected_expiry: str, curr_date: str, prev_date: str, strike_window: str
@@ -785,6 +801,7 @@ def render_multiday_comparison(
     })
 
     st.dataframe(display_df, use_container_width=True, hide_index=True)
+
 
 # =====================================================================
 # TAB 2: DEDICATED DEEP STUDY SHEET (ALL 5 INSTITUTIONAL MODULES)
@@ -1050,6 +1067,4 @@ def render_deep_study_sheet(
                 f"Spot moved from EOD `{spot:,.2f}` to **`{l_spot:,.2f}`** (`{move_pts:+,.2f} pts`) "
                 f"against EOD Breakevens (`{plan['naked_pe_be']:,.2f}` – `{plan['naked_ce_be']:,.2f}`)."
             )
-        else:
-            st.info(
-                f"`{selected_date}` is the latest EOD file loaded. Upload the next session's Bhavcopy or click
+        
