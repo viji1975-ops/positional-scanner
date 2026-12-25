@@ -292,7 +292,7 @@ def analyze_index_action_plan(
 
 
 def render_oi_charts(sub_df: pd.DataFrame, atm_strike: float, index_name: str, strike_window: str):
-    """Renders side-by-side Total OI and Change-in-OI bar charts around ATM."""
+    """Renders side-by-side Total OI and Change-in-OI bar charts using built-in Streamlit charts."""
     st.markdown(f"#### 📊 Visual OI & Intraday OI Shift ({index_name} — {strike_window})")
 
     chart_df = sub_df.copy()
@@ -303,41 +303,33 @@ def render_oi_charts(sub_df: pd.DataFrame, atm_strike: float, index_name: str, s
             allowed = set(strikes[max(0, idx - 10) : min(len(strikes), idx + 11)])
             chart_df = chart_df[chart_df["Strike"].isin(allowed)]
 
-    piv_oi = chart_df.pivot_table(index="Strike", columns="Option_Type", values="OI", aggfunc="sum").fillna(0) / 1e5
-    piv_chg = chart_df.pivot_table(index="Strike", columns="Option_Type", values="OI_Chg", aggfunc="sum").fillna(0) / 1e5
+    piv_oi = (
+        chart_df.pivot_table(index="Strike", columns="Option_Type", values="OI", aggfunc="sum")
+        .fillna(0)
+        / 1e5
+    )
+    piv_oi.index = piv_oi.index.astype(int).astype(str)
+    piv_oi = piv_oi.rename(columns={"CE": "Call OI (L)", "PE": "Put OI (L)"})
+
+    piv_chg = (
+        chart_df.pivot_table(index="Strike", columns="Option_Type", values="OI_Chg", aggfunc="sum")
+        .fillna(0)
+        / 1e5
+    )
+    piv_chg.index = piv_chg.index.astype(int).astype(str)
+    piv_chg = piv_chg.rename(columns={"CE": "Call OI Chg (L)", "PE": "Put OI Chg (L)"})
 
     col_c1, col_c2 = st.columns(2)
 
     with col_c1:
-        fig_oi = go.Figure()
-        if "CE" in piv_oi.columns:
-            fig_oi.add_trace(go.Bar(x=piv_oi.index.astype(int).astype(str), y=piv_oi["CE"], name="Call OI (L)", marker_color="#ef5350"))
-        if "PE" in piv_oi.columns:
-            fig_oi.add_trace(go.Bar(x=piv_oi.index.astype(int).astype(str), y=piv_oi["PE"], name="Put OI (L)", marker_color="#26a69a"))
-        fig_oi.update_layout(
-            title="Total Open Interest (in Lakhs)",
-            barmode="group",
-            height=340,
-            margin=dict(l=20, r=20, t=40, b=20),
-            legend=dict(orientation="h", y=1.12),
-        )
-        st.plotly_chart(fig_oi, use_container_width=True)
+        st.caption("**Total Open Interest (in Lakhs)**")
+        cols_oi = [c for c in ["Call OI (L)", "Put OI (L)"] if c in piv_oi.columns]
+        st.bar_chart(piv_oi[cols_oi], color=["#ef5350", "#26a69a"][: len(cols_oi)], height=320)
 
     with col_c2:
-        fig_chg = go.Figure()
-        if "CE" in piv_chg.columns:
-            fig_chg.add_trace(go.Bar(x=piv_chg.index.astype(int).astype(str), y=piv_chg["CE"], name="Call OI Chg (L)", marker_color="#ff7043"))
-        if "PE" in piv_chg.columns:
-            fig_chg.add_trace(go.Bar(x=piv_chg.index.astype(int).astype(str), y=piv_chg["PE"], name="Put OI Chg (L)", marker_color="#66bb6a"))
-        fig_chg.update_layout(
-            title="Intraday OI Change (in Lakhs)",
-            barmode="group",
-            height=340,
-            margin=dict(l=20, r=20, t=40, b=20),
-            legend=dict(orientation="h", y=1.12),
-        )
-        st.plotly_chart(fig_chg, use_container_width=True)
-
+        st.caption("**Intraday OI Change (in Lakhs)**")
+        cols_chg = [c for c in ["Call OI Chg (L)", "Put OI Chg (L)"] if c in piv_chg.columns]
+        st.bar_chart(piv_chg[cols_chg], color=["#ff7043", "#66bb6a"][: len(cols_chg)], height=320)
 
 def render_multiday_comparison(
     df: pd.DataFrame, index_name: str, selected_expiry: str, curr_date: str, prev_date: str, strike_window: str
