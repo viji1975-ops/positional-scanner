@@ -1,11 +1,13 @@
 import io
 import zipfile
 from urllib.parse import urlparse, parse_qs
-from zoneinfo import ZoneInfo
 from datetime import datetime
+from zoneinfo import ZoneInfo
 import streamlit as st
 import pandas as pd
 import numpy as np
+
+IST = ZoneInfo("Asia/Kolkata")
 
 try:
     from fyers_apiv3 import fyersModel
@@ -13,7 +15,6 @@ try:
 except ImportError:
     FYERS_AVAILABLE = False
 
-IST = ZoneInfo("Asia/Kolkata")
 
 # =====================================================================
 # FYERS AUTHENTICATION & SYMBOL HELPERS
@@ -60,7 +61,6 @@ def generate_fyers_access_token(
     if not raw_val:
         return False, "Please paste the full redirected URL first."
 
-    # Extract auth_code whether full URL or partial query string was pasted
     auth_code = ""
     if "auth_code=" in raw_val:
         parsed = urlparse(raw_val if "://" in raw_val else f"https://dummy.com?{raw_val.lstrip('?')}")
@@ -268,45 +268,6 @@ def fetch_fyers_live_status(
             "fetch_time_ist": fetch_time_ist,
             "exch_time_ist": exch_time_str,
             "is_market_closed": is_market_closed,
-        }
-    except Exception as e:
-        return {"error": str(e)}
-
-        # Fallback to monthly format if weekly format returns 0 LTP on monthly expiry
-        if parsed.get(ce_sym, {}).get("ltp", 0.0) == 0.0:
-            dt = datetime.strptime(expiry_str.strip(), "%Y-%m-%d")
-            exch = "BSE" if index_name in ["SENSEX", "BANKEX", "SENSEX50"] else "NSE"
-            alt_ce = f"{exch}:{index_name}{dt.strftime('%y')}{dt.strftime('%b').upper()}{int(atm_strike)}CE"
-            alt_pe = f"{exch}:{index_name}{dt.strftime('%y')}{dt.strftime('%b').upper()}{int(atm_strike)}PE"
-            resp2 = fyers.quotes(data={"symbols": f"{alt_ce},{alt_pe}"})
-            for item in resp2.get("d", []):
-                sym = item.get("n", "")
-                v = item.get("v", {})
-                if sym == alt_ce:
-                    parsed[ce_sym] = {"ltp": float(v.get("lp", 0.0)), "oi": float(v.get("oi", 0.0))}
-                elif sym == alt_pe:
-                    parsed[pe_sym] = {"ltp": float(v.get("lp", 0.0)), "oi": float(v.get("oi", 0.0))}
-
-        live_spot = parsed.get(spot_sym, {}).get("ltp", 0.0)
-        live_ce_ltp = parsed.get(ce_sym, {}).get("ltp", 0.0)
-        live_pe_ltp = parsed.get(pe_sym, {}).get("ltp", 0.0)
-        live_ce_oi = parsed.get(ce_sym, {}).get("oi", eod_ce_oi)
-        live_pe_oi = parsed.get(pe_sym, {}).get("oi", eod_pe_oi)
-
-        return {
-            "spot_sym": spot_sym,
-            "ce_sym": ce_sym,
-            "pe_sym": pe_sym,
-            "live_spot": live_spot,
-            "live_ce_ltp": live_ce_ltp,
-            "live_pe_ltp": live_pe_ltp,
-            "live_ce_oi": live_ce_oi,
-            "live_pe_oi": live_pe_oi,
-            "ce_oi_diff": live_ce_oi - eod_ce_oi,
-            "pe_oi_diff": live_pe_oi - eod_pe_oi,
-            "ce_ltp_diff": live_ce_ltp - eod_ce_close,
-            "pe_ltp_diff": live_pe_ltp - eod_pe_close,
-            "timestamp": datetime.now().strftime("%H:%M:%S"),
         }
     except Exception as e:
         return {"error": str(e)}
@@ -666,7 +627,6 @@ def render_live_fyers_validator(plan: dict, client_id: str, access_token: str):
             f"{live['pe_ltp_diff']:+.2f} | OI: {pe_oi_diff/1e5:+.2f}L",
         )
 
-        # Track first-occurrence timestamp per index & signal state
         state_key = f"signal_log_{plan['index']}"
         if l_spot > plan["naked_ce_be"]:
             if l_ce > plan["atm_ce_close"] and ce_oi_diff < 0:
@@ -708,6 +668,7 @@ def render_live_fyers_validator(plan: dict, client_id: str, access_token: str):
             detail = f"Spot ({l_spot:,.2f}) is inside {plan['naked_pe_be']:,.2f} – {plan['naked_ce_be']:,.2f}. Option writers are winning theta decay—do not buy CE or PE yet."
             m4.metric("Verdict", "NO TRADE", "Inside Chop Zone")
             st.info(f"**{verdict}**\n\n{detail}")
+
 
 def render_oi_charts(sub_df: pd.DataFrame, atm_strike: float, index_name: str, strike_window: str):
     st.markdown(f"#### 📊 Visual OI & Intraday OI Shift ({index_name} — {strike_window})")
