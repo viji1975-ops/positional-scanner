@@ -1427,16 +1427,6 @@ if __name__ == "__main__":
 
     all_files = (bse_files or []) + (nse_files or [])
 
-    if all_files:
-        df_combined = parse_bhavcopy_files(all_files)
-        if df_combined.empty:
-            st.error("No Index Options (IDO) rows found. Please ensure F&O Bhavcopy files are included.")
-        else:
-            st.success(
-                f"Loaded {len(df_combined):,} index option contracts across "
-                f"{df_combined['Index'].nunique()} indices ({df_combined['Trade_Date'].nunique()} trade date(s))."
-            )
-            render_combined_action_plan(df_combined, fyers_client_id, fyers_access_token)
         if all_files:
         df_combined = parse_bhavcopy_files(all_files)
         if df_combined.empty:
