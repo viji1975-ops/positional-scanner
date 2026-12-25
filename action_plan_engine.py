@@ -3,7 +3,6 @@ import zipfile
 import streamlit as st
 import pandas as pd
 import numpy as np
-import plotly.graph_objects as go
 
 
 def classify_activity(chg_pct: float, oi_chg: float) -> str:
@@ -292,7 +291,7 @@ def analyze_index_action_plan(
 
 
 def render_oi_charts(sub_df: pd.DataFrame, atm_strike: float, index_name: str, strike_window: str):
-    """Renders side-by-side Total OI and Change-in-OI bar charts using built-in Streamlit charts."""
+    """Renders side-by-side grouped Total OI and Change-in-OI bar charts using native Streamlit charts."""
     st.markdown(f"#### 📊 Visual OI & Intraday OI Shift ({index_name} — {strike_window})")
 
     chart_df = sub_df.copy()
@@ -324,12 +323,23 @@ def render_oi_charts(sub_df: pd.DataFrame, atm_strike: float, index_name: str, s
     with col_c1:
         st.caption("**Total Open Interest (in Lakhs)**")
         cols_oi = [c for c in ["Call OI (L)", "Put OI (L)"] if c in piv_oi.columns]
-        st.bar_chart(piv_oi[cols_oi], color=["#ef5350", "#26a69a"][: len(cols_oi)], height=320)
+        st.bar_chart(
+            piv_oi[cols_oi],
+            color=["#ef5350", "#26a69a"][: len(cols_oi)],
+            stack=False,
+            height=320,
+        )
 
     with col_c2:
         st.caption("**Intraday OI Change (in Lakhs)**")
         cols_chg = [c for c in ["Call OI Chg (L)", "Put OI Chg (L)"] if c in piv_chg.columns]
-        st.bar_chart(piv_chg[cols_chg], color=["#ff7043", "#66bb6a"][: len(cols_chg)], height=320)
+        st.bar_chart(
+            piv_chg[cols_chg],
+            color=["#ff7043", "#66bb6a"][: len(cols_chg)],
+            stack=False,
+            height=320,
+        )
+
 
 def render_multiday_comparison(
     df: pd.DataFrame, index_name: str, selected_expiry: str, curr_date: str, prev_date: str, strike_window: str
@@ -430,7 +440,6 @@ def render_combined_action_plan(df: pd.DataFrame):
         selected_expiry = st.selectbox("Select Expiry Date:", options=expiries, index=0)
 
     with col_win:
-        # Default index=2 selects "±10 Strikes" automatically
         strike_window = st.selectbox(
             "Strike Range Filter (Around ATM):",
             options=["All Strikes", "±5 Strikes", "±10 Strikes", "±15 Strikes"],
@@ -525,10 +534,8 @@ def render_combined_action_plan(df: pd.DataFrame):
             )
         st.markdown("\n".join(clue_lines))
 
-    # Visual OI & Intraday OI Shift Bar Charts
     render_oi_charts(plan["filtered_sub"], plan["atm_strike"], plan["index"], strike_window)
 
-    # Multi-Day EOD Comparison Expander
     other_dates = [d for d in trade_dates if d != selected_date]
     if other_dates:
         with st.expander("📊 Multi-Day EOD OI & Premium Shift Comparison", expanded=True):
@@ -542,7 +549,6 @@ def render_combined_action_plan(df: pd.DataFrame):
                 df, selected_idx, selected_expiry, selected_date, prev_date, strike_window
             )
 
-    # Master Cheat-Sheet + One-Click CSV Download
     col_tbl_hdr, col_tbl_dl = st.columns([3, 1])
     with col_tbl_hdr:
         st.markdown(f"#### 📋 Master Cheat-Sheet of Important {plan['index']} Levels ({strike_window})")
