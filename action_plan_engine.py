@@ -207,12 +207,13 @@ def fetch_fyers_live_status(
             return {"error": f"Fyers API Error: {resp.get('message', resp)}"}
 
         parsed = {}
-        exchange_ts = 0
+        opt_exchange_ts = 0
         for item in resp.get("d", []):
             sym = item.get("n", "")
             v = item.get("v", {})
-            if v.get("tt"):
-                exchange_ts = max(exchange_ts, int(v.get("tt", 0)))
+            # Read trade timestamp from option contracts (not spot index midnight UTC)
+            if sym != spot_sym and v.get("tt"):
+                opt_exchange_ts = max(opt_exchange_ts, int(v.get("tt", 0)))
             parsed[sym] = {
                 "ltp": float(v.get("lp", 0.0)),
                 "oi": float(v.get("oi", 0.0)),
@@ -229,28 +230,49 @@ def fetch_fyers_live_status(
                 sym = item.get("n", "")
                 v = item.get("v", {})
                 if v.get("tt"):
-                    exchange_ts = max(exchange_ts, int(v.get("tt", 0)))
+                    opt_exchange_ts = max(opt_exchange_ts, int(v.get("tt", 0)))
                 if sym == alt_ce:
-                    parsed[ce_sym] = {"ltp": float(v.get("lp", 0.0)), "oi": float(v.get("oi", 0.0))}
+                    parsed[ce_sym] = {
+                        "ltp": float(v.get("lp", 0.0)),
+                        "oi": float(v.get("oi", 0.0)),
+                        "vol": float(v.get("volume", 0.0)),
+                    }
                 elif sym == alt_pe:
-                    parsed[pe_sym] = {"ltp": float(v.get("lp", 0.0)), "oi": float(v.get("oi", 0.0))}
+                    parsed[pe_sym] = {
+                        "ltp": float(v.get("lp", 0.0)),
+                        "oi": float(v.get("oi", 0.0)),
+                        "vol": float(v.get("volume", 0.0)),
+                    }
 
         now_ist = datetime.now(IST)
         fetch_time_ist = now_ist.strftime("%d-%b-%Y %I:%M:%S %p IST")
-
-        if exchange_ts > 0:
-            exch_dt_ist = datetime.fromtimestamp(exchange_ts, tz=IST)
-            exch_time_str = exch_dt_ist.strftime("%d-%b-%Y %I:%M:%S %p IST")
-            is_market_closed = exch_dt_ist.date() < now_ist.date()
-        else:
-            exch_time_str = fetch_time_ist
-            is_market_closed = False
 
         live_spot = parsed.get(spot_sym, {}).get("ltp", 0.0)
         live_ce_ltp = parsed.get(ce_sym, {}).get("ltp", 0.0)
         live_pe_ltp = parsed.get(pe_sym, {}).get("ltp", 0.0)
         live_ce_oi = parsed.get(ce_sym, {}).get("oi", eod_ce_oi)
         live_pe_oi = parsed.get(pe_sym, {}).get("oi", eod_pe_oi)
+        live_ce_vol = parsed.get(ce_sym, {}).get("vol", 0.0)
+        live_pe_vol = parsed.get(pe_sym, {}).get("vol", 0.0)
+
+        # Detect Holiday / Pre-Market / Closed Market accurately
+        is_weekend = now_ist.weekday() >= 5
+        mins_since_midnight = now_ist.hour * 60 + now_ist.minute
+        outside_market_hours = mins_since_midnight < (9 * 60 + 15) or mins_since_midnight > (15 * 60 + 30)
+        no_live_volume = (live_ce_vol + live_pe_vol) == 0
+
+        if opt_exchange_ts > 0:
+            exch_dt_ist = datetime.fromtimestamp(opt_exchange_ts, tz=IST)
+            # Ignore 05:30:00 AM IST midnight-UTC placeholder
+            if exch_dt_ist.hour == 5 and exch_dt_ist.minute == 30 and exch_dt_ist.second == 0:
+                exch_time_str = "Last Session EOD Close"
+                is_market_closed = True
+            else:
+                exch_time_str = exch_dt_ist.strftime("%d-%b-%Y %I:%M:%S %p IST")
+                is_market_closed = (exch_dt_ist.date() < now_ist.date()) or no_live_volume
+        else:
+            exch_time_str = fetch_time_ist if not (is_weekend or outside_market_hours or no_live_volume) else "Last Session EOD Close"
+            is_market_closed = is_weekend or outside_market_hours or no_live_volume
 
         return {
             "spot_sym": spot_sym,
@@ -271,7 +293,6 @@ def fetch_fyers_live_status(
         }
     except Exception as e:
         return {"error": str(e)}
-
 
 # =====================================================================
 # CORE EOD ANALYTICS ENGINE
@@ -554,7 +575,6 @@ def analyze_index_action_plan(
         "filtered_sub": sub,
     }
 
-
 def render_live_fyers_validator(plan: dict, client_id: str, access_token: str):
     st.markdown("#### ⚡ Live Market vs. EOD Plan Validator (Fyers API v3)")
 
@@ -597,11 +617,11 @@ def render_live_fyers_validator(plan: dict, client_id: str, access_token: str):
 
         if live.get("is_market_closed"):
             st.warning(
-                f"⏸️ **Market Closed / Holiday:** Exchange feed is showing last traded session data from "
-                f"**`{live['exch_time_ist']}`** (Checked at `{live['fetch_time_ist']}`)."
+                f"⏸️ **Market Closed / Holiday ({live['fetch_time_ist']}):** Live trading is inactive "
+                f"(`0` today option volume). Values below reflect **{live['exch_time_ist']}**."
             )
         else:
-            st.caption(f"🟢 **Live Exchange Tick:** `{live['exch_time_ist']}` | **Fetched:** `{live['fetch_time_ist']}`")
+            st.caption(f"🟢 **Live Exchange Tick:** `{live['exch_time_ist']}` | **Checked:** `{live['fetch_time_ist']}`")
 
         l_spot = live["live_spot"]
         l_ce = live["live_ce_ltp"]
@@ -612,9 +632,9 @@ def render_live_fyers_validator(plan: dict, client_id: str, access_token: str):
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric(
-            f"Spot ({occurred_at.split(' ')[0]})",
+            f"{plan['index']} Spot",
             f"{l_spot:,.2f}",
-            f"{l_spot - plan['spot']:+,.2f} vs EOD",
+            f"{l_spot - plan['spot']:+,.2f} vs Selected EOD",
         )
         m2.metric(
             f"{int(plan['atm_strike'])} CE",
@@ -637,7 +657,7 @@ def render_live_fyers_validator(plan: dict, client_id: str, access_token: str):
 
                 verdict = f"🟢 ACTION: BUY CE NOW (Occurred: {first_seen})"
                 detail = f"Spot ({l_spot:,.2f}) broke above EOD CE Breakeven ({plan['naked_ce_be']:,.2f}) AND Call OI dropped ({ce_oi_diff/1e5:+.2f}L). Even if EOD favored PE, FLIP TO CE."
-                m4.metric("Verdict", "BUY CE", f"Since {first_seen.split(' ', 1)[1]}")
+                m4.metric("Verdict", "BUY CE", first_seen)
                 st.success(f"**{verdict}**\n\n{detail}")
             else:
                 verdict = f"⚠️ CAUTION: SPOT ABOVE CE BREAKEVEN, WAITING FOR OI UNWINDING ({occurred_at})"
@@ -654,7 +674,7 @@ def render_live_fyers_validator(plan: dict, client_id: str, access_token: str):
 
                 verdict = f"🔴 ACTION: BUY PE NOW (Occurred: {first_seen})"
                 detail = f"Spot ({l_spot:,.2f}) broke below EOD PE Breakeven ({plan['naked_pe_be']:,.2f}) AND Put OI dropped ({pe_oi_diff/1e5:+.2f}L). Even if EOD favored CE, FLIP TO PE."
-                m4.metric("Verdict", "BUY PE", f"Since {first_seen.split(' ', 1)[1]}")
+                m4.metric("Verdict", "BUY PE", first_seen)
                 st.error(f"**{verdict}**\n\n{detail}")
             else:
                 verdict = f"⚠️ CAUTION: SPOT BELOW PE BREAKEVEN, WAITING FOR PUT UNWINDING ({occurred_at})"
@@ -668,6 +688,8 @@ def render_live_fyers_validator(plan: dict, client_id: str, access_token: str):
             detail = f"Spot ({l_spot:,.2f}) is inside {plan['naked_pe_be']:,.2f} – {plan['naked_ce_be']:,.2f}. Option writers are winning theta decay—do not buy CE or PE yet."
             m4.metric("Verdict", "NO TRADE", "Inside Chop Zone")
             st.info(f"**{verdict}**\n\n{detail}")
+
+
 
 
 def render_oi_charts(sub_df: pd.DataFrame, atm_strike: float, index_name: str, strike_window: str):
