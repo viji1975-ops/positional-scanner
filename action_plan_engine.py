@@ -1067,4 +1067,10 @@ def render_deep_study_sheet(
                 f"Spot moved from EOD `{spot:,.2f}` to **`{l_spot:,.2f}`** (`{move_pts:+,.2f} pts`) "
                 f"against EOD Breakevens (`{plan['naked_pe_be']:,.2f}` – `{plan['naked_ce_be']:,.2f}`)."
             )
-        
+        else:
+            msg_latest = (
+                f"`{selected_date}` is the latest EOD file loaded. Upload the next session's Bhavcopy or click "
+                "**Fetch Live Fyers Quotes** in Tab 1 to automatically log how these levels played out."
+            )
+            st.info(msg_latest)
+
