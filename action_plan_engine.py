@@ -291,6 +291,105 @@ def fetch_fyers_live_status(
     except Exception as e:
         return {"error": str(e)}
 
+def fetch_fyers_stock_watchlist_live(
+    client_id: str,
+    access_token: str,
+    stock_plans: list[dict],
+) -> dict:
+    """Fetches live Equity Spot + ATM CE + ATM PE quotes for 2 to 5 preferred F&O stocks in one API call."""
+    if not FYERS_AVAILABLE or not client_id or not access_token:
+        return {"error": "Fyers SDK not installed or credentials missing."}
+    if not stock_plans:
+        return {"error": "No stocks selected in watchlist."}
+
+    symbols = []
+    sym_map = {}
+
+    for p in stock_plans:
+        sym = p["index"]
+        dt = datetime.strptime(p["expiry"].strip(), "%Y-%m-%d")
+        yy_mmm = f"{dt.strftime('%y')}{dt.strftime('%b').upper()}"
+        # Format strike cleanly (handles both integer strikes like 13400 and decimal strikes like 92.5)
+        k_val = p["atm_strike"]
+        k_str = str(int(k_val)) if float(k_val).is_integer() else f"{k_val:g}"
+
+        spot_sym = f"NSE:{sym}-EQ"
+        ce_sym = f"NSE:{sym}{yy_mmm}{k_str}CE"
+        pe_sym = f"NSE:{sym}{yy_mmm}{k_str}PE"
+
+        symbols.extend([spot_sym, ce_sym, pe_sym])
+        sym_map[sym] = {"spot": spot_sym, "ce": ce_sym, "pe": pe_sym, "plan": p}
+
+    try:
+        fyers = fyersModel.FyersModel(
+            client_id=client_id.strip(),
+            token=access_token.strip(),
+            is_async=False,
+            log_path="",
+        )
+        resp = fyers.quotes(data={"symbols": ",".join(symbols)})
+        if resp.get("s") != "ok":
+            return {"error": f"Fyers API Error: {resp.get('message', resp)}"}
+
+        raw_quotes = {}
+        opt_exchange_ts = 0
+        for item in resp.get("d", []):
+            n = item.get("n", "")
+            v = item.get("v", {})
+            if not n.endswith("-EQ") and v.get("tt"):
+                opt_exchange_ts = max(opt_exchange_ts, int(v.get("tt", 0)))
+            raw_quotes[n] = {
+                "ltp": float(v.get("lp", 0.0)),
+                "oi": float(v.get("oi", 0.0)),
+                "vol": float(v.get("volume", 0.0)),
+            }
+
+        now_ist = datetime.now(IST)
+        fetch_time_ist = now_ist.strftime("%d-%b-%Y %I:%M:%S %p IST")
+        is_weekend = now_ist.weekday() >= 5
+        mins_since_midnight = now_ist.hour * 60 + now_ist.minute
+        outside_hours = mins_since_midnight < (9 * 60 + 15) or mins_since_midnight > (15 * 60 + 30)
+
+        results = {}
+        total_opt_vol = 0.0
+        for sym, info in sym_map.items():
+            p = info["plan"]
+            q_spot = raw_quotes.get(info["spot"], {})
+            q_ce = raw_quotes.get(info["ce"], {})
+            q_pe = raw_quotes.get(info["pe"], {})
+
+            total_opt_vol += q_ce.get("vol", 0.0) + q_pe.get("vol", 0.0)
+            results[sym] = {
+                "live_spot": q_spot.get("ltp", 0.0),
+                "live_ce_ltp": q_ce.get("ltp", 0.0),
+                "live_pe_ltp": q_pe.get("ltp", 0.0),
+                "ce_oi_diff": q_ce.get("oi", p["atm_ce_oi"]) - p["atm_ce_oi"],
+                "pe_oi_diff": q_pe.get("oi", p["atm_pe_oi"]) - p["atm_pe_oi"],
+                "ce_ltp_diff": q_ce.get("ltp", 0.0) - p["atm_ce_close"],
+                "pe_ltp_diff": q_pe.get("ltp", 0.0) - p["atm_pe_close"],
+            }
+
+        no_vol = total_opt_vol == 0
+        if opt_exchange_ts > 0:
+            exch_dt_ist = datetime.fromtimestamp(opt_exchange_ts, tz=IST)
+            if exch_dt_ist.hour == 5 and exch_dt_ist.minute == 30 and exch_dt_ist.second == 0:
+                exch_time_str = "Last Session EOD Close"
+                is_closed = True
+            else:
+                exch_time_str = exch_dt_ist.strftime("%d-%b-%Y %I:%M:%S %p IST")
+                is_closed = (exch_dt_ist.date() < now_ist.date()) or no_vol
+        else:
+            exch_time_str = fetch_time_ist if not (is_weekend or outside_hours or no_vol) else "Last Session EOD Close"
+            is_closed = is_weekend or outside_hours or no_vol
+
+        return {
+            "stocks": results,
+            "fetch_time_ist": fetch_time_ist,
+            "exch_time_ist": exch_time_str,
+            "is_market_closed": is_closed,
+        }
+    except Exception as e:
+        return {"error": str(e)}
 
 # =====================================================================
 # CORE EOD ANALYTICS ENGINE
@@ -1077,7 +1176,7 @@ def render_deep_study_sheet(
 # =====================================================================
 # F&O STOCKS 3-CARD ACTION PLAN (IMAGE 2 LAYOUT ONLY)
 # =====================================================================
-def render_stock_options_action_plan(df_all: pd.DataFrame):
+def render_stock_options_action_plan(df_all: pd.DataFrame, client_id: str = "", access_token: str = ""):
     """Renders ONLY the 3-card Action Plan (Chop Zone, Buy CE, Buy PE) for F&O Stocks."""
     df_sto = df_all[df_all["Instrument"] == "STO"].copy()
     if df_sto.empty:
@@ -1102,12 +1201,7 @@ def render_stock_options_action_plan(df_all: pd.DataFrame):
 
     df_stk_dt = df_sto[df_sto["Trade_Date"] == stk_date].copy()
 
-    # Rank all F&O stocks by total rupee turnover (Cr)
-    liq_rank = (
-        df_stk_dt.groupby("Index")["Cr"]
-        .sum()
-        .sort_values(ascending=False)
-    )
+    liq_rank = df_stk_dt.groupby("Index")["Cr"].sum().sort_values(ascending=False)
     all_stocks_sorted = list(liq_rank.index)
 
     with c_mode:
@@ -1131,7 +1225,7 @@ def render_stock_options_action_plan(df_all: pd.DataFrame):
             key="stk_strike_window",
         )
 
-    # Resolve selected stock tickers based on the 4 modes
+    only_actionable = False
     if filter_mode.startswith("1)"):
         selected_stocks = all_stocks_sorted[:15]
     elif filter_mode.startswith("2)"):
@@ -1151,7 +1245,7 @@ def render_stock_options_action_plan(df_all: pd.DataFrame):
             key="stk_custom_multi",
         )
     else:
-        default_pref = [s for s in ["GMRAIRPORT", "RELIANCE", "HDFCBANK", "TCS", "INFY"] if s in all_stocks_sorted][:5]
+        default_pref = [s for s in ["OFSS", "MARUTI", "PERSISTENT", "RELIANCE", "HDFCBANK"] if s in all_stocks_sorted][:5]
         if not default_pref:
             default_pref = all_stocks_sorted[:3]
         selected_stocks = st.multiselect(
@@ -1166,8 +1260,8 @@ def render_stock_options_action_plan(df_all: pd.DataFrame):
         st.info("Select at least one F&O stock above to view its 3-card Action Plan.")
         return
 
-    st.caption(f"Showing **{len(selected_stocks)}** stock(s) for EOD **`{stk_date}`** (Nearest Active Expiry).")
-
+    # Pre-compute plans for selected stocks
+    computed_plans = []
     for sym in selected_stocks:
         sym_expiries = sorted(df_stk_dt[df_stk_dt["Index"] == sym]["Expiry"].unique())
         if not sym_expiries:
@@ -1176,18 +1270,93 @@ def render_stock_options_action_plan(df_all: pd.DataFrame):
         plan = analyze_index_action_plan(df_stk_dt, sym, nearest_exp, stk_window)
         if not plan:
             continue
-
-        if filter_mode.startswith("2)") and locals().get("only_actionable", False):
+        if filter_mode.startswith("2)") and only_actionable:
             if "TRAP" in plan["regime"] or "ILLIQUID" in plan["regime"]:
                 continue
+        computed_plans.append(plan)
 
-        # Clean Stock Header Banner
+    # Fyers Live Validator Bar specifically for Mode 4: Preferred Watchlist (2 to 5)
+    live_watchlist_data = None
+    if filter_mode.startswith("4)") and computed_plans:
+        col_lbtn, col_ltxt = st.columns([1.3, 2.7])
+        with col_lbtn:
+            run_stk_live = st.button(
+                "⚡ Fetch Live Fyers Quotes (Watchlist)",
+                type="primary",
+                use_container_width=True,
+                key="btn_stk_watchlist_live",
+            )
+        with col_ltxt:
+            if not client_id or not access_token:
+                st.caption("🔑 Enter/Generate your **Fyers Access Token** in the left sidebar to validate these watchlist stocks live.")
+            else:
+                st.caption("Validates live Spot + ATM CE/PE LTP & OI changes for all selected watchlist stocks in one click.")
+
+        if run_stk_live:
+            st.session_state["stk_live_cache"] = fetch_fyers_stock_watchlist_live(
+                client_id, access_token, computed_plans
+            )
+
+        live_watchlist_data = st.session_state.get("stk_live_cache")
+        if live_watchlist_data:
+            if "error" in live_watchlist_data:
+                st.error(live_watchlist_data["error"])
+                live_watchlist_data = None
+            elif live_watchlist_data.get("is_market_closed"):
+                st.warning(
+                    f"⏸️ **Market Closed / Holiday ({live_watchlist_data['fetch_time_ist']}):** "
+                    f"Showing **{live_watchlist_data['exch_time_ist']}** values."
+                )
+            else:
+                st.caption(
+                    f"🟢 **Live Watchlist Feed:** `{live_watchlist_data['exch_time_ist']}` | "
+                    f"**Checked:** `{live_watchlist_data['fetch_time_ist']}`"
+                )
+
+    st.caption(f"Showing **{len(computed_plans)}** stock(s) for EOD **`{stk_date}`** (Nearest Active Expiry).")
+
+    for plan in computed_plans:
+        sym = plan["index"]
+        nearest_exp = plan["expiry"]
+
         st.markdown(
-            f"#### 🔹 `{sym}` | Spot: **`{plan['spot']:,.2f}`** | Exp: `{nearest_exp}` | "
-            f"ATM: `{int(plan['atm_strike'])}` | Regime: **{plan['regime']}** (`{plan['primary_bias']}`)"
+            f"#### 🔹 `{sym}` | EOD Spot: **`{plan['spot']:,.2f}`** | Exp: `{nearest_exp}` | "
+            f"ATM: `{plan['atm_strike']:g}` | Regime: **{plan['regime']}** (`{plan['primary_bias']}`)"
         )
 
-        # Pure 3-Card Layout matching Image 2
+        # Render Live Fyers Verdict Strip for this stock if live data is loaded in Mode 4
+        if filter_mode.startswith("4)") and live_watchlist_data and sym in live_watchlist_data.get("stocks", {}):
+            sq = live_watchlist_data["stocks"][sym]
+            l_spot = sq["live_spot"]
+            l_ce = sq["live_ce_ltp"]
+            l_pe = sq["live_pe_ltp"]
+            ce_oi_d = sq["ce_oi_diff"]
+            pe_oi_d = sq["pe_oi_diff"]
+            occ_time = live_watchlist_data["exch_time_ist"]
+
+            sm1, sm2, sm3, sm4 = st.columns(4)
+            sm1.metric(f"{sym} Live Spot", f"{l_spot:,.2f}", f"{l_spot - plan['spot']:+,.2f} vs EOD")
+            sm2.metric(f"{plan['atm_strike']:g} CE", f"₹{l_ce:,.2f}", f"{sq['ce_ltp_diff']:+.2f} | OI: {ce_oi_d/1e5:+.2f}L")
+            sm3.metric(f"{plan['atm_strike']:g} PE", f"₹{l_pe:,.2f}", f"{sq['pe_ltp_diff']:+.2f} | OI: {pe_oi_d/1e5:+.2f}L")
+
+            if l_spot > plan["naked_ce_be"]:
+                if l_ce > plan["atm_ce_close"] and ce_oi_d < 0:
+                    sm4.metric("Live Action", "BUY CE", occ_time)
+                    st.success(f"🟢 **ACTION: BUY {sym} CE NOW** (Occurred: `{occ_time}`) — Spot (`{l_spot:,.2f}`) broke `{plan['naked_ce_be']:,.2f}` with Call short-covering (`{ce_oi_d/1e5:+.2f}L`).")
+                else:
+                    sm4.metric("Live Action", "WAIT CE", "OI Not Dropping")
+                    st.warning(f"⚠️ **WAIT ({occ_time}):** Spot (`{l_spot:,.2f}`) is above CE breakeven (`{plan['naked_ce_be']:,.2f}`), waiting for CE OI (`{ce_oi_d/1e5:+.2f}L`) to drop.")
+            elif l_spot < plan["naked_pe_be"]:
+                if l_pe > plan["atm_pe_close"] and pe_oi_d < 0:
+                    sm4.metric("Live Action", "BUY PE", occ_time)
+                    st.error(f"🔴 **ACTION: BUY {sym} PE NOW** (Occurred: `{occ_time}`) — Spot (`{l_spot:,.2f}`) broke `{plan['naked_pe_be']:,.2f}` with Put unwinding (`{pe_oi_d/1e5:+.2f}L`).")
+                else:
+                    sm4.metric("Live Action", "WAIT PE", "OI Not Dropping")
+                    st.warning(f"⚠️ **WAIT ({occ_time}):** Spot (`{l_spot:,.2f}`) is below PE breakeven (`{plan['naked_pe_be']:,.2f}`), waiting for PE OI (`{pe_oi_d/1e5:+.2f}L`) to drop.")
+            else:
+                sm4.metric("Live Action", "NO TRADE", "Chop Zone")
+                st.info(f"⛔ **STAY OUT ({occ_time}):** `{sym}` Live Spot (`{l_spot:,.2f}`) is inside the EOD Chop Zone (`{plan['naked_pe_be']:,.2f}` – `{plan['naked_ce_be']:,.2f}`).")
+
         col_chop, col_ce, col_pe = st.columns(3)
 
         with col_chop:
@@ -1439,6 +1608,7 @@ if __name__ == "__main__":
             )
             if not df_ido.empty:
                 render_combined_action_plan(df_ido, fyers_client_id, fyers_access_token)
-            render_stock_options_action_plan(df_combined)
+            render_stock_options_action_plan(df_combined, fyers_client_id, fyers_access_token)
+            
     else:
         st.info("👆 Upload your BSE and/or NSE Bhavcopy (.csv or .zip) files above to generate the Action Plan.")
