@@ -3,6 +3,7 @@ import zipfile
 import streamlit as st
 import pandas as pd
 import numpy as np
+import plotly.graph_objects as go
 
 
 def classify_activity(chg_pct: float, oi_chg: float) -> str:
@@ -76,7 +77,6 @@ def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
             chg_pct = ((close_price - prev_close) / prev_close * 100).fillna(0.0)
             vol = pd.to_numeric(sub["TtlTradgVol"], errors="coerce").fillna(0)
 
-            # Use exchange-reported Turnover (TtlTrfVal) if available, else Close * Volume
             if "TtlTrfVal" in sub.columns:
                 trf_val = pd.to_numeric(sub["TtlTrfVal"], errors="coerce").fillna(0.0)
                 cr_val = np.where(trf_val > 0, trf_val / 1e7, (close_price * vol) / 1e7)
@@ -167,7 +167,6 @@ def analyze_index_action_plan(
     upper_straddle_trap = atm_strike + straddle_prem
     lower_straddle_trap = atm_strike - straddle_prem
 
-    # Top-10 Turnover & True Deep ITM Writing Clues (at least 1 strike step ITM)
     top10_turn = sub.sort_values(by="Cr", ascending=False).head(10)
     top_turn_row = top10_turn.iloc[0]
     top_turn_label = f"{int(top_turn_row['Strike'])} {top_turn_row['Option_Type']}"
@@ -185,7 +184,6 @@ def analyze_index_action_plan(
         & (top10_turn["Activity"] == "Option Writing")
     ]
 
-    # Strike-Level OI Walls, Max Pain & PCR
     ce_all = sub[sub["Option_Type"] == "CE"]
     pe_all = sub[sub["Option_Type"] == "PE"]
     total_ce_oi = float(ce_all["OI"].sum())
@@ -205,7 +203,6 @@ def analyze_index_action_plan(
     otm_pe_walls = pe_all[pe_all["Strike"] < naked_pe_be].sort_values(by="OI", ascending=False)
     ultimate_pe_wall = float(otm_pe_walls["Strike"].iloc[0]) if not otm_pe_walls.empty else lower_straddle_trap
 
-    # Regime & Edge Classification
     total_vol = float(sub["Volume"].sum())
     if total_vol < 500:
         regime = "ILLIQUID — DO NOT TRADE"
@@ -294,6 +291,54 @@ def analyze_index_action_plan(
     }
 
 
+def render_oi_charts(sub_df: pd.DataFrame, atm_strike: float, index_name: str, strike_window: str):
+    """Renders side-by-side Total OI and Change-in-OI bar charts around ATM."""
+    st.markdown(f"#### 📊 Visual OI & Intraday OI Shift ({index_name} — {strike_window})")
+
+    chart_df = sub_df.copy()
+    if strike_window == "All Strikes":
+        strikes = sorted(chart_df["Strike"].unique())
+        if atm_strike in strikes:
+            idx = strikes.index(atm_strike)
+            allowed = set(strikes[max(0, idx - 10) : min(len(strikes), idx + 11)])
+            chart_df = chart_df[chart_df["Strike"].isin(allowed)]
+
+    piv_oi = chart_df.pivot_table(index="Strike", columns="Option_Type", values="OI", aggfunc="sum").fillna(0) / 1e5
+    piv_chg = chart_df.pivot_table(index="Strike", columns="Option_Type", values="OI_Chg", aggfunc="sum").fillna(0) / 1e5
+
+    col_c1, col_c2 = st.columns(2)
+
+    with col_c1:
+        fig_oi = go.Figure()
+        if "CE" in piv_oi.columns:
+            fig_oi.add_trace(go.Bar(x=piv_oi.index.astype(int).astype(str), y=piv_oi["CE"], name="Call OI (L)", marker_color="#ef5350"))
+        if "PE" in piv_oi.columns:
+            fig_oi.add_trace(go.Bar(x=piv_oi.index.astype(int).astype(str), y=piv_oi["PE"], name="Put OI (L)", marker_color="#26a69a"))
+        fig_oi.update_layout(
+            title="Total Open Interest (in Lakhs)",
+            barmode="group",
+            height=340,
+            margin=dict(l=20, r=20, t=40, b=20),
+            legend=dict(orientation="h", y=1.12),
+        )
+        st.plotly_chart(fig_oi, use_container_width=True)
+
+    with col_c2:
+        fig_chg = go.Figure()
+        if "CE" in piv_chg.columns:
+            fig_chg.add_trace(go.Bar(x=piv_chg.index.astype(int).astype(str), y=piv_chg["CE"], name="Call OI Chg (L)", marker_color="#ff7043"))
+        if "PE" in piv_chg.columns:
+            fig_chg.add_trace(go.Bar(x=piv_chg.index.astype(int).astype(str), y=piv_chg["PE"], name="Put OI Chg (L)", marker_color="#66bb6a"))
+        fig_chg.update_layout(
+            title="Intraday OI Change (in Lakhs)",
+            barmode="group",
+            height=340,
+            margin=dict(l=20, r=20, t=40, b=20),
+            legend=dict(orientation="h", y=1.12),
+        )
+        st.plotly_chart(fig_chg, use_container_width=True)
+
+
 def render_multiday_comparison(
     df: pd.DataFrame, index_name: str, selected_expiry: str, curr_date: str, prev_date: str, strike_window: str
 ):
@@ -331,7 +376,6 @@ def render_multiday_comparison(
     merged["Prev_OI_Lakh"] = (merged["OI_Prev"] / 1e5).round(2)
     merged["Curr_OI_Lakh"] = (merged["OI_Curr"] / 1e5).round(2)
 
-    # Show top 12 strikes by absolute OI shift across the two dates
     merged["Abs_Shift"] = merged["OI_Shift_Lakh"].abs()
     top_shifts = (
         merged.sort_values(by="Abs_Shift", ascending=False)
@@ -394,10 +438,11 @@ def render_combined_action_plan(df: pd.DataFrame):
         selected_expiry = st.selectbox("Select Expiry Date:", options=expiries, index=0)
 
     with col_win:
+        # Default index=2 selects "±10 Strikes" automatically
         strike_window = st.selectbox(
             "Strike Range Filter (Around ATM):",
             options=["All Strikes", "±5 Strikes", "±10 Strikes", "±15 Strikes"],
-            index=0,
+            index=2,
         )
 
     plan = analyze_index_action_plan(df_date, selected_idx, selected_expiry, strike_window)
@@ -488,7 +533,10 @@ def render_combined_action_plan(df: pd.DataFrame):
             )
         st.markdown("\n".join(clue_lines))
 
-    # Multi-Day EOD Comparison Expander (Enabled whenever 2+ dates are uploaded)
+    # Visual OI & Intraday OI Shift Bar Charts
+    render_oi_charts(plan["filtered_sub"], plan["atm_strike"], plan["index"], strike_window)
+
+    # Multi-Day EOD Comparison Expander
     other_dates = [d for d in trade_dates if d != selected_date]
     if other_dates:
         with st.expander("📊 Multi-Day EOD OI & Premium Shift Comparison", expanded=True):
@@ -502,7 +550,19 @@ def render_combined_action_plan(df: pd.DataFrame):
                 df, selected_idx, selected_expiry, selected_date, prev_date, strike_window
             )
 
-    st.markdown(f"#### 📋 Master Cheat-Sheet of Important {plan['index']} Levels ({strike_window})")
+    # Master Cheat-Sheet + One-Click CSV Download
+    col_tbl_hdr, col_tbl_dl = st.columns([3, 1])
+    with col_tbl_hdr:
+        st.markdown(f"#### 📋 Master Cheat-Sheet of Important {plan['index']} Levels ({strike_window})")
+    with col_tbl_dl:
+        csv_data = plan["cheat_sheet_df"].to_csv(index=False).encode("utf-8")
+        st.download_button(
+            label="📥 Download Cheat-Sheet CSV",
+            data=csv_data,
+            file_name=f"{plan['index']}_Action_Plan_{selected_date}.csv",
+            mime="text/csv",
+        )
+
     st.dataframe(
         plan["cheat_sheet_df"],
         use_container_width=True,
