@@ -1426,7 +1426,6 @@ if __name__ == "__main__":
         )
 
     all_files = (bse_files or []) + (nse_files or [])
-
         if all_files:
         df_combined = parse_bhavcopy_files(all_files)
         if df_combined.empty:
