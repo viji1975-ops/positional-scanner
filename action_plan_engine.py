@@ -15,7 +15,6 @@ try:
 except ImportError:
     FYERS_AVAILABLE = False
 
-
 # =====================================================================
 # FYERS AUTHENTICATION & SYMBOL HELPERS
 # =====================================================================
@@ -35,9 +34,7 @@ MONTH_CODE_MAP = {
     7: "7", 8: "8", 9: "9", 10: "O", 11: "N", 12: "D",
 }
 
-
 def build_fyers_login_url(client_id: str, secret_key: str, redirect_uri: str) -> str:
-    """Generates the official Fyers API v3 login URL."""
     if not FYERS_AVAILABLE or not client_id or not redirect_uri:
         return ""
     session = fyersModel.SessionModel(
@@ -49,11 +46,9 @@ def build_fyers_login_url(client_id: str, secret_key: str, redirect_uri: str) ->
     )
     return session.generate_authcode()
 
-
 def generate_fyers_access_token(
     client_id: str, secret_key: str, redirect_uri: str, redirected_input: str
 ) -> tuple[bool, str]:
-    """Extracts auth_code from full redirected URL or raw string and exchanges for access_token."""
     if not FYERS_AVAILABLE:
         return False, "fyers-apiv3 package is not installed in requirements.txt."
 
@@ -88,9 +83,7 @@ def generate_fyers_access_token(
     except Exception as e:
         return False, f"Exception: {e}"
 
-
 def render_fyers_sidebar() -> tuple[str, str]:
-    """Renders the exact Fyers Broker Settings & Token Generator sidebar."""
     with st.sidebar:
         st.header("🔌 Fyers Broker Settings")
 
@@ -159,7 +152,6 @@ def render_fyers_sidebar() -> tuple[str, str]:
 
         return client_id.strip(), active_token
 
-
 def build_fyers_option_symbol(index_name: str, expiry_str: str, strike: float, opt_type: str) -> str:
     exchange = "BSE" if index_name in ["SENSEX", "BANKEX", "SENSEX50"] else "NSE"
     dt = datetime.strptime(expiry_str.strip(), "%Y-%m-%d")
@@ -172,7 +164,6 @@ def build_fyers_option_symbol(index_name: str, expiry_str: str, strike: float, o
     if index_name in ["BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "BANKEX"]:
         return f"{exchange}:{index_name}{yy}{mmm}{strike_int}{opt_type}"
     return f"{exchange}:{index_name}{yy}{m_code}{dd}{strike_int}{opt_type}"
-
 
 def fetch_fyers_live_status(
     client_id: str,
@@ -211,7 +202,6 @@ def fetch_fyers_live_status(
         for item in resp.get("d", []):
             sym = item.get("n", "")
             v = item.get("v", {})
-            # Read trade timestamp from option contracts (not spot index midnight UTC)
             if sym != spot_sym and v.get("tt"):
                 opt_exchange_ts = max(opt_exchange_ts, int(v.get("tt", 0)))
             parsed[sym] = {
@@ -255,7 +245,6 @@ def fetch_fyers_live_status(
         live_ce_vol = parsed.get(ce_sym, {}).get("vol", 0.0)
         live_pe_vol = parsed.get(pe_sym, {}).get("vol", 0.0)
 
-        # Detect Holiday / Pre-Market / Closed Market accurately
         is_weekend = now_ist.weekday() >= 5
         mins_since_midnight = now_ist.hour * 60 + now_ist.minute
         outside_market_hours = mins_since_midnight < (9 * 60 + 15) or mins_since_midnight > (15 * 60 + 30)
@@ -263,7 +252,6 @@ def fetch_fyers_live_status(
 
         if opt_exchange_ts > 0:
             exch_dt_ist = datetime.fromtimestamp(opt_exchange_ts, tz=IST)
-            # Ignore 05:30:00 AM IST midnight-UTC placeholder
             if exch_dt_ist.hour == 5 and exch_dt_ist.minute == 30 and exch_dt_ist.second == 0:
                 exch_time_str = "Last Session EOD Close"
                 is_market_closed = True
@@ -307,7 +295,6 @@ def classify_activity(chg_pct: float, oi_chg: float) -> str:
     else:
         return "Long Unwinding"
 
-
 def compute_max_pain(df_exp: pd.DataFrame) -> float:
     strikes = sorted(df_exp["Strike"].dropna().unique())
     if not strikes:
@@ -329,7 +316,6 @@ def compute_max_pain(df_exp: pd.DataFrame) -> float:
 
     return float(max_pain_strike)
 
-
 def read_csv_or_zip(uploaded_file) -> list[pd.DataFrame]:
     dfs = []
     name = uploaded_file.name.lower()
@@ -344,7 +330,6 @@ def read_csv_or_zip(uploaded_file) -> list[pd.DataFrame]:
         dfs.append(pd.read_csv(uploaded_file, low_memory=False))
 
     return dfs
-
 
 def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
     frames = []
@@ -406,7 +391,6 @@ def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
     )
     return combined
 
-
 def filter_strike_window(sub: pd.DataFrame, strike_window: str) -> tuple[pd.DataFrame, float, float]:
     spot = float(sub["Spot"].iloc[0]) if sub["Spot"].iloc[0] > 0 else float(sub["Strike"].median())
     strikes = sorted(sub["Strike"].unique())
@@ -423,7 +407,6 @@ def filter_strike_window(sub: pd.DataFrame, strike_window: str) -> tuple[pd.Data
 
     filtered = sub[sub["Strike"].isin(allowed_strikes)].copy()
     return filtered, spot, atm_strike
-
 
 def analyze_index_action_plan(
     df: pd.DataFrame, index_name: str, selected_expiry: str, strike_window: str
@@ -548,6 +531,7 @@ def analyze_index_action_plan(
         "expiry": selected_expiry,
         "spot": spot,
         "atm_strike": atm_strike,
+        "strike_step": strike_step,
         "atm_ce_close": atm_ce_close,
         "atm_pe_close": atm_pe_close,
         "atm_ce_act": atm_ce_act,
@@ -572,239 +556,301 @@ def analyze_index_action_plan(
         "cheat_sheet_df": cheat_sheet_df,
         "ultimate_ce_wall": ultimate_ce_wall,
         "ultimate_pe_wall": ultimate_pe_wall,
+        "strongest_ce_row": strongest_ce_row,
+        "strongest_pe_row": strongest_pe_row,
         "filtered_sub": sub,
+        "raw_sub": raw_sub,
     }
 
-def render_live_fyers_validator(plan: dict, client_id: str, access_token: str):
-    st.markdown("#### ⚡ Live Market vs. EOD Plan Validator (Fyers API v3)")
-
-    if not client_id or not access_token:
-        st.info(
-            "Generate or paste your **Fyers Access Token** in the left sidebar to validate "
-            "whether today's live market is confirming or invalidating these EOD levels."
-        )
-        return
-
-    col_btn, col_info = st.columns([1, 3])
-    with col_btn:
-        refresh_live = st.button("🔄 Fetch Live Fyers Quotes", type="primary", use_container_width=True)
-    with col_info:
-        st.caption(
-            f"Monitors Live Spot + ATM `{int(plan['atm_strike'])} CE` (EOD: ₹{plan['atm_ce_close']:.2f}) & "
-            f"`{int(plan['atm_strike'])} PE` (EOD: ₹{plan['atm_pe_close']:.2f}) against EOD Breakevens."
-        )
-
-    if refresh_live or f"live_cache_{plan['index']}" in st.session_state:
-        if refresh_live:
-            live = fetch_fyers_live_status(
-                client_id=client_id,
-                access_token=access_token,
-                index_name=plan["index"],
-                expiry_str=plan["expiry"],
-                atm_strike=plan["atm_strike"],
-                eod_ce_close=plan["atm_ce_close"],
-                eod_pe_close=plan["atm_pe_close"],
-                eod_ce_oi=plan["atm_ce_oi"],
-                eod_pe_oi=plan["atm_pe_oi"],
-            )
-            st.session_state[f"live_cache_{plan['index']}"] = live
-        else:
-            live = st.session_state[f"live_cache_{plan['index']}"]
-
-        if "error" in live:
-            st.error(live["error"])
-            return
-
-        if live.get("is_market_closed"):
-            st.warning(
-                f"⏸️ **Market Closed / Holiday ({live['fetch_time_ist']}):** Live trading is inactive "
-                f"(`0` today option volume). Values below reflect **{live['exch_time_ist']}**."
-            )
-        else:
-            st.caption(f"🟢 **Live Exchange Tick:** `{live['exch_time_ist']}` | **Checked:** `{live['fetch_time_ist']}`")
-
-        l_spot = live["live_spot"]
-        l_ce = live["live_ce_ltp"]
-        l_pe = live["live_pe_ltp"]
-        ce_oi_diff = live["ce_oi_diff"]
-        pe_oi_diff = live["pe_oi_diff"]
-        occurred_at = live["exch_time_ist"]
-
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric(
-            f"{plan['index']} Spot",
-            f"{l_spot:,.2f}",
-            f"{l_spot - plan['spot']:+,.2f} vs Selected EOD",
-        )
-        m2.metric(
-            f"{int(plan['atm_strike'])} CE",
-            f"₹{l_ce:,.2f}",
-            f"{live['ce_ltp_diff']:+.2f} | OI: {ce_oi_diff/1e5:+.2f}L",
-        )
-        m3.metric(
-            f"{int(plan['atm_strike'])} PE",
-            f"₹{l_pe:,.2f}",
-            f"{live['pe_ltp_diff']:+.2f} | OI: {pe_oi_diff/1e5:+.2f}L",
-        )
-
-        state_key = f"signal_log_{plan['index']}"
-        if l_spot > plan["naked_ce_be"]:
-            if l_ce > plan["atm_ce_close"] and ce_oi_diff < 0:
-                sig_type = "BUY_CE"
-                if st.session_state.get(state_key, {}).get("type") != sig_type:
-                    st.session_state[state_key] = {"type": sig_type, "time": occurred_at}
-                first_seen = st.session_state[state_key]["time"]
-
-                verdict = f"🟢 ACTION: BUY CE NOW (Occurred: {first_seen})"
-                detail = f"Spot ({l_spot:,.2f}) broke above EOD CE Breakeven ({plan['naked_ce_be']:,.2f}) AND Call OI dropped ({ce_oi_diff/1e5:+.2f}L). Even if EOD favored PE, FLIP TO CE."
-                m4.metric("Verdict", "BUY CE", first_seen)
-                st.success(f"**{verdict}**\n\n{detail}")
-            else:
-                verdict = f"⚠️ CAUTION: SPOT ABOVE CE BREAKEVEN, WAITING FOR OI UNWINDING ({occurred_at})"
-                detail = f"Spot ({l_spot:,.2f}) crossed {plan['naked_ce_be']:,.2f}, but Call OI has not dropped yet ({ce_oi_diff/1e5:+.2f}L). Wait for CE OI to turn negative before buying CE."
-                m4.metric("Verdict", "WAIT CE", "OI Not Dropping")
-                st.warning(f"**{verdict}**\n\n{detail}")
-
-        elif l_spot < plan["naked_pe_be"]:
-            if l_pe > plan["atm_pe_close"] and pe_oi_diff < 0:
-                sig_type = "BUY_PE"
-                if st.session_state.get(state_key, {}).get("type") != sig_type:
-                    st.session_state[state_key] = {"type": sig_type, "time": occurred_at}
-                first_seen = st.session_state[state_key]["time"]
-
-                verdict = f"🔴 ACTION: BUY PE NOW (Occurred: {first_seen})"
-                detail = f"Spot ({l_spot:,.2f}) broke below EOD PE Breakeven ({plan['naked_pe_be']:,.2f}) AND Put OI dropped ({pe_oi_diff/1e5:+.2f}L). Even if EOD favored CE, FLIP TO PE."
-                m4.metric("Verdict", "BUY PE", first_seen)
-                st.error(f"**{verdict}**\n\n{detail}")
-            else:
-                verdict = f"⚠️ CAUTION: SPOT BELOW PE BREAKEVEN, WAITING FOR PUT UNWINDING ({occurred_at})"
-                detail = f"Spot ({l_spot:,.2f}) broke {plan['naked_pe_be']:,.2f}, but Put OI has not dropped yet ({pe_oi_diff/1e5:+.2f}L). Wait for PE OI to turn negative before buying PE."
-                m4.metric("Verdict", "WAIT PE", "OI Not Dropping")
-                st.warning(f"**{verdict}**\n\n{detail}")
-
-        else:
-            st.session_state[state_key] = {"type": "NO_TRADE", "time": occurred_at}
-            verdict = f"⛔ ACTION: STAY OUT — INSIDE EOD CHOP ZONE ({occurred_at})"
-            detail = f"Spot ({l_spot:,.2f}) is inside {plan['naked_pe_be']:,.2f} – {plan['naked_ce_be']:,.2f}. Option writers are winning theta decay—do not buy CE or PE yet."
-            m4.metric("Verdict", "NO TRADE", "Inside Chop Zone")
-            st.info(f"**{verdict}**\n\n{detail}")
-
-
-
-
-def render_oi_charts(sub_df: pd.DataFrame, atm_strike: float, index_name: str, strike_window: str):
-    st.markdown(f"#### 📊 Visual OI & Intraday OI Shift ({index_name} — {strike_window})")
-
-    chart_df = sub_df.copy()
-    if strike_window == "All Strikes":
-        strikes = sorted(chart_df["Strike"].unique())
-        if atm_strike in strikes:
-            idx = strikes.index(atm_strike)
-            allowed = set(strikes[max(0, idx - 10) : min(len(strikes), idx + 11)])
-            chart_df = chart_df[chart_df["Strike"].isin(allowed)]
-
-    piv_oi = (
-        chart_df.pivot_table(index="Strike", columns="Option_Type", values="OI", aggfunc="sum")
-        .fillna(0)
-        / 1e5
-    )
-    piv_oi.index = piv_oi.index.astype(int).astype(str)
-    piv_oi = piv_oi.rename(columns={"CE": "Call OI (L)", "PE": "Put OI (L)"})
-
-    piv_chg = (
-        chart_df.pivot_table(index="Strike", columns="Option_Type", values="OI_Chg", aggfunc="sum")
-        .fillna(0)
-        / 1e5
-    )
-    piv_chg.index = piv_chg.index.astype(int).astype(str)
-    piv_chg = piv_chg.rename(columns={"CE": "Call OI Chg (L)", "PE": "Put OI Chg (L)"})
-
-    col_c1, col_c2 = st.columns(2)
-
-    with col_c1:
-        st.caption("**Total Open Interest (in Lakhs)**")
-        cols_oi = [c for c in ["Call OI (L)", "Put OI (L)"] if c in piv_oi.columns]
-        st.bar_chart(
-            piv_oi[cols_oi],
-            color=["#ef5350", "#26a69a"][: len(cols_oi)],
-            stack=False,
-            height=320,
-        )
-
-    with col_c2:
-        st.caption("**Intraday OI Change (in Lakhs)**")
-        cols_chg = [c for c in ["Call OI Chg (L)", "Put OI Chg (L)"] if c in piv_chg.columns]
-        st.bar_chart(
-            piv_chg[cols_chg],
-            color=["#ff7043", "#66bb6a"][: len(cols_chg)],
-            stack=False,
-            height=320,
-        )
-
-
-def render_multiday_comparison(
-    df: pd.DataFrame, index_name: str, selected_expiry: str, curr_date: str, prev_date: str, strike_window: str
+# =====================================================================
+# DEDICATED DEEP STUDY SHEET (SEPARATE TAB — ALL 5 STUDY MODULES)
+# =====================================================================
+def render_deep_study_sheet(
+    df_all: pd.DataFrame,
+    df_date: pd.DataFrame,
+    plan: dict,
+    selected_date: str,
+    strike_window: str,
 ):
-    curr_raw = df[(df["Trade_Date"] == curr_date) & (df["Index"] == index_name) & (df["Expiry"] == selected_expiry)].copy()
-    prev_raw = df[(df["Trade_Date"] == prev_date) & (df["Index"] == index_name) & (df["Expiry"] == selected_expiry)].copy()
+    """Renders the complete 5-module institutional study sheet in a separate tab without disturbing the main layout."""
+    idx_name = plan["index"]
+    expiry = plan["expiry"]
+    spot = plan["spot"]
+    atm = plan["atm_strike"]
+    step = plan["strike_step"]
+    sub = plan["filtered_sub"]
+    raw_sub = plan["raw_sub"]
 
-    if curr_raw.empty or prev_raw.empty:
-        st.info(f"Contract expiry `{selected_expiry}` is not present on both `{prev_date}` and `{curr_date}`.")
-        return
-
-    curr_sub, curr_spot, atm_strike = filter_strike_window(curr_raw, strike_window)
-    prev_sub = prev_raw[prev_raw["Strike"].isin(curr_sub["Strike"].unique())].copy()
-
-    prev_spot = float(prev_raw["Spot"].iloc[0]) if prev_raw["Spot"].iloc[0] > 0 else curr_spot
-    spot_diff = curr_spot - prev_spot
-
-    st.markdown(
-        f"**Spot Shift (`{prev_date}` → `{curr_date}`):** `{prev_spot:,.2f}` → **`{curr_spot:,.2f}`** (`{spot_diff:+,.2f} pts`)"
+    st.markdown(f"### 📚 Complete Institutional Study Sheet — `{idx_name}` (EOD: `{selected_date}` | Expiry: `{expiry}`)")
+    st.caption(
+        "Structured study breakdown covering Activity Rules, Straddle/Trap Zones, Top-10 Rupee Turnover, "
+        "Strike-Level OI Additions (≥ 5%), and Post-EOD Outcome Review."
     )
 
-    merged = pd.merge(
-        prev_sub[["Strike", "Option_Type", "Close", "OI"]],
-        curr_sub[["Strike", "Option_Type", "Close", "OI", "Activity"]],
-        on=["Strike", "Option_Type"],
-        suffixes=("_Prev", "_Curr"),
-    )
+    # -----------------------------------------------------------------
+    # MODULE 1: IDEAL ACTIVITY COMBINATIONS FOR OPTION BUYERS
+    # -----------------------------------------------------------------
+    with st.expander("📘 Module 1: Ideal 'Activity' Combinations & Reference Rules for Option Buyers", expanded=True):
+        c_act1, c_act2 = st.columns([1.15, 1])
+        with c_act1:
+            st.markdown("#### The 4 Core Institutional Activity Terms")
+            ref_terms = pd.DataFrame([
+                {"Activity Term": "Option Buying (Long Buildup)", "Price (Chg%)": "Positive (+)", "OI (OI_Chg)": "Positive (+)", "Institutional Action": "Aggressive buyers entering fresh contracts expecting directional move."},
+                {"Activity Term": "Option Writing (Short Buildup)", "Price (Chg%)": "Negative (-)", "OI (OI_Chg)": "Positive (+)", "Institutional Action": "Sellers dumping options for premium, building ceiling (CE) or floor (PE)."},
+                {"Activity Term": "Short Covering", "Price (Chg%)": "Positive (+)", "OI (OI_Chg)": "Negative (-)", "Institutional Action": "Trapped option sellers buying back shorts at a loss, fueling sharp spikes."},
+                {"Activity Term": "Long Unwinding", "Price (Chg%)": "Negative (-)", "OI (OI_Chg)": "Negative (-)", "Institutional Action": "Option buyers booking profits or cutting losses, reducing open contracts."},
+            ])
+            st.dataframe(ref_terms, use_container_width=True, hide_index=True)
 
-    if merged.empty:
-        st.info("No overlapping strikes found between the two dates.")
-        return
+        with c_act2:
+            st.markdown("#### High-Probability CE & PE Combinations")
+            st.success(
+                "**A. Perfect Upside Setup (Best for Buying CE)**\n"
+                "- **Standalone:** `Option Buying` or `Short Covering` in ATM/OTM CE.\n"
+                "- **CE + PE Combo:** **CE Short Covering** (`Price +`, `OI -`) **+** **PE Option Writing** (`Price -`, `OI +`)."
+            )
+            st.error(
+                "**B. Perfect Downside Setup (Best for Buying PE)**\n"
+                "- **Standalone:** `Option Buying` or `Short Covering` in ATM/OTM PE.\n"
+                "- **CE + PE Combo:** **PE Short Covering** (`Price +`, `OI -`) **+** **CE Option Writing** (`Price -`, `OI +`)."
+            )
+            st.warning(
+                "**C. The Trap Setup (Avoid Buying)**\n"
+                "- **CE Option Writing + PE Option Writing:** Both premiums drop while OI rises. Writers pin the index for theta decay."
+            )
 
-    merged["Price_Diff"] = (merged["Close_Curr"] - merged["Close_Prev"]).round(2)
-    merged["OI_Shift_Lakh"] = ((merged["OI_Curr"] - merged["OI_Prev"]) / 1e5).round(2)
-    merged["Prev_OI_Lakh"] = (merged["OI_Prev"] / 1e5).round(2)
-    merged["Curr_OI_Lakh"] = (merged["OI_Curr"] / 1e5).round(2)
+    # -----------------------------------------------------------------
+    # MODULE 2: INDEX BATTLEGROUND & STRADDLE / TRAP ZONE MATRIX
+    # -----------------------------------------------------------------
+    with st.expander(f"📐 Module 2: {idx_name} Battleground & Straddle / Trap Zone Matrix (`{int(atm)}` ATM)", expanded=True):
+        near_strikes = [atm - step, atm, atm + step]
+        bg_rows = []
+        for k in near_strikes:
+            ce_r = raw_sub[(raw_sub["Strike"] == k) & (raw_sub["Option_Type"] == "CE")]
+            pe_r = raw_sub[(raw_sub["Strike"] == k) & (raw_sub["Option_Type"] == "PE")]
+            if not ce_r.empty and not pe_r.empty:
+                c_cls = float(ce_r["Close"].iloc[0])
+                p_cls = float(pe_r["Close"].iloc[0])
+                c_oi = float(ce_r["OI"].iloc[0]) / 1e5
+                p_oi = float(pe_r["OI"].iloc[0]) / 1e5
+                c_chg = float(ce_r["OI_Chg"].iloc[0]) / 1e5
+                p_chg = float(pe_r["OI_Chg"].iloc[0]) / 1e5
+                bg_rows.append({
+                    "Strike": int(k),
+                    "Role": "ATM Anchor" if k == atm else ("Lower Step" if k < atm else "Upper Step"),
+                    "CE Close": round(c_cls, 2),
+                    "CE Total OI (L)": round(c_oi, 2),
+                    "CE OI Chg (L)": round(c_chg, 2),
+                    "CE Activity": ce_r["Activity"].iloc[0],
+                    "PE Close": round(p_cls, 2),
+                    "PE Total OI (L)": round(p_oi, 2),
+                    "PE OI Chg (L)": round(p_chg, 2),
+                    "PE Activity": pe_r["Activity"].iloc[0],
+                    "Straddle Range": f"{k - (c_cls + p_cls):,.1f} – {k + (c_cls + p_cls):,.1f}",
+                })
 
-    merged["Abs_Shift"] = merged["OI_Shift_Lakh"].abs()
-    top_shifts = (
-        merged.sort_values(by="Abs_Shift", ascending=False)
-        .head(12)
-        .sort_values(by=["Strike", "Option_Type"], ascending=[False, True])
-    )
+        if bg_rows:
+            st.markdown(f"**1. Immediate 3-Strike Battleground Around Spot (`{spot:,.2f}`)**")
+            st.dataframe(pd.DataFrame(bg_rows), use_container_width=True, hide_index=True)
 
-    display_df = top_shifts[[
-        "Strike", "Option_Type", "Close_Prev", "Close_Curr", "Price_Diff",
-        "Prev_OI_Lakh", "Curr_OI_Lakh", "OI_Shift_Lakh", "Activity"
-    ]].rename(columns={
-        "Option_Type": "Type",
-        "Close_Prev": f"Close ({prev_date})",
-        "Close_Curr": f"Close ({curr_date})",
-        "Price_Diff": "Prem Chg",
-        "Prev_OI_Lakh": f"OI ({prev_date}) L",
-        "Curr_OI_Lakh": f"OI ({curr_date}) L",
-        "OI_Shift_Lakh": "Multi-Day OI Shift (L)",
-    })
+        st.markdown(f"**2. Exact Writer Breakeven & Trap Zones for `{int(atm)}` Strike (`Straddle: {plan['straddle_prem']:.2f} pts`)**")
+        trap_matrix = pd.DataFrame([
+            {
+                "Zone Type": "Upper Straddle Trap (Full Squeeze)",
+                "Formula": f"{int(atm)} + {plan['straddle_prem']:.2f}",
+                "Exact Level": round(plan["upper_straddle_trap"], 2),
+                "Market Significance Next Session": "Straddle writers hit max loss; triggers aggressive Call short-covering.",
+            },
+            {
+                "Zone Type": "Naked Call Writer Breakeven",
+                "Formula": f"{int(atm)} + {plan['atm_ce_close']:.2f}",
+                "Exact Level": round(plan["naked_ce_be"], 2),
+                "Market Significance Next Session": f"Standalone {int(atm)} CE writers start losing money above here (CE Buy Trigger).",
+            },
+            {
+                "Zone Type": "Anchor Strike (ATM / Max Pain)",
+                "Formula": "—",
+                "Exact Level": int(atm),
+                "Market Significance Next Session": f"Maximum theta-decay pin zone (EOD Spot: {spot:,.2f} | Max Pain: {int(plan['max_pain'])}).",
+            },
+            {
+                "Zone Type": "Naked Put Writer Breakeven",
+                "Formula": f"{int(atm)} - {plan['atm_pe_close']:.2f}",
+                "Exact Level": round(plan["naked_pe_be"], 2),
+                "Market Significance Next Session": f"Standalone {int(atm)} PE writers enter loss below here (PE Buy Trigger).",
+            },
+            {
+                "Zone Type": "Lower Straddle Trap (Full Squeeze)",
+                "Formula": f"{int(atm)} - {plan['straddle_prem']:.2f}",
+                "Exact Level": round(plan["lower_straddle_trap"], 2),
+                "Market Significance Next Session": "Straddle writers hit max loss; triggers Put writer panic unwinding.",
+            },
+        ])
+        st.dataframe(trap_matrix, use_container_width=True, hide_index=True)
 
-    st.dataframe(display_df, use_container_width=True, hide_index=True)
+    # -----------------------------------------------------------------
+    # MODULE 3: TOP-10 INSTITUTIONAL TURNOVER STRUCTURAL BREAKDOWN
+    # -----------------------------------------------------------------
+    with st.expander(f"💰 Module 3: Top-10 {idx_name} Contracts by Institutional Turnover (`Cr`)", expanded=True):
+        top10_turn = sub.sort_values(by="Cr", ascending=False).head(10).copy()
+        if not top10_turn.empty:
+            t_ce_chg = top10_turn[top10_turn["Option_Type"] == "CE"]["OI_Chg"].sum()
+            t_pe_chg = top10_turn[top10_turn["Option_Type"] == "PE"]["OI_Chg"].sum()
+            chg_pcr = round(t_pe_chg / t_ce_chg, 2) if t_ce_chg > 0 else 0.0
+            writing_cnt = int((top10_turn["Activity"] == "Option Writing").sum())
 
+            m_t1, m_t2, m_t3 = st.columns(3)
+            m_t1.metric("Top-10 Option Writing Share", f"{writing_cnt} / 10 Contracts")
+            m_t2.metric("Top-10 Fresh OI Shift (`Chg PCR`)", f"{chg_pcr}", f"PE: {t_pe_chg/1e5:+.2f}L vs CE: {t_ce_chg/1e5:+.2f}L")
+            m_t3.metric("Highest Rupee Turnover", plan["top_turn_label"], f"₹{plan['top_turn_cr']:,.2f} Cr")
 
+            def assign_turn_role(row):
+                k = row["Strike"]
+                opt = row["Option_Type"]
+                act = row["Activity"]
+                if opt == "CE" and k <= spot - step and act == "Option Writing":
+                    return "⚠️ Deep ITM Call Writing (Caps upside; favors PE breakdown)"
+                if opt == "PE" and k >= spot + step and act == "Option Writing":
+                    return "🚀 Deep ITM Put Writing (Strong floor; favors CE breakout)"
+                if k == atm and opt == "CE":
+                    return "Primary ATM Overhead Resistance"
+                if k == atm and opt == "PE":
+                    return "Primary ATM Pivot Floor"
+                if opt == "CE":
+                    return "Overhead Call Resistance / Squeeze Wall"
+                return "Downside Put Support / Defense Floor"
+
+            top10_display = pd.DataFrame({
+                "Strike & Type": top10_turn["Strike"].astype(int).astype(str) + " " + top10_turn["Option_Type"],
+                "Close": top10_turn["Close"].round(2),
+                "Chg%": top10_turn["Chg%"].round(2),
+                "Turnover (Cr)": top10_turn["Cr"].round(2),
+                "Total OI (L)": (top10_turn["OI"] / 1e5).round(2),
+                "Fresh OI_Chg (L)": (top10_turn["OI_Chg"] / 1e5).round(2),
+                "Activity": top10_turn["Activity"],
+                "Institutional Role": top10_turn.apply(assign_turn_role, axis=1),
+            })
+            st.dataframe(top10_display, use_container_width=True, hide_index=True)
+
+            # Hidden Clues Summary Box
+            ce_squeeze_strikes = top10_turn[top10_turn["Option_Type"] == "CE"]
+            pe_break_strikes = top10_turn[top10_turn["Option_Type"] == "PE"]
+            ce_sq_oi = ce_squeeze_strikes["OI_Chg"].sum() / 1e5
+            pe_br_oi = pe_break_strikes["OI_Chg"].sum() / 1e5
+            st.info(
+                f"**Hidden Clues from Top-10 Turnover:**\n"
+                f"- **Upside Squeeze Fuel (`> {int(atm)}`):** Top-10 CE contracts hold **{ce_sq_oi:+.2f} Lakh** fresh Call OI. "
+                f"A sustained breakout above **`{plan['naked_ce_be']:,.2f}`** traps these Call writers simultaneously.\n"
+                f"- **Downside Breakdown Fuel (`< {int(atm)}`):** Top-10 PE contracts hold **{pe_br_oi:+.2f} Lakh** fresh Put OI. "
+                f"A break below **`{plan['naked_pe_be']:,.2f}`** forces Put-writer unwinding."
+            )
+
+    # -----------------------------------------------------------------
+    # MODULE 4: STRIKE-LEVEL OI DRILL-DOWN (OI_ACTION >= 5% ADDITION)
+    # -----------------------------------------------------------------
+    with st.expander(f"🧱 Module 4: Strike-Level OI Drill-Down (`OI_ACTION >= 5%` Addition — Top 10 Fresh Additions)", expanded=True):
+        drill = sub.copy()
+        drill["Prev_OI"] = drill["OI"] - drill["OI_Chg"]
+        drill["OI_CHG_%"] = np.where(
+            drill["Prev_OI"] > 0, (drill["OI_Chg"] / drill["Prev_OI"]) * 100, 0.0
+        )
+        drill_add = drill[drill["OI_CHG_%"] >= 5.0].sort_values(by="OI_Chg", ascending=False).head(10).copy()
+
+        s_ce_txt = (
+            f"{int(plan['strongest_ce_row']['Strike'])} CE ({plan['strongest_ce_row']['OI']/1e5:.2f}L OI)"
+            if plan["strongest_ce_row"] is not None else "N/A"
+        )
+        s_pe_txt = (
+            f"{int(plan['strongest_pe_row']['Strike'])} PE ({plan['strongest_pe_row']['OI']/1e5:.2f}L OI)"
+            if plan["strongest_pe_row"] is not None else "N/A"
+        )
+
+        macro_tbl = pd.DataFrame([
+            {"Metric": "Institutional Bias", "Value": f"{plan['regime'].split('(')[0].strip()} (PCR: {plan['pcr']})", "Institutional Interpretation": "PCR < 0.85 caps upside rallies; PCR > 1.15 builds buy-on-dips support."},
+            {"Metric": "Max Pain Strike", "Value": f"{int(plan['max_pain'])} (Spot: {spot:,.2f})", "Institutional Interpretation": "Equilibrium strike where option writers achieve maximum net profit."},
+            {"Metric": "Strongest Put Floor", "Value": f"{s_pe_txt} | Net PE Chg: {plan['net_pe_oi_chg']/1e5:+.2f}L", "Institutional Interpretation": "Primary downside support defense across the selected window."},
+            {"Metric": "Strongest Call Wall", "Value": f"{s_ce_txt} | Net CE Chg: {plan['net_ce_oi_chg']/1e5:+.2f}L", "Institutional Interpretation": "Primary positional resistance ceiling across the selected window."},
+        ])
+        st.dataframe(macro_tbl, use_container_width=True, hide_index=True)
+
+        if not drill_add.empty:
+            def classify_oi_action(pct):
+                return "Massive Addition" if pct >= 25.0 else "Addition"
+
+            def assign_strategic_purpose(row):
+                k = row["Strike"]
+                opt = row["Option_Type"]
+                cls = row["Close"]
+                if cls < 5.0:
+                    return f"Deep OTM hedge / margin-benefit wing (₹{cls:.2f})"
+                if k == atm and opt == "CE":
+                    return "Immediate ATM resistance wall"
+                if k == atm and opt == "PE":
+                    return "ATM Put anchor floor"
+                if opt == "PE" and k < atm:
+                    return "Downside support staircase / cushion"
+                if opt == "CE" and k > atm:
+                    return "Overhead Call resistance wall"
+                return "In-the-money positional adjustment"
+
+            drill_display = pd.DataFrame({
+                "Rank": range(1, len(drill_add) + 1),
+                "Strike & Type": drill_add["Strike"].astype(int).astype(str) + " " + drill_add["Option_Type"],
+                "Close": drill_add["Close"].round(2),
+                "Prev OI (L)": (drill_add["Prev_OI"] / 1e5).round(2),
+                "Total OI (L)": (drill_add["OI"] / 1e5).round(2),
+                "Fresh CHG_IN_OI": drill_add["OI_Chg"].astype(int),
+                "OI_CHG_%": drill_add["OI_CHG_%"].round(2).astype(str) + "%",
+                "OI_ACTION": drill_add["OI_CHG_%"].apply(classify_oi_action),
+                "Strategic Purpose": drill_add.apply(assign_strategic_purpose, axis=1),
+            })
+            st.dataframe(drill_display, use_container_width=True, hide_index=True)
+
+    # -----------------------------------------------------------------
+    # MODULE 5: POST-EOD OUTCOME REVIEW (HOW EOD LEVELS PLAYED OUT)
+    # -----------------------------------------------------------------
+    with st.expander(f"📝 Module 5: Post-EOD Outcome Review — How `{selected_date}` Levels Played Out", expanded=True):
+        later_dates = sorted([d for d in df_all["Trade_Date"].unique() if d > selected_date])
+        live_cache = st.session_state.get(f"live_cache_{idx_name}", {})
+
+        if later_dates:
+            next_dt = later_dates[0]
+            next_sub = df_all[
+                (df_all["Trade_Date"] == next_dt)
+                & (df_all["Index"] == idx_name)
+                & (df_all["Expiry"] == expiry)
+            ]
+            if not next_sub.empty:
+                next_spot = float(next_sub["Spot"].iloc[0])
+                move_pts = next_spot - spot
+                if next_spot > plan["naked_ce_be"]:
+                    outcome = f"🟢 **Upside Breakout Confirmed on `{next_dt}`:** Spot rallied `{move_pts:+,.2f} pts` to **`{next_spot:,.2f}`**, breaking above EOD CE Breakeven (`{plan['naked_ce_be']:,.2f}`) and trapping Call writers."
+                elif next_spot < plan["naked_pe_be"]:
+                    outcome = f"🔴 **Downside Breakdown Confirmed on `{next_dt}`:** Spot fell `{move_pts:+,.2f} pts` to **`{next_spot:,.2f}`**, slicing below EOD PE Breakeven (`{plan['naked_pe_be']:,.2f}`) and forcing Put-writer unwinding."
+                else:
+                    outcome = f"⛔ **Rangebound Pin Held on `{next_dt}`:** Spot settled at **`{next_spot:,.2f}`** (`{move_pts:+,.2f} pts`), staying inside the EOD No-Trade Chop Zone (`{plan['naked_pe_be']:,.2f}` – `{plan['naked_ce_be']:,.2f}`)."
+                st.markdown(outcome)
+        elif live_cache and "live_spot" in live_cache:
+            l_spot = live_cache["live_spot"]
+            move_pts = l_spot - spot
+            st.markdown(
+                f"⚡ **Live Fyers Comparison (`{live_cache['exch_time_ist']}`):** "
+                f"Spot moved from EOD `{spot:,.2f}` to **`{l_spot:,.2f}`** (`{move_pts:+,.2f} pts`) "
+                f"against EOD Breakevens (`{plan['naked_pe_be']:,.2f}` – `{plan['naked_ce_be']:,.2f}`)."
+            )
+        else:
+            st.info(
+                f"`{selected_date}` is the latest EOD file loaded. Upload the next session's Bhavcopy or click "
+                "**Fetch Live Fyers Quotes** in Tab 1 to automatically log how these levels played out."
+            )
+
+# =====================================================================
+# MAIN RENDERER (WITH SEPARATE TABS — EXISTING LAYOUT PRESERVED)
+# =====================================================================
 def render_combined_action_plan(df: pd.DataFrame, client_id: str = "", access_token: str = ""):
     st.markdown("---")
     show_plan = st.toggle(
-        "🎯 Toggle Complete Option Buying Action Plan (CE/PE Levels, Traps & Live Validator)",
+        "🎯 Toggle Complete Option Buying Action Plan (CE/PE Levels, Traps & Study Sheet)",
         value=True,
         key="toggle_master_action_plan",
     )
@@ -850,126 +896,138 @@ def render_combined_action_plan(df: pd.DataFrame, client_id: str = "", access_to
         st.info(f"No option chain rows available for {selected_idx}.")
         return
 
-    render_live_fyers_validator(plan, client_id, access_token)
-    st.markdown("---")
+    # Separate Tab View so your existing layout stays 100% untouched
+    tab_action, tab_study = st.tabs([
+        f"🎯 {selected_idx} Live & EOD Action Plan",
+        f"📚 {selected_idx} Deep Study Sheet (All 5 Modules)",
+    ])
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric(
-        label=f"{plan['index']} EOD Spot (Exp: {plan['expiry']})",
-        value=f"{plan['spot']:,.2f}",
-        delta=f"Max Pain: {int(plan['max_pain'])} ({strike_window})",
-    )
-    c2.metric(
-        label=f"ATM {int(plan['atm_strike'])} Straddle",
-        value=f"{plan['straddle_prem']:.2f} pts",
-        delta=f"PCR: {plan['pcr']}",
-    )
-    c3.metric(
-        label="CE Breakout Trigger",
-        value=f"> {plan['naked_ce_be']:,.2f}",
-        delta=f"ATM CE: {plan['atm_ce_act']}",
-    )
-    c4.metric(
-        label="PE Breakdown Trigger",
-        value=f"< {plan['naked_pe_be']:,.2f}",
-        delta=f"ATM PE: {plan['atm_pe_act']}",
-    )
+    with tab_action:
+        render_live_fyers_validator(plan, client_id, access_token)
+        st.markdown("---")
 
-    if "ILLIQUID" in plan["regime"]:
-        st.error(f"**EOD Regime:** {plan['regime']} — **{plan['primary_bias']}**")
-        return
-    elif "TRAP" in plan["regime"]:
-        st.warning(f"**EOD Regime:** {plan['regime']} | **EOD Edge:** {plan['primary_bias']}")
-    else:
-        st.success(f"**EOD Regime:** {plan['regime']} | **EOD Edge:** {plan['primary_bias']}")
-
-    col_chop, col_ce, col_pe = st.columns(3)
-
-    with col_chop:
-        st.markdown("#### ⛔ 1. No-Trade Chop Zone")
-        st.info(
-            f"**Zone:** `{plan['naked_pe_be']:,.2f}` to `{plan['naked_ce_be']:,.2f}`\n\n"
-            f"- Spot is pinned near **Max Pain (`{int(plan['max_pain'])}`)**.\n"
-            f"- ATM `{int(plan['atm_strike'])} CE` (`{plan['atm_ce_close']:.2f}`) & "
-            f"`PE` (`{plan['atm_pe_close']:.2f}`) decay rapidly inside this band.\n"
-            f"- **Rule:** Do NOT buy options at 09:15 AM inside this corridor."
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric(
+            label=f"{plan['index']} EOD Spot (Exp: {plan['expiry']})",
+            value=f"{plan['spot']:,.2f}",
+            delta=f"Max Pain: {int(plan['max_pain'])} ({strike_window})",
+        )
+        c2.metric(
+            label=f"ATM {int(plan['atm_strike'])} Straddle",
+            value=f"{plan['straddle_prem']:.2f} pts",
+            delta=f"PCR: {plan['pcr']}",
+        )
+        c3.metric(
+            label="CE Breakout Trigger",
+            value=f"> {plan['naked_ce_be']:,.2f}",
+            delta=f"ATM CE: {plan['atm_ce_act']}",
+        )
+        c4.metric(
+            label="PE Breakdown Trigger",
+            value=f"< {plan['naked_pe_be']:,.2f}",
+            delta=f"ATM PE: {plan['atm_pe_act']}",
         )
 
-    with col_ce:
-        st.markdown("#### 🟢 2. When to Buy CE (Upside)")
-        st.success(
-            f"**Entry Trigger:** Spot sustains above **`{plan['naked_ce_be']:,.2f}`**\n\n"
-            f"- **Confirmation:** `{int(plan['atm_strike'])} CE` breaks above **`{plan['atm_ce_close']:.2f}`** "
-            f"and OI (`{plan['atm_ce_oi']/1e5:.2f}L`) drops (**Short Covering**).\n"
-            f"- **Target 1:** `{plan['upper_straddle_trap']:,.2f}` (Full Straddle Trap)\n"
-            f"- **Target 2:** `{plan['ultimate_ce_wall']:,.2f}` (Major Call Wall)"
-        )
+        if "ILLIQUID" in plan["regime"]:
+            st.error(f"**EOD Regime:** {plan['regime']} — **{plan['primary_bias']}**")
+        else:
+            if "TRAP" in plan["regime"]:
+                st.warning(f"**EOD Regime:** {plan['regime']} | **EOD Edge:** {plan['primary_bias']}")
+            else:
+                st.success(f"**EOD Regime:** {plan['regime']} | **EOD Edge:** {plan['primary_bias']}")
 
-    with col_pe:
-        st.markdown("#### 🔴 3. When to Buy PE (Downside)")
-        st.error(
-            f"**Entry Trigger:** Spot breaks below **`{plan['naked_pe_be']:,.2f}`**\n\n"
-            f"- **Confirmation:** `{int(plan['atm_strike'])} PE` breaks above **`{plan['atm_pe_close']:.2f}`** "
-            f"and OI (`{plan['atm_pe_oi']/1e5:.2f}L`) unwinds.\n"
-            f"- **Target 1:** `{plan['lower_straddle_trap']:,.2f}` (Full Straddle Trap)\n"
-            f"- **Target 2:** `{plan['ultimate_pe_wall']:,.2f}` (Major Put Floor)"
-        )
+            col_chop, col_ce, col_pe = st.columns(3)
 
-    with st.expander("🔍 View Hidden Institutional Clues (Turnover & Net OI Flow)", expanded=True):
-        clue_lines = [
-            f"- **Highest Rupee Turnover Strike:** `{plan['top_turn_label']}` with **₹{plan['top_turn_cr']:,.2f} Cr** turnover.",
-            f"- **Net Intraday OI Shift ({strike_window}):** Net PE OI Change = **`{plan['net_pe_oi_chg']:+,.0f}`** vs. Net CE OI Change = **`{plan['net_ce_oi_chg']:+,.0f}`**.",
-        ]
-        if plan["itm_ce_strikes"]:
-            clue_lines.append(
-                f"- ⚠️ **Deep ITM Call Writing Detected** at `{plan['itm_ce_strikes']}`: "
-                "Institutions sold Calls in-the-money, signaling upside is heavily capped and favoring PE breakdowns."
+            with col_chop:
+                st.markdown("#### ⛔ 1. No-Trade Chop Zone")
+                st.info(
+                    f"**Zone:** `{plan['naked_pe_be']:,.2f}` to `{plan['naked_ce_be']:,.2f}`\n\n"
+                    f"- Spot is pinned near **Max Pain (`{int(plan['max_pain'])}`)**.\n"
+                    f"- ATM `{int(plan['atm_strike'])} CE` (`{plan['atm_ce_close']:.2f}`) & "
+                    f"`PE` (`{plan['atm_pe_close']:.2f}`) decay rapidly inside this band.\n"
+                    f"- **Rule:** Do NOT buy options at 09:15 AM inside this corridor."
+                )
+
+            with col_ce:
+                st.markdown("#### 🟢 2. When to Buy CE (Upside)")
+                st.success(
+                    f"**Entry Trigger:** Spot sustains above **`{plan['naked_ce_be']:,.2f}`**\n\n"
+                    f"- **Confirmation:** `{int(plan['atm_strike'])} CE` breaks above **`{plan['atm_ce_close']:.2f}`** "
+                    f"and OI (`{plan['atm_ce_oi']/1e5:.2f}L`) drops (**Short Covering**).\n"
+                    f"- **Target 1:** `{plan['upper_straddle_trap']:,.2f}` (Full Straddle Trap)\n"
+                    f"- **Target 2:** `{plan['ultimate_ce_wall']:,.2f}` (Major Call Wall)"
+                )
+
+            with col_pe:
+                st.markdown("#### 🔴 3. When to Buy PE (Downside)")
+                st.error(
+                    f"**Entry Trigger:** Spot breaks below **`{plan['naked_pe_be']:,.2f}`**\n\n"
+                    f"- **Confirmation:** `{int(plan['atm_strike'])} PE` breaks above **`{plan['atm_pe_close']:.2f}`** "
+                    f"and OI (`{plan['atm_pe_oi']/1e5:.2f}L`) unwinds.\n"
+                    f"- **Target 1:** `{plan['lower_straddle_trap']:,.2f}` (Full Straddle Trap)\n"
+                    f"- **Target 2:** `{plan['ultimate_pe_wall']:,.2f}` (Major Put Floor)"
+                )
+
+            with st.expander("🔍 View Hidden Institutional Clues (Turnover & Net OI Flow)", expanded=True):
+                clue_lines = [
+                    f"- **Highest Rupee Turnover Strike:** `{plan['top_turn_label']}` with **₹{plan['top_turn_cr']:,.2f} Cr** turnover.",
+                    f"- **Net Intraday OI Shift ({strike_window}):** Net PE OI Change = **`{plan['net_pe_oi_chg']:+,.0f}`** vs. Net CE OI Change = **`{plan['net_ce_oi_chg']:+,.0f}`**.",
+                ]
+                if plan["itm_ce_strikes"]:
+                    clue_lines.append(
+                        f"- ⚠️ **Deep ITM Call Writing Detected** at `{plan['itm_ce_strikes']}`: "
+                        "Institutions sold Calls in-the-money, signaling upside is heavily capped and favoring PE breakdowns."
+                    )
+                if plan["itm_pe_strikes"]:
+                    clue_lines.append(
+                        f"- 🚀 **Deep ITM Put Writing Detected** at `{plan['itm_pe_strikes']}`: "
+                        "Institutions sold Puts in-the-money, signaling aggressive downside defense and favoring CE breakouts."
+                    )
+                if not plan["itm_ce_strikes"] and not plan["itm_pe_strikes"]:
+                    clue_lines.append(
+                        "- **Balanced OTM/ATM Writing:** No aggressive deep ITM option writing detected in Top-10 turnover strikes."
+                    )
+                st.markdown("\n".join(clue_lines))
+
+            render_oi_charts(plan["filtered_sub"], plan["atm_strike"], plan["index"], strike_window)
+
+            other_dates = [d for d in trade_dates if d != selected_date]
+            if other_dates:
+                with st.expander("📊 Multi-Day EOD OI & Premium Shift Comparison", expanded=True):
+                    prev_date = st.selectbox(
+                        f"Compare `{selected_date}` Against Baseline EOD Date:",
+                        options=other_dates,
+                        index=0,
+                        key="multiday_baseline_date",
+                    )
+                    render_multiday_comparison(
+                        df, selected_idx, selected_expiry, selected_date, prev_date, strike_window
+                    )
+
+            col_tbl_hdr, col_tbl_dl = st.columns([3, 1])
+            with col_tbl_hdr:
+                st.markdown(f"#### 📋 Master Cheat-Sheet of Important {plan['index']} Levels ({strike_window})")
+            with col_tbl_dl:
+                csv_data = plan["cheat_sheet_df"].to_csv(index=False).encode("utf-8")
+                st.download_button(
+                    label="📥 Download Cheat-Sheet CSV",
+                    data=csv_data,
+                    file_name=f"{plan['index']}_Action_Plan_{selected_date}.csv",
+                    mime="text/csv",
+                )
+
+            st.dataframe(
+                plan["cheat_sheet_df"],
+                use_container_width=True,
+                hide_index=True,
             )
-        if plan["itm_pe_strikes"]:
-            clue_lines.append(
-                f"- 🚀 **Deep ITM Put Writing Detected** at `{plan['itm_pe_strikes']}`: "
-                "Institutions sold Puts in-the-money, signaling aggressive downside defense and favoring CE breakouts."
-            )
-        if not plan["itm_ce_strikes"] and not plan["itm_pe_strikes"]:
-            clue_lines.append(
-                "- **Balanced OTM/ATM Writing:** No aggressive deep ITM option writing detected in Top-10 turnover strikes."
-            )
-        st.markdown("\n".join(clue_lines))
 
-    render_oi_charts(plan["filtered_sub"], plan["atm_strike"], plan["index"], strike_window)
+    with tab_study:
+        render_deep_study_sheet(df, df_date, plan, selected_date, strike_window)
 
-    other_dates = [d for d in trade_dates if d != selected_date]
-    if other_dates:
-        with st.expander("📊 Multi-Day EOD OI & Premium Shift Comparison", expanded=True):
-            prev_date = st.selectbox(
-                f"Compare `{selected_date}` Against Baseline EOD Date:",
-                options=other_dates,
-                index=0,
-                key="multiday_baseline_date",
-            )
-            render_multiday_comparison(
-                df, selected_idx, selected_expiry, selected_date, prev_date, strike_window
-            )
-
-    col_tbl_hdr, col_tbl_dl = st.columns([3, 1])
-    with col_tbl_hdr:
-        st.markdown(f"#### 📋 Master Cheat-Sheet of Important {plan['index']} Levels ({strike_window})")
-    with col_tbl_dl:
-        csv_data = plan["cheat_sheet_df"].to_csv(index=False).encode("utf-8")
-        st.download_button(
-            label="📥 Download Cheat-Sheet CSV",
-            data=csv_data,
-            file_name=f"{plan['index']}_Action_Plan_{selected_date}.csv",
-            mime="text/csv",
-        )
-
-    st.dataframe(
-        plan["cheat_sheet_df"],
-        use_container_width=True,
-        hide_index=True,
-    )
-
-
+# =====================================================================
+# STANDALONE RUNNER
+# =====================================================================
 if __name__ == "__main__":
     st.set_page_config(page_title="Institutional Option Action Plan", layout="wide")
     st.title("📊 Institutional Option Buying Action Plan + Live Fyers Validator")
