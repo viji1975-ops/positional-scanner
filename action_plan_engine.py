@@ -343,7 +343,6 @@ def read_csv_or_zip(uploaded_file) -> list[pd.DataFrame]:
 
     return dfs
 
-
 def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
     frames = []
 
@@ -353,7 +352,8 @@ def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
             if "FinInstrmTp" not in raw.columns or "OptnTp" not in raw.columns:
                 continue
 
-            sub = raw[raw["FinInstrmTp"].astype(str).str.strip() == "IDO"].copy()
+            inst_col = raw["FinInstrmTp"].astype(str).str.strip()
+            sub = raw[inst_col.isin(["IDO", "STO"])].copy()
             if sub.empty:
                 continue
 
@@ -375,6 +375,7 @@ def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
             )
 
             mapped = pd.DataFrame({
+                "Instrument": sub["FinInstrmTp"].astype(str).str.strip(),
                 "Trade_Date": trade_dt,
                 "Index": sub["TckrSymb"].astype(str).str.strip(),
                 "Expiry": sub["XpryDt"].astype(str).str.strip(),
@@ -400,10 +401,9 @@ def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
 
     combined = pd.concat(frames, ignore_index=True)
     combined = combined.drop_duplicates(
-        subset=["Trade_Date", "Index", "Expiry", "Strike", "Option_Type"]
+        subset=["Instrument", "Trade_Date", "Index", "Expiry", "Strike", "Option_Type"]
     )
     return combined
-
 
 def filter_strike_window(sub: pd.DataFrame, strike_window: str) -> tuple[pd.DataFrame, float, float]:
     spot = float(sub["Spot"].iloc[0]) if sub["Spot"].iloc[0] > 0 else float(sub["Strike"].median())
@@ -1073,6 +1073,153 @@ def render_deep_study_sheet(
                 "**Fetch Live Fyers Quotes** in Tab 1 to automatically log how these levels played out."
             )
             st.info(msg_latest)
+
+# =====================================================================
+# F&O STOCKS 3-CARD ACTION PLAN (IMAGE 2 LAYOUT ONLY)
+# =====================================================================
+def render_stock_options_action_plan(df_all: pd.DataFrame):
+    """Renders ONLY the 3-card Action Plan (Chop Zone, Buy CE, Buy PE) for F&O Stocks."""
+    df_sto = df_all[df_all["Instrument"] == "STO"].copy()
+    if df_sto.empty:
+        return
+
+    st.markdown("---")
+    show_stocks = st.toggle(
+        "📈 Toggle F&O Stocks 3-Card Action Plan (Chop Zone | Buy CE | Buy PE)",
+        value=False,
+        key="toggle_stock_action_plan",
+    )
+    if not show_stocks:
+        return
+
+    st.subheader("📈 F&O Stocks — Pure 3-Card Option Buying Action Plan")
+
+    trade_dates = sorted(df_sto["Trade_Date"].unique(), reverse=True)
+    c_dt, c_mode, c_win = st.columns([1, 2, 1])
+
+    with c_dt:
+        stk_date = st.selectbox("Select Stock EOD Date:", options=trade_dates, index=0, key="stk_eod_date")
+
+    df_stk_dt = df_sto[df_sto["Trade_Date"] == stk_date].copy()
+
+    # Rank all F&O stocks by total rupee turnover (Cr)
+    liq_rank = (
+        df_stk_dt.groupby("Index")["Cr"]
+        .sum()
+        .sort_values(ascending=False)
+    )
+    all_stocks_sorted = list(liq_rank.index)
+
+    with c_mode:
+        filter_mode = st.radio(
+            "Select Stock Basket Mode:",
+            options=[
+                "1) Most Liquid Stocks (Top 15)",
+                "2) Entire F&O Basket",
+                "3) Custom Stocks (5 to 10)",
+                "4) Preferred Watchlist (2 to 5)",
+            ],
+            horizontal=True,
+            key="stk_filter_mode",
+        )
+
+    with c_win:
+        stk_window = st.selectbox(
+            "Strike Window:",
+            options=["±5 Strikes", "±10 Strikes", "All Strikes"],
+            index=0,
+            key="stk_strike_window",
+        )
+
+    # Resolve selected stock tickers based on the 4 modes
+    if filter_mode.startswith("1)"):
+        selected_stocks = all_stocks_sorted[:15]
+    elif filter_mode.startswith("2)"):
+        only_actionable = st.checkbox(
+            "Show only stocks with active CE/PE Momentum Setup (hide pure traps)",
+            value=False,
+            key="stk_entire_filter",
+        )
+        selected_stocks = all_stocks_sorted
+    elif filter_mode.startswith("3)"):
+        default_custom = all_stocks_sorted[:5]
+        selected_stocks = st.multiselect(
+            "Pick 5 to 10 F&O Stocks:",
+            options=sorted(all_stocks_sorted),
+            default=default_custom,
+            max_selections=10,
+            key="stk_custom_multi",
+        )
+    else:
+        default_pref = [s for s in ["GMRAIRPORT", "RELIANCE", "HDFCBANK", "TCS", "INFY"] if s in all_stocks_sorted][:5]
+        if not default_pref:
+            default_pref = all_stocks_sorted[:3]
+        selected_stocks = st.multiselect(
+            "Pick Your 2 to 5 Preferred Stocks:",
+            options=sorted(all_stocks_sorted),
+            default=default_pref,
+            max_selections=5,
+            key="stk_pref_multi",
+        )
+
+    if not selected_stocks:
+        st.info("Select at least one F&O stock above to view its 3-card Action Plan.")
+        return
+
+    st.caption(f"Showing **{len(selected_stocks)}** stock(s) for EOD **`{stk_date}`** (Nearest Active Expiry).")
+
+    for sym in selected_stocks:
+        sym_expiries = sorted(df_stk_dt[df_stk_dt["Index"] == sym]["Expiry"].unique())
+        if not sym_expiries:
+            continue
+        nearest_exp = sym_expiries[0]
+        plan = analyze_index_action_plan(df_stk_dt, sym, nearest_exp, stk_window)
+        if not plan:
+            continue
+
+        if filter_mode.startswith("2)") and locals().get("only_actionable", False):
+            if "TRAP" in plan["regime"] or "ILLIQUID" in plan["regime"]:
+                continue
+
+        # Clean Stock Header Banner
+        st.markdown(
+            f"#### 🔹 `{sym}` | Spot: **`{plan['spot']:,.2f}`** | Exp: `{nearest_exp}` | "
+            f"ATM: `{int(plan['atm_strike'])}` | Regime: **{plan['regime']}** (`{plan['primary_bias']}`)"
+        )
+
+        # Pure 3-Card Layout matching Image 2
+        col_chop, col_ce, col_pe = st.columns(3)
+
+        with col_chop:
+            st.markdown("##### ⛔ 1. No-Trade Chop Zone")
+            st.info(
+                f"**Zone:** `{plan['naked_pe_be']:,.2f}` to `{plan['naked_ce_be']:,.2f}`\n\n"
+                f"- Spot is pinned near **Max Pain (`{plan['max_pain']:,.2f}`)**.\n"
+                f"- ATM `{plan['atm_strike']:g} CE` (`{plan['atm_ce_close']:.2f}`) & "
+                f"`PE` (`{plan['atm_pe_close']:.2f}`) decay rapidly inside this band.\n"
+                f"- **Rule:** Do NOT buy options at 09:15 AM inside this corridor."
+            )
+
+        with col_ce:
+            st.markdown("##### 🟢 2. When to Buy CE (Upside)")
+            st.success(
+                f"**Entry Trigger:** Spot sustains above **`{plan['naked_ce_be']:,.2f}`**\n\n"
+                f"- **Confirmation:** `{plan['atm_strike']:g} CE` breaks above **`{plan['atm_ce_close']:.2f}`** "
+                f"and OI (`{plan['atm_ce_oi']/1e5:.2f}L`) drops (**Short Covering**).\n"
+                f"- **Target 1:** `{plan['upper_straddle_trap']:,.2f}` (Full Straddle Trap)\n"
+                f"- **Target 2:** `{plan['ultimate_ce_wall']:,.2f}` (Major Call Wall)"
+            )
+
+        with col_pe:
+            st.markdown("##### 🔴 3. When to Buy PE (Downside)")
+            st.error(
+                f"**Entry Trigger:** Spot breaks below **`{plan['naked_pe_be']:,.2f}`**\n\n"
+                f"- **Confirmation:** `{plan['atm_strike']:g} PE` breaks above **`{plan['atm_pe_close']:.2f}`** "
+                f"and OI (`{plan['atm_pe_oi']/1e5:.2f}L`) unwinds.\n"
+                f"- **Target 1:** `{plan['lower_straddle_trap']:,.2f}` (Full Straddle Trap)\n"
+                f"- **Target 2:** `{plan['ultimate_pe_wall']:,.2f}` (Major Put Floor)"
+            )
+
 # =====================================================================
 # MAIN RENDERER (WITH SEPARATE TABS — EXISTING LAYOUT PRESERVED)
 # =====================================================================
@@ -1290,6 +1437,19 @@ if __name__ == "__main__":
                 f"{df_combined['Index'].nunique()} indices ({df_combined['Trade_Date'].nunique()} trade date(s))."
             )
             render_combined_action_plan(df_combined, fyers_client_id, fyers_access_token)
+        if all_files:
+        df_combined = parse_bhavcopy_files(all_files)
+        if df_combined.empty:
+            st.error("No Index Options (IDO) or Stock Options (STO) rows found in uploaded files.")
+        else:
+            df_ido = df_combined[df_combined["Instrument"] == "IDO"].copy()
+            sto_count = df_combined[df_combined["Instrument"] == "STO"]["Index"].nunique()
+            st.success(
+                f"Loaded {len(df_combined):,} option contracts ({df_ido['Index'].nunique()} indices + {sto_count} F&O stocks)."
+            )
+            if not df_ido.empty:
+                render_combined_action_plan(df_ido, fyers_client_id, fyers_access_token)
+            render_stock_options_action_plan(df_combined)
     else:
         st.info("👆 Upload your BSE and/or NSE Bhavcopy (.csv or .zip) files above to generate the Action Plan.")
 
