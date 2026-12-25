@@ -1,5 +1,6 @@
 import io
 import zipfile
+from urllib.parse import urlparse, parse_qs
 from datetime import datetime
 import streamlit as st
 import pandas as pd
@@ -13,7 +14,7 @@ except ImportError:
 
 
 # =====================================================================
-# FYERS SYMBOL & EXPIRY HELPERS
+# FYERS AUTHENTICATION & SYMBOL HELPERS
 # =====================================================================
 FYERS_SPOT_MAP = {
     "NIFTY": "NSE:NIFTY50-INDEX",
@@ -32,8 +33,132 @@ MONTH_CODE_MAP = {
 }
 
 
+def build_fyers_login_url(client_id: str, secret_key: str, redirect_uri: str) -> str:
+    """Generates the official Fyers API v3 login URL."""
+    if not FYERS_AVAILABLE or not client_id or not redirect_uri:
+        return ""
+    session = fyersModel.SessionModel(
+        client_id=client_id.strip(),
+        secret_key=secret_key.strip() if secret_key else "placeholder",
+        redirect_uri=redirect_uri.strip(),
+        response_type="code",
+        grant_type="authorization_code",
+    )
+    return session.generate_authcode()
+
+
+def generate_fyers_access_token(
+    client_id: str, secret_key: str, redirect_uri: str, redirected_input: str
+) -> tuple[bool, str]:
+    """Extracts auth_code from full redirected URL or raw string and exchanges for access_token."""
+    if not FYERS_AVAILABLE:
+        return False, "fyers-apiv3 package is not installed in requirements.txt."
+
+    raw_val = redirected_input.strip()
+    if not raw_val:
+        return False, "Please paste the full redirected URL first."
+
+    # Extract auth_code whether full URL or partial query string was pasted
+    auth_code = ""
+    if "auth_code=" in raw_val:
+        parsed = urlparse(raw_val if "://" in raw_val else f"https://dummy.com?{raw_val.lstrip('?')}")
+        qs = parse_qs(parsed.query)
+        auth_code = qs.get("auth_code", [""])[0]
+    else:
+        auth_code = raw_val.split("&")[0]
+
+    if not auth_code:
+        return False, "Could not find 'auth_code' in the pasted URL."
+
+    try:
+        session = fyersModel.SessionModel(
+            client_id=client_id.strip(),
+            secret_key=secret_key.strip(),
+            redirect_uri=redirect_uri.strip(),
+            response_type="code",
+            grant_type="authorization_code",
+        )
+        session.set_token(auth_code)
+        resp = session.generate_token()
+        if resp.get("s") == "ok" and resp.get("access_token"):
+            return True, resp["access_token"]
+        return False, f"Token error: {resp.get('message', resp)}"
+    except Exception as e:
+        return False, f"Exception: {e}"
+
+
+def render_fyers_sidebar() -> tuple[str, str]:
+    """Renders the exact Fyers Broker Settings & Token Generator sidebar."""
+    with st.sidebar:
+        st.header("🔌 Fyers Broker Settings")
+
+        client_id = st.text_input(
+            "Fyers App ID (Client ID)",
+            value=st.session_state.get("fyers_client_id", ""),
+            placeholder="e.g., XXXXX-100",
+            key="fyers_client_id_input",
+        )
+        st.session_state["fyers_client_id"] = client_id
+
+        with st.expander("🔑 Generate Today's Fyers Access Token", expanded=True):
+            secret_id = st.text_input(
+                "Fyers Secret ID",
+                type="password",
+                value=st.session_state.get("fyers_secret_id", ""),
+                key="fyers_secret_id_input",
+            )
+            st.session_state["fyers_secret_id"] = secret_id
+
+            redirect_uri = st.text_input(
+                "Redirect URI",
+                value=st.session_state.get("fyers_redirect_uri", "https://127.0.0.1"),
+                key="fyers_redirect_uri_input",
+            )
+            st.session_state["fyers_redirect_uri"] = redirect_uri
+
+            if FYERS_AVAILABLE and client_id.strip() and redirect_uri.strip():
+                login_url = build_fyers_login_url(client_id, secret_id, redirect_uri)
+                st.markdown(f"**1.** [Click here to Login to Fyers]({login_url})")
+            else:
+                st.markdown("**1.** *Enter App ID & Redirect URI to enable Login Link*")
+
+            redirected_url = st.text_input(
+                "2. Paste full redirected URL here:",
+                value="",
+                placeholder="https://127.0.0...",
+                key="fyers_redirected_url_input",
+            )
+
+            if st.button("Generate Access Token", use_container_width=True):
+                if not client_id.strip() or not secret_id.strip():
+                    st.error("Please enter both Fyers App ID and Fyers Secret ID.")
+                else:
+                    ok, result = generate_fyers_access_token(
+                        client_id, secret_id, redirect_uri, redirected_url
+                    )
+                    if ok:
+                        st.session_state["fyers_generated_token"] = result
+                        st.success("Access Token generated and active!")
+                    else:
+                        st.error(result)
+
+        direct_token = st.text_input(
+            "Or Paste Access Token Directly",
+            type="password",
+            value=st.session_state.get("fyers_generated_token", ""),
+            key="fyers_direct_token_input",
+        )
+
+        active_token = direct_token.strip() or st.session_state.get("fyers_generated_token", "")
+        if active_token:
+            st.caption("🟢 Fyers Token Ready for Live Validation")
+        elif not FYERS_AVAILABLE:
+            st.caption("⚠️ Add `fyers-apiv3` to `requirements.txt` for live feed.")
+
+        return client_id.strip(), active_token
+
+
 def build_fyers_option_symbol(index_name: str, expiry_str: str, strike: float, opt_type: str) -> str:
-    """Builds standard Fyers v3 weekly/monthly option symbol from Bhavcopy fields."""
     exchange = "BSE" if index_name in ["SENSEX", "BANKEX", "SENSEX50"] else "NSE"
     dt = datetime.strptime(expiry_str.strip(), "%Y-%m-%d")
     yy = dt.strftime("%y")
@@ -42,10 +167,8 @@ def build_fyers_option_symbol(index_name: str, expiry_str: str, strike: float, o
     dd = dt.strftime("%d")
     strike_int = int(strike)
 
-    # Monthly indices (BANKNIFTY, FINNIFTY, MIDCPNIFTY, BANKEX) use YYMMM format
     if index_name in ["BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "BANKEX"]:
         return f"{exchange}:{index_name}{yy}{mmm}{strike_int}{opt_type}"
-    # Weekly indices (NIFTY, SENSEX) use YYMDD format (falls back to YYMMM on monthly expiry)
     return f"{exchange}:{index_name}{yy}{m_code}{dd}{strike_int}{opt_type}"
 
 
@@ -60,7 +183,6 @@ def fetch_fyers_live_status(
     eod_ce_oi: float,
     eod_pe_oi: float,
 ) -> dict:
-    """Fetches live Spot, ATM CE, and ATM PE quotes & OI from Fyers API v3."""
     if not FYERS_AVAILABLE or not client_id or not access_token:
         return {"error": "Fyers SDK not installed or credentials missing."}
 
@@ -92,7 +214,7 @@ def fetch_fyers_live_status(
                 "vol": float(v.get("volume", 0.0)),
             }
 
-        # Fallback to monthly symbol format if weekly symbol returned 0 LTP
+        # Fallback to monthly format if weekly format returns 0 LTP on monthly expiry
         if parsed.get(ce_sym, {}).get("ltp", 0.0) == 0.0:
             dt = datetime.strptime(expiry_str.strip(), "%Y-%m-%d")
             exch = "BSE" if index_name in ["SENSEX", "BANKEX", "SENSEX50"] else "NSE"
@@ -415,12 +537,11 @@ def analyze_index_action_plan(
 
 
 def render_live_fyers_validator(plan: dict, client_id: str, access_token: str):
-    """Compares live Fyers market feed against EOD levels and outputs real-time action adjustment."""
     st.markdown("#### ⚡ Live Market vs. EOD Plan Validator (Fyers API v3)")
 
     if not client_id or not access_token:
         st.info(
-            "Enter your **Fyers App ID** and **Access Token** in the left sidebar to validate "
+            "Generate or paste your **Fyers Access Token** in the left sidebar to validate "
             "whether today's live market is confirming or invalidating these EOD levels."
         )
         return
@@ -478,7 +599,6 @@ def render_live_fyers_validator(plan: dict, client_id: str, access_token: str):
             f"{live['pe_ltp_diff']:+.2f} | OI: {pe_oi_diff/1e5:+.2f}L",
         )
 
-        # Live Action Decision Engine (Confirms or Overrides EOD Plan)
         if l_spot > plan["naked_ce_be"]:
             if l_ce > plan["atm_ce_close"] and ce_oi_diff < 0:
                 verdict = "🟢 ACTION: BUY CE NOW (EOD Call Writers Trapped — Short Covering!)"
@@ -668,7 +788,6 @@ def render_combined_action_plan(df: pd.DataFrame, client_id: str = "", access_to
         st.info(f"No option chain rows available for {selected_idx}.")
         return
 
-    # Live Market Validator Block (Confirms or Flips EOD Bias)
     render_live_fyers_validator(plan, client_id, access_token)
     st.markdown("---")
 
@@ -793,12 +912,7 @@ if __name__ == "__main__":
     st.set_page_config(page_title="Institutional Option Action Plan", layout="wide")
     st.title("📊 Institutional Option Buying Action Plan + Live Fyers Validator")
 
-    with st.sidebar:
-        st.header("🔑 Fyers API v3 Live Feed")
-        fyers_client_id = st.text_input("Fyers App ID (e.g., XXXXX-100)", value="")
-        fyers_access_token = st.text_input("Fyers Access Token", type="password", value="")
-        if not FYERS_AVAILABLE:
-            st.caption("⚠️ Add `fyers-apiv3` to `requirements.txt` to enable live quote fetching.")
+    fyers_client_id, fyers_access_token = render_fyers_sidebar()
 
     col_bse, col_nse = st.columns(2)
     with col_bse:
