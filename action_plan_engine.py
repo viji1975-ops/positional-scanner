@@ -1,6 +1,7 @@
 import io
 import zipfile
 from urllib.parse import urlparse, parse_qs
+from zoneinfo import ZoneInfo
 from datetime import datetime
 import streamlit as st
 import pandas as pd
@@ -12,6 +13,7 @@ try:
 except ImportError:
     FYERS_AVAILABLE = False
 
+IST = ZoneInfo("Asia/Kolkata")
 
 # =====================================================================
 # FYERS AUTHENTICATION & SYMBOL HELPERS
@@ -205,14 +207,70 @@ def fetch_fyers_live_status(
             return {"error": f"Fyers API Error: {resp.get('message', resp)}"}
 
         parsed = {}
+        exchange_ts = 0
         for item in resp.get("d", []):
             sym = item.get("n", "")
             v = item.get("v", {})
+            if v.get("tt"):
+                exchange_ts = max(exchange_ts, int(v.get("tt", 0)))
             parsed[sym] = {
                 "ltp": float(v.get("lp", 0.0)),
                 "oi": float(v.get("oi", 0.0)),
                 "vol": float(v.get("volume", 0.0)),
             }
+
+        if parsed.get(ce_sym, {}).get("ltp", 0.0) == 0.0:
+            dt = datetime.strptime(expiry_str.strip(), "%Y-%m-%d")
+            exch = "BSE" if index_name in ["SENSEX", "BANKEX", "SENSEX50"] else "NSE"
+            alt_ce = f"{exch}:{index_name}{dt.strftime('%y')}{dt.strftime('%b').upper()}{int(atm_strike)}CE"
+            alt_pe = f"{exch}:{index_name}{dt.strftime('%y')}{dt.strftime('%b').upper()}{int(atm_strike)}PE"
+            resp2 = fyers.quotes(data={"symbols": f"{alt_ce},{alt_pe}"})
+            for item in resp2.get("d", []):
+                sym = item.get("n", "")
+                v = item.get("v", {})
+                if v.get("tt"):
+                    exchange_ts = max(exchange_ts, int(v.get("tt", 0)))
+                if sym == alt_ce:
+                    parsed[ce_sym] = {"ltp": float(v.get("lp", 0.0)), "oi": float(v.get("oi", 0.0))}
+                elif sym == alt_pe:
+                    parsed[pe_sym] = {"ltp": float(v.get("lp", 0.0)), "oi": float(v.get("oi", 0.0))}
+
+        now_ist = datetime.now(IST)
+        fetch_time_ist = now_ist.strftime("%d-%b-%Y %I:%M:%S %p IST")
+
+        if exchange_ts > 0:
+            exch_dt_ist = datetime.fromtimestamp(exchange_ts, tz=IST)
+            exch_time_str = exch_dt_ist.strftime("%d-%b-%Y %I:%M:%S %p IST")
+            is_market_closed = exch_dt_ist.date() < now_ist.date()
+        else:
+            exch_time_str = fetch_time_ist
+            is_market_closed = False
+
+        live_spot = parsed.get(spot_sym, {}).get("ltp", 0.0)
+        live_ce_ltp = parsed.get(ce_sym, {}).get("ltp", 0.0)
+        live_pe_ltp = parsed.get(pe_sym, {}).get("ltp", 0.0)
+        live_ce_oi = parsed.get(ce_sym, {}).get("oi", eod_ce_oi)
+        live_pe_oi = parsed.get(pe_sym, {}).get("oi", eod_pe_oi)
+
+        return {
+            "spot_sym": spot_sym,
+            "ce_sym": ce_sym,
+            "pe_sym": pe_sym,
+            "live_spot": live_spot,
+            "live_ce_ltp": live_ce_ltp,
+            "live_pe_ltp": live_pe_ltp,
+            "live_ce_oi": live_ce_oi,
+            "live_pe_oi": live_pe_oi,
+            "ce_oi_diff": live_ce_oi - eod_ce_oi,
+            "pe_oi_diff": live_pe_oi - eod_pe_oi,
+            "ce_ltp_diff": live_ce_ltp - eod_ce_close,
+            "pe_ltp_diff": live_pe_ltp - eod_pe_close,
+            "fetch_time_ist": fetch_time_ist,
+            "exch_time_ist": exch_time_str,
+            "is_market_closed": is_market_closed,
+        }
+    except Exception as e:
+        return {"error": str(e)}
 
         # Fallback to monthly format if weekly format returns 0 LTP on monthly expiry
         if parsed.get(ce_sym, {}).get("ltp", 0.0) == 0.0:
@@ -576,59 +634,80 @@ def render_live_fyers_validator(plan: dict, client_id: str, access_token: str):
             st.error(live["error"])
             return
 
+        if live.get("is_market_closed"):
+            st.warning(
+                f"⏸️ **Market Closed / Holiday:** Exchange feed is showing last traded session data from "
+                f"**`{live['exch_time_ist']}`** (Checked at `{live['fetch_time_ist']}`)."
+            )
+        else:
+            st.caption(f"🟢 **Live Exchange Tick:** `{live['exch_time_ist']}` | **Fetched:** `{live['fetch_time_ist']}`")
+
         l_spot = live["live_spot"]
         l_ce = live["live_ce_ltp"]
         l_pe = live["live_pe_ltp"]
         ce_oi_diff = live["ce_oi_diff"]
         pe_oi_diff = live["pe_oi_diff"]
+        occurred_at = live["exch_time_ist"]
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric(
-            f"Live {plan['index']} Spot ({live['timestamp']})",
+            f"Spot ({occurred_at.split(' ')[0]})",
             f"{l_spot:,.2f}",
             f"{l_spot - plan['spot']:+,.2f} vs EOD",
         )
         m2.metric(
-            f"Live {int(plan['atm_strike'])} CE",
+            f"{int(plan['atm_strike'])} CE",
             f"₹{l_ce:,.2f}",
             f"{live['ce_ltp_diff']:+.2f} | OI: {ce_oi_diff/1e5:+.2f}L",
         )
         m3.metric(
-            f"Live {int(plan['atm_strike'])} PE",
+            f"{int(plan['atm_strike'])} PE",
             f"₹{l_pe:,.2f}",
             f"{live['pe_ltp_diff']:+.2f} | OI: {pe_oi_diff/1e5:+.2f}L",
         )
 
+        # Track first-occurrence timestamp per index & signal state
+        state_key = f"signal_log_{plan['index']}"
         if l_spot > plan["naked_ce_be"]:
             if l_ce > plan["atm_ce_close"] and ce_oi_diff < 0:
-                verdict = "🟢 ACTION: BUY CE NOW (EOD Call Writers Trapped — Short Covering!)"
+                sig_type = "BUY_CE"
+                if st.session_state.get(state_key, {}).get("type") != sig_type:
+                    st.session_state[state_key] = {"type": sig_type, "time": occurred_at}
+                first_seen = st.session_state[state_key]["time"]
+
+                verdict = f"🟢 ACTION: BUY CE NOW (Occurred: {first_seen})"
                 detail = f"Spot ({l_spot:,.2f}) broke above EOD CE Breakeven ({plan['naked_ce_be']:,.2f}) AND Call OI dropped ({ce_oi_diff/1e5:+.2f}L). Even if EOD favored PE, FLIP TO CE."
-                m4.metric("Live Verdict", "BUY CE", "Squeeze Active")
+                m4.metric("Verdict", "BUY CE", f"Since {first_seen.split(' ', 1)[1]}")
                 st.success(f"**{verdict}**\n\n{detail}")
             else:
-                verdict = "⚠️ CAUTION: SPOT ABOVE CE BREAKEVEN, WAITING FOR OI UNWINDING"
+                verdict = f"⚠️ CAUTION: SPOT ABOVE CE BREAKEVEN, WAITING FOR OI UNWINDING ({occurred_at})"
                 detail = f"Spot ({l_spot:,.2f}) crossed {plan['naked_ce_be']:,.2f}, but Call OI has not dropped yet ({ce_oi_diff/1e5:+.2f}L). Wait for CE OI to turn negative before buying CE."
-                m4.metric("Live Verdict", "WAIT CE", "OI Not Dropping")
+                m4.metric("Verdict", "WAIT CE", "OI Not Dropping")
                 st.warning(f"**{verdict}**\n\n{detail}")
 
         elif l_spot < plan["naked_pe_be"]:
             if l_pe > plan["atm_pe_close"] and pe_oi_diff < 0:
-                verdict = "🔴 ACTION: BUY PE NOW (EOD Put Writers Trapped — Breakdown Confirmed!)"
+                sig_type = "BUY_PE"
+                if st.session_state.get(state_key, {}).get("type") != sig_type:
+                    st.session_state[state_key] = {"type": sig_type, "time": occurred_at}
+                first_seen = st.session_state[state_key]["time"]
+
+                verdict = f"🔴 ACTION: BUY PE NOW (Occurred: {first_seen})"
                 detail = f"Spot ({l_spot:,.2f}) broke below EOD PE Breakeven ({plan['naked_pe_be']:,.2f}) AND Put OI dropped ({pe_oi_diff/1e5:+.2f}L). Even if EOD favored CE, FLIP TO PE."
-                m4.metric("Live Verdict", "BUY PE", "Breakdown Active")
+                m4.metric("Verdict", "BUY PE", f"Since {first_seen.split(' ', 1)[1]}")
                 st.error(f"**{verdict}**\n\n{detail}")
             else:
-                verdict = "⚠️ CAUTION: SPOT BELOW PE BREAKEVEN, WAITING FOR PUT UNWINDING"
+                verdict = f"⚠️ CAUTION: SPOT BELOW PE BREAKEVEN, WAITING FOR PUT UNWINDING ({occurred_at})"
                 detail = f"Spot ({l_spot:,.2f}) broke {plan['naked_pe_be']:,.2f}, but Put OI has not dropped yet ({pe_oi_diff/1e5:+.2f}L). Wait for PE OI to turn negative before buying PE."
-                m4.metric("Live Verdict", "WAIT PE", "OI Not Dropping")
+                m4.metric("Verdict", "WAIT PE", "OI Not Dropping")
                 st.warning(f"**{verdict}**\n\n{detail}")
 
         else:
-            verdict = "⛔ ACTION: STAY OUT (INSIDE EOD NO-TRADE CHOP ZONE)"
-            detail = f"Live Spot ({l_spot:,.2f}) is still trapped between {plan['naked_pe_be']:,.2f} and {plan['naked_ce_be']:,.2f}. Option writers are winning theta decay—do not buy CE or PE yet."
-            m4.metric("Live Verdict", "NO TRADE", "Inside Chop Zone")
+            st.session_state[state_key] = {"type": "NO_TRADE", "time": occurred_at}
+            verdict = f"⛔ ACTION: STAY OUT — INSIDE EOD CHOP ZONE ({occurred_at})"
+            detail = f"Spot ({l_spot:,.2f}) is inside {plan['naked_pe_be']:,.2f} – {plan['naked_ce_be']:,.2f}. Option writers are winning theta decay—do not buy CE or PE yet."
+            m4.metric("Verdict", "NO TRADE", "Inside Chop Zone")
             st.info(f"**{verdict}**\n\n{detail}")
-
 
 def render_oi_charts(sub_df: pd.DataFrame, atm_strike: float, index_name: str, strike_window: str):
     st.markdown(f"#### 📊 Visual OI & Intraday OI Shift ({index_name} — {strike_window})")
