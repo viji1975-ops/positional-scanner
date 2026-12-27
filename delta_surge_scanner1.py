@@ -82,14 +82,14 @@ with st.sidebar:
         st.session_state["fyers_token"] = active_token
 
     st.divider()
-    st.markdown("### Institutional Surge Filters")
-    surge_mult = st.slider("Delta Surge Multiplier (vs Prev Bar)", 2.5, 10.0, 4.0, 0.5)
-    vol_mult = st.slider("Volume Spike Multiplier (vs 5-Bar Avg)", 1.2, 5.0, 1.8, 0.2)
-    min_ltp = st.number_input("Min Option Entry (₹)", value=80.0, step=10.0)
-    max_ltp = st.number_input("Max Option Entry (₹)", value=600.0, step=25.0)
+    st.markdown("### Precision Surge & Risk Settings")
+    surge_mult = st.slider("Delta Surge Multiplier (vs Prev Bar)", 2.0, 8.0, 3.0, 0.5)
+    vol_mult = st.slider("Volume Spike Multiplier (vs 5-Bar Avg)", 1.2, 4.0, 1.5, 0.1)
+    min_ltp = st.number_input("Min Active Leg Entry (₹)", value=70.0, step=10.0)
+    min_opp_ltp = st.number_input("Min Opposite Leg LTP (₹) [Avoids Deep-ITM]", value=50.0, step=10.0)
+    max_sl_pct = st.slider("Max SL Risk Cap (%)", 6.0, 20.0, 12.0, 1.0)
     strike_range = st.slider("ATM ± Strikes to Scan", 2, 8, 5)
-    sl_buffer_pct = st.slider("Anti-SL-Hunt Buffer Below Prev Low (%)", 0.0, 15.0, 5.0, 1.0)
-    only_aplus = st.checkbox("A+ Setups Only (Surge + Opposite Trap)", value=True)
+    only_aplus = st.checkbox("A+ Setups Only (Surge + Opposite Breakdown)", value=True)
 
 # ==========================================
 # AUTO EXPIRY CALCULATOR
@@ -178,11 +178,15 @@ def fetch_5m_candles(fyers, symbol: str) -> pd.DataFrame:
     df["datetime"] = pd.to_datetime(df["timestamp"], unit="s").dt.tz_localize("UTC").dt.tz_convert("Asia/Kolkata")
     df["date"] = df["datetime"].dt.date
 
-    # Intrabar Bar Delta & Rolling Volume Average
+    # Intrabar Bar Delta & Cumulative Delta
     bar_range = (df["high"] - df["low"]).replace(0, np.nan)
     buy_ratio = ((df["close"] - df["low"]) / bar_range).fillna(0.5)
     df["bar_delta"] = df["volume"] * (2 * buy_ratio - 1)
+    df["cum_delta"] = df.groupby("date")["bar_delta"].cumsum()
+
+    # Rolling Volume & 9 EMA Momentum
     df["avg_vol_5"] = df["volume"].rolling(5, min_periods=1).mean().shift(1).fillna(df["volume"])
+    df["ema9"] = df.groupby("date")["close"].transform(lambda s: s.ewm(span=9, adjust=False).mean())
     df["body_pct"] = (df["close"] - df["open"]).abs() / bar_range.fillna(1)
 
     # Intraday VWAP
@@ -193,12 +197,12 @@ def fetch_5m_candles(fyers, symbol: str) -> pd.DataFrame:
         .reset_index(level=0, drop=True)
     )
 
-    # Upper Wick % for Opposite-Leg Trapped Buyers
+    # Upper Wick %
     df["upper_wick_pct"] = (df["high"] - df[["open", "close"]].max(axis=1)) / bar_range.fillna(1)
     return df
 
 # ==========================================
-# FULL-DAY SESSION SCANNER (9:15 AM ONWARDS)
+# HIGH-PRECISION FULL-DAY SCANNER
 # ==========================================
 def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
     today_date = datetime.now().date()
@@ -212,41 +216,54 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
 
     n = min(len(ce_today), len(pe_today))
     end_idx = n if params["include_forming"] else n - 1
-    if end_idx < 3:
+    if end_idx < 4:
         return []
 
     signals = []
     lot_size = LOT_SIZES[index_name]
 
-    for i in range(2, end_idx):
+    # Start at index 3 (after 9:30 AM opening noise settles)
+    for i in range(3, end_idx):
         c_curr, c_prev, c_prev2 = ce_today.iloc[i], ce_today.iloc[i - 1], ce_today.iloc[i - 2]
         p_curr, p_prev, p_prev2 = pe_today.iloc[i], pe_today.iloc[i - 1], pe_today.iloc[i - 2]
 
-        # CE/PE Crossover or Convergence Check (within 25% price parity)
+        # Skip dead deep-ITM chases where opposite leg has no liquidity left
+        if c_curr["close"] < params["min_opp_ltp"] or p_curr["close"] < params["min_opp_ltp"]:
+            continue
+
+        # CE/PE Crossover or Parity Status
         price_ratio = max(c_curr["close"], p_curr["close"]) / max(min(c_curr["close"], p_curr["close"]), 1.0)
         just_crossed = (c_prev["close"] <= p_prev["close"] and c_curr["close"] > p_curr["close"]) or (p_prev["close"] <= c_prev["close"] and p_curr["close"] > c_curr["close"])
-        is_converging_or_crossed = just_crossed or (price_ratio <= 1.25)
+        is_converging_or_crossed = just_crossed or (price_ratio <= 1.35)
 
         if params["crossed_only"] and not is_converging_or_crossed:
             continue
 
-        ce_pe_label = f"{'CROSSED' if just_crossed else 'CONVERGING' if price_ratio <= 1.25 else 'TREND'} ({round(c_curr['close'],1)} vs {round(p_curr['close'],1)})"
+        ce_pe_label = f"{'CROSSED' if just_crossed else 'CONVERGING' if price_ratio <= 1.35 else 'ACTIVE'} ({round(c_curr['close'],1)} vs {round(p_curr['close'],1)})"
 
-        # 1. Check CE Institutional Delta Surge
-        ce_base_delta = max(abs(c_prev["bar_delta"]), c_curr["avg_vol_5"] * 0.15)
+        # -------------------------------------------------------
+        # 1. CE DELTA SURGE + OPPOSITE PE TRAP / BREAKDOWN
+        # -------------------------------------------------------
+        # Absorption check: prior 2 bars had negative/shrinking delta OR price just reclaimed VWAP/EMA9
+        ce_absorption = (c_prev["bar_delta"] <= 0 or c_prev2["bar_delta"] < 0 or c_prev["close"] <= c_prev["vwap"])
+        ce_base_delta = max(abs(c_prev["bar_delta"]), c_curr["avg_vol_5"] * 0.12)
+
         ce_surge = (
-            params["min_ltp"] <= c_curr["close"] <= params["max_ltp"] and
+            c_curr["close"] >= params["min_ltp"] and
             c_curr["close"] > c_prev["high"] and
-            c_curr["body_pct"] >= 0.50 and
+            c_curr["body_pct"] >= 0.45 and
             c_curr["bar_delta"] > 0 and
             c_curr["bar_delta"] >= ce_base_delta * params["surge_mult"] and
             c_curr["volume"] >= c_curr["avg_vol_5"] * params["vol_mult"] and
             c_curr["close"] > c_curr["vwap"] and
-            c_prev["low"] <= c_prev2["low"] * 1.01  # Prior bar was a swing low / absorption base
+            c_curr["close"] > c_curr["ema9"] and
+            ce_absorption
         )
+
+        # Opposite PE Trap: PE closes red AND breaks below its prior bar low or VWAP
         pe_trapped = (
             p_curr["close"] < p_curr["open"] and
-            (p_curr["upper_wick_pct"] > 0.30 or p_curr["bar_delta"] < 0)
+            (p_curr["close"] < p_prev["low"] or p_curr["close"] < p_curr["vwap"] or p_curr["upper_wick_pct"] > 0.35)
         )
 
         if ce_surge and (not params["only_aplus"] or pe_trapped):
@@ -254,25 +271,31 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
                 build_trade_row(
                     ce_today, i, ce_sym, strike, "CE", index_name, lot_size,
                     "A+ Surge + Trap" if pe_trapped else "B Delta Surge",
-                    ce_pe_label, c_prev, c_curr, params["sl_buffer_pct"]
+                    ce_pe_label, c_prev, c_curr, params["max_sl_pct"]
                 )
             )
 
-        # 2. Check PE Institutional Delta Surge
-        pe_base_delta = max(abs(p_prev["bar_delta"]), p_curr["avg_vol_5"] * 0.15)
+        # -------------------------------------------------------
+        # 2. PE DELTA SURGE + OPPOSITE CE TRAP / BREAKDOWN
+        # -------------------------------------------------------
+        pe_absorption = (p_prev["bar_delta"] <= 0 or p_prev2["bar_delta"] < 0 or p_prev["close"] <= p_prev["vwap"])
+        pe_base_delta = max(abs(p_prev["bar_delta"]), p_curr["avg_vol_5"] * 0.12)
+
         pe_surge = (
-            params["min_ltp"] <= p_curr["close"] <= params["max_ltp"] and
+            p_curr["close"] >= params["min_ltp"] and
             p_curr["close"] > p_prev["high"] and
-            p_curr["body_pct"] >= 0.50 and
+            p_curr["body_pct"] >= 0.45 and
             p_curr["bar_delta"] > 0 and
             p_curr["bar_delta"] >= pe_base_delta * params["surge_mult"] and
             p_curr["volume"] >= p_curr["avg_vol_5"] * params["vol_mult"] and
             p_curr["close"] > p_curr["vwap"] and
-            p_prev["low"] <= p_prev2["low"] * 1.01
+            p_curr["close"] > p_curr["ema9"] and
+            pe_absorption
         )
+
         ce_trapped = (
             c_curr["close"] < c_curr["open"] and
-            (c_curr["upper_wick_pct"] > 0.30 or c_curr["bar_delta"] < 0)
+            (c_curr["close"] < c_prev["low"] or c_curr["close"] < c_curr["vwap"] or c_curr["upper_wick_pct"] > 0.35)
         )
 
         if pe_surge and (not params["only_aplus"] or ce_trapped):
@@ -280,37 +303,50 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
                 build_trade_row(
                     pe_today, i, pe_sym, strike, "PE", index_name, lot_size,
                     "A+ Surge + Trap" if ce_trapped else "B Delta Surge",
-                    ce_pe_label, p_prev, p_curr, params["sl_buffer_pct"]
+                    ce_pe_label, p_prev, p_curr, params["max_sl_pct"]
                 )
             )
 
     return signals
 
-def build_trade_row(df_day, idx, symbol, strike, leg, index_name, lot_size, grade, ce_pe_label, prev_bar, curr_bar, sl_buf_pct):
+def build_trade_row(df_day, idx, symbol, strike, leg, index_name, lot_size, grade, ce_pe_label, prev_bar, curr_bar, max_sl_pct):
     entry = round(float(curr_bar["close"]), 2)
-    raw_sl = float(prev_bar["low"])
-    sl = round(raw_sl * (1.0 - sl_buf_pct / 100.0), 2)
-    risk = max(entry - sl, 2.0)
-    t1 = round(entry + (1.5 * risk), 2)
-    t2 = round(entry + (2.0 * risk), 2)
+    # Use midpoint/low of breakout structure capped at max_sl_pct so targets stay realistic
+    structural_sl = float(min(prev_bar["low"], curr_bar["low"]))
+    max_allowed_sl = entry * (1.0 - max_sl_pct / 100.0)
+    sl = round(max(structural_sl, max_allowed_sl), 2)
+
+    risk = max(entry - sl, 3.0)
+    t1 = round(entry + (1.2 * risk), 2)   # Realistic 1:1.2 first target
+    t2 = round(entry + (2.0 * risk), 2)   # Extended 1:2 runner target
 
     future_bars = df_day.iloc[idx + 1:]
     day_high_after = round(float(future_bars["high"].max()), 2) if not future_bars.empty else entry
 
     outcome = "Active / Open"
     net_pts = 0.0
+    active_sl = sl
+    t1_hit = False
 
     for _, fbar in future_bars.iterrows():
-        if fbar["low"] <= sl:
-            outcome = "Hit SL"
-            net_pts = round(sl - entry, 2)
+        if fbar["low"] <= active_sl:
+            if t1_hit:
+                outcome = "Hit T1 + Trail BE"
+                net_pts = round(t1 - entry, 2)
+            else:
+                outcome = "Hit SL"
+                net_pts = round(active_sl - entry, 2)
             break
+
         if fbar["high"] >= t2:
             outcome = "Hit T2 (1:2)"
             net_pts = round(t2 - entry, 2)
             break
-        if fbar["high"] >= t1 and outcome == "Active / Open":
-            outcome = "Hit T1 (1:1.5)"
+
+        if fbar["high"] >= t1 and not t1_hit:
+            t1_hit = True
+            active_sl = entry  # Trail SL to cost once T1 is achieved
+            outcome = "Hit T1 (1:1.2)"
             net_pts = round(t1 - entry, 2)
 
     return {
@@ -323,7 +359,7 @@ def build_trade_row(df_day, idx, symbol, strike, leg, index_name, lot_size, grad
         "Setup Grade": grade,
         "Entry (Close)": entry,
         "SL": sl,
-        "Target 1 (1:1.5)": t1,
+        "Target 1 (1:1.2)": t1,
         "Target 2 (1:2)": t2,
         "Day High After": day_high_after,
         "Outcome": outcome,
@@ -344,7 +380,7 @@ def render_summary_and_table(df_view, title_label):
     wins = closed[closed["Net Pts"] > 0]
     losses = closed[closed["Net Pts"] < 0]
     t2_count = len(closed[closed["Outcome"] == "Hit T2 (1:2)"])
-    t1_count = len(closed[closed["Outcome"] == "Hit T1 (1:1.5)"])
+    t1_count = len(closed[closed["Outcome"].str.contains("Hit T1")])
 
     win_rate = (len(wins) / len(closed) * 100) if len(closed) > 0 else 0.0
     net_pts_total = df_view["Net Pts"].sum()
@@ -359,7 +395,7 @@ def render_summary_and_table(df_view, title_label):
 
     display_cols = [
         "CE/PE Cross", "Signal Time", "Index", "TradingView Symbol", "Setup Grade",
-        "Entry (Close)", "SL", "Target 1 (1:1.5)", "Target 2 (1:2)",
+        "Entry (Close)", "SL", "Target 1 (1:1.2)", "Target 2 (1:2)",
         "Day High After", "Outcome", "Net Pts", "1-Lot P&L (₹)", "Trigger Vol", "Est. Bar Delta", "Surge"
     ]
     st.dataframe(df_view[display_cols], use_container_width=True, hide_index=True)
@@ -386,7 +422,6 @@ with top_c2:
 
 run_scan = st.button("🔴 Scan Active Option Strikes", type="primary")
 
-# Cluster & Convergence Filter Row (Matching your second image)
 f1, f2, f3 = st.columns(3)
 with f1:
     cluster_only = st.checkbox("🔥 Cluster Signals Only (3+ Strikes)", value=True)
@@ -414,8 +449,8 @@ if run_scan:
             "surge_mult": surge_mult,
             "vol_mult": vol_mult,
             "min_ltp": min_ltp,
-            "max_ltp": max_ltp,
-            "sl_buffer_pct": sl_buffer_pct,
+            "min_opp_ltp": min_opp_ltp,
+            "max_sl_pct": max_sl_pct,
             "only_aplus": only_aplus,
             "include_forming": include_forming,
             "crossed_only": crossed_only,
@@ -451,21 +486,18 @@ if run_scan:
 
         st.session_state["delta_surge_results"] = pd.DataFrame(all_signals)
 
-# Render results from session_state so toggling checkboxes/tabs updates instantly without re-fetching API
 if "delta_surge_results" in st.session_state:
     df_all = st.session_state["delta_surge_results"]
 
     if df_all.empty:
-        st.warning("No institutional Delta Surge setups found with current thresholds. Try unchecking 'Cluster Signals Only' or lowering 'Min Option Entry (₹)' in the sidebar.")
+        st.warning("No high-probability Delta Surge setups found. Try unchecking 'Cluster Signals Only' or lowering 'Min Opposite Leg LTP (₹)'.")
     else:
         df_filtered = df_all.copy()
 
-        # Apply Cluster Signals Only (3+ Strikes firing at the exact same Signal Time + Index + Leg)
         if cluster_only:
             cluster_counts = df_filtered.groupby(["Signal Time", "Index", "Leg"])["Strike"].transform("nunique")
             df_filtered = df_filtered[cluster_counts >= 3]
 
-        # Apply Best Strikes Only (Picks highest Est. Bar Delta strike per cluster)
         if best_strike_only and not df_filtered.empty:
             df_filtered = (
                 df_filtered.sort_values(by=["Est. Bar Delta"], ascending=False)
@@ -474,7 +506,6 @@ if "delta_surge_results" in st.session_state:
 
         df_filtered = df_filtered.sort_values(by=["Signal Time", "Index"], ascending=[False, True])
 
-        # Index Filter Tabs Bar (Matching your first scanner)
         n_all = len(df_filtered)
         n_nifty = len(df_filtered[df_filtered["Index"] == "NIFTY"])
         n_bn = len(df_filtered[df_filtered["Index"] == "BANKNIFTY"])
