@@ -63,7 +63,7 @@ INDEX_SPOT_MAP = {
 }
 
 WEEKLY_EXPIRY_WEEKDAY = {
-    "NIFTY":  1,  # Tuesday (Monday=0, Tuesday=1, Wednesday=2, Thursday=3)
+    "NIFTY":  1,  # Tuesday
     "SENSEX": 3,  # Thursday
 }
 
@@ -77,7 +77,7 @@ def load_unified_masters(stock_rollover_days: int = 3):
     - SENSEX: Weekly Thursday expiry (auto-shifts to next Thursday after 15:30 IST on expiry day)
     - Monthly Indices (BANKNIFTY, FINNIFTY, MIDCPNIFTY) & F&O Stocks: Auto-rollover in final `stock_rollover_days`
     """
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 5.1; Win64; x64)"}
     base_cdn = "".join(["https://", "public.", "fyers.in", "/sym_details/"])
     nse_url = base_cdn + "NSE_FO.csv"
     bse_url = base_cdn + "BSE_FO.csv"
@@ -106,15 +106,12 @@ def load_unified_masters(stock_rollover_days: int = 3):
     opt_df["expiry_date"] = pd.to_datetime(opt_df[8], unit="s", utc=True).dt.tz_convert("Asia/Kolkata").dt.date
     opt_df["dte"] = (opt_df["expiry_date"] - today_date).apply(lambda d: d.days)
 
-    # Filter out already-expired contracts; on expiry day after 15:30 IST, shift to next expiry
     min_dte = 1 if after_market_close else 0
     opt_df = opt_df[opt_df["dte"] >= min_dte].copy()
 
-    # Separate Indices vs Stocks
     idx_raw = opt_df[opt_df[13].isin(INDEX_SPOT_MAP.keys())].copy()
     stk_raw = opt_df[~opt_df[13].isin(INDEX_SPOT_MAP.keys())].copy()
 
-    # 1. Resolve Index Expiries (Weekly Tuesday for NIFTY, Weekly Thursday for SENSEX, Monthly for others)
     idx_frames = []
     for idx_sym, grp in idx_raw.groupby(13):
         if idx_sym in WEEKLY_EXPIRY_WEEKDAY:
@@ -131,7 +128,6 @@ def load_unified_masters(stock_rollover_days: int = 3):
 
     index_master = pd.concat(idx_frames, ignore_index=True) if idx_frames else pd.DataFrame()
 
-    # 2. Resolve Stock Expiries (Auto-rollover in final `stock_rollover_days`)
     valid_stk = stk_raw[stk_raw["dte"] > stock_rollover_days].copy()
     if valid_stk.empty:
         valid_stk = stk_raw.copy()
@@ -142,14 +138,11 @@ def load_unified_masters(stock_rollover_days: int = 3):
     active_stocks = sorted(stock_master[13].unique().tolist()) if not stock_master.empty else []
 
     return active_indices, index_master, active_stocks, stock_master
+
 # ==========================================
 # 3. MULTI-STRIKE MATCHER, RETRY FETCHER & TREND EVALUATOR
 # ==========================================
 def get_strike_bundles(master_df: pd.DataFrame, underlying: str, reference_price: float, strike_span: int = 0):
-    """
-    Returns a list of (strike_label, strike_val, ce_ticker, pe_ticker)
-    covering ATM - strike_span through ATM + strike_span (e.g., ATM-10 to ATM+10).
-    """
     sub = master_df[master_df[13] == underlying]
     if sub.empty:
         return []
@@ -191,7 +184,11 @@ def fetch_prev_and_today_ohlc(fyers, fyers_symbol: str, retries: int = 3):
                 candles = res["candles"]
                 prev_day = candles[-2]
                 curr_day = candles[-1]
+                prev_dt = datetime.fromtimestamp(prev_day[0]).strftime("%d-%b-%Y")
+                curr_dt = datetime.fromtimestamp(curr_day[0]).strftime("%d-%b-%Y")
                 return {
+                    "prev_date": prev_dt,
+                    "curr_date": curr_dt,
                     "pdh": float(prev_day[2]),
                     "pdl": float(prev_day[3]),
                     "pdc": float(prev_day[4]),
@@ -311,7 +308,86 @@ def evaluate_option_buying_setup(
     return signal_row, diag_row
 
 # ==========================================
-# 4. UNIFIED INDICES + ALL-F&O PARALLEL SCANNER UI
+# 4. PRE-MARKET EOD SHORTLIST EVALUATOR (BEFORE 09:15 AM)
+# ==========================================
+def evaluate_premarket_readiness(fyers, sym: str, min_spot_pct: float, min_opt_pts: float, min_opp_pts: float, min_opt_ltp: float):
+    """
+    Checks purely using the latest completed EOD candle (candles[-1]) which symbols
+    already satisfy the EOD range & option premium thresholds for the upcoming session.
+    """
+    time.sleep(0.06)
+    is_index = sym in INDEX_SPOT_MAP
+    spot_ticker = INDEX_SPOT_MAP.get(sym, f"NSE:{sym}-EQ")
+    active_master = index_master_df if is_index else stock_master_df
+
+    spot_data = fetch_prev_and_today_ohlc(fyers, spot_ticker)
+    if not spot_data:
+        return None
+
+    ist_now = datetime.utcnow() + timedelta(hours=5, minutes=30)
+    today_str = ist_now.strftime("%d-%b-%Y")
+    # If market has already opened today, yesterday is prev_day; before 09:15 AM or on holidays, latest EOD is curr_day
+    use_curr = (spot_data["curr_date"] != today_str) or (ist_now.hour < 9) or (ist_now.hour == 9 and ist_now.minute < 15)
+
+    eod_high  = spot_data["high"] if use_curr else spot_data["pdh"]
+    eod_low   = spot_data["low"]  if use_curr else spot_data["pdl"]
+    eod_close = spot_data["ltp"]  if use_curr else spot_data["pdc"]
+    eod_date  = spot_data["curr_date"] if use_curr else spot_data["prev_date"]
+
+    bull_pct = round(((eod_high - eod_close) / eod_close) * 100, 2)
+    bear_pct = round(((eod_close - eod_low) / eod_close) * 100, 2)
+
+    if not is_index and max(bull_pct, bear_pct) < min_spot_pct:
+        return None
+
+    bundles = get_strike_bundles(active_master, sym, eod_close, strike_span=0)
+    if not bundles:
+        return None
+
+    _, k_val, ce_sym, pe_sym = bundles[0]
+    ce_data = fetch_prev_and_today_ohlc(fyers, ce_sym)
+    pe_data = fetch_prev_and_today_ohlc(fyers, pe_sym)
+    if not ce_data or not pe_data:
+        return None
+
+    ce_h = ce_data["high"] if use_curr else ce_data["pdh"]
+    ce_l = ce_data["low"]  if use_curr else ce_data["pdl"]
+    ce_c = ce_data["ltp"]  if use_curr else ce_data["pdc"]
+
+    pe_h = pe_data["high"] if use_curr else pe_data["pdh"]
+    pe_l = pe_data["low"]  if use_curr else pe_data["pdl"]
+    pe_c = pe_data["ltp"]  if use_curr else pe_data["pdc"]
+
+    ce_range = round(ce_h - ce_l, 2)
+    pe_range = round(pe_h - pe_l, 2)
+    ce_decay = round(ce_c - ce_l, 2)
+    pe_decay = round(pe_c - pe_l, 2)
+
+    bull_ready = (bull_pct >= min_spot_pct) and (ce_range >= min_opt_pts) and (pe_decay >= min_opp_pts) and (ce_c >= min_opt_ltp)
+    bear_ready = (bear_pct >= min_spot_pct) and (pe_range >= min_opt_pts) and (ce_decay >= min_opp_pts) and (pe_c >= min_opt_ltp)
+
+    if not (bull_ready or bear_ready):
+        return None
+
+    bias = "BOTH (BULL & BEAR)" if (bull_ready and bear_ready) else ("BULLISH WATCH (CE)" if bull_ready else "BEARISH WATCH (PE)")
+    return {
+        "Symbol": sym,
+        "EOD Date": eod_date,
+        "Primed Bias": bias,
+        "ATM Strike": k_val,
+        "Spot EOD Close": eod_close,
+        "Bull Trigger (> PDH)": eod_high if bull_ready else None,
+        "Bear Trigger (< PDL)": eod_low if bear_ready else None,
+        "CE Contract": ce_sym,
+        "CE EOD Close": ce_c,
+        "CE Trigger (> PDH)": ce_h if bull_ready else None,
+        "PE Contract": pe_sym,
+        "PE EOD Close": pe_c,
+        "PE Trigger (> PDH)": pe_h if bear_ready else None,
+    }
+
+# ==========================================
+# 5. UNIFIED INDICES + ALL-F&O PARALLEL SCANNER UI
 # ==========================================
 st.title("🎯 NSE/BSE Indices & All-F&O Synchronized Option Buying Scanner")
 
@@ -325,7 +401,6 @@ stock_rollover_days = st.sidebar.number_input(
 
 try:
     all_indices, index_master_df, all_fo_stocks, stock_master_df = load_unified_masters(stock_rollover_days=stock_rollover_days)
-    # Display active expiries for NIFTY, SENSEX, and Monthly F&O
     nifty_exp = index_master_df[index_master_df[13] == "NIFTY"]["expiry_date"].min() if not index_master_df.empty else "N/A"
     sensex_exp = index_master_df[index_master_df[13] == "SENSEX"]["expiry_date"].min() if not index_master_df.empty else "N/A"
     stk_exp = stock_master_df["expiry_date"].min() if not stock_master_df.empty else "N/A"
@@ -391,7 +466,6 @@ def scan_single_symbol(fyers, sym: str):
 
     bull_pct = ((spot_data["pdh"] - spot_data["pdc"]) / spot_data["pdc"]) * 100
     bear_pct = ((spot_data["pdc"] - spot_data["pdl"]) / spot_data["pdc"]) * 100
-    # Always inspect Indices fully; pre-filter Stocks on Spot EOD distance
     if not is_index and max(bull_pct, bear_pct) < min_spot_pct:
         return [], []
 
@@ -419,35 +493,120 @@ def scan_single_symbol(fyers, sym: str):
 
     return found_signals, found_diags
 
-if st.button("🚀 Run Synchronized Option Buying Scan", type="primary"):
-    if not app_id or not access_token:
-        st.warning("Please enter your Fyers App ID and Access Token in the left sidebar first.")
-    elif index_master_df.empty and stock_master_df.empty:
-        st.error("Fyers master data is empty. Please refresh the page.")
-    else:
-        fyers = fyersModel.FyersModel(client_id=app_id, is_async=False, token=access_token, log_path="")
-        all_signals = []
-        all_diagnostics = []
-        progress_bar = st.progress(0)
-        status_text = st.empty()
+# ==========================================
+# TABS: EXISTING SCANNER UNCHANGED + NEW PRE-MARKET & AUTO-REFRESH MONITOR
+# ==========================================
+tab1, tab2 = st.tabs([
+    "🚀 Live / EOD Synchronized Scanner",
+    "🌅 Pre-Market EOD Shortlist & Auto-Refresh Monitor"
+])
 
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            futures = {executor.submit(scan_single_symbol, fyers, sym): sym for sym in target_symbols}
-            for i, future in enumerate(as_completed(futures)):
-                sigs, diags = future.result()
-                all_signals.extend(sigs)
-                all_diagnostics.extend(diags)
-                progress_bar.progress((i + 1) / max(len(target_symbols), 1))
-                status_text.text(f"Scanned {i + 1} / {len(target_symbols)} symbols...")
-
-        status_text.empty()
-        if all_signals:
-            res_df = pd.DataFrame(all_signals).sort_values("Opt Above PDH %", ascending=False).reset_index(drop=True)
-            st.success(f"🔥 Found {len(res_df)} Synchronized Option Buying Setup(s)!")
-            st.dataframe(res_df, use_container_width=True)
+with tab1:
+    if st.button("🚀 Run Synchronized Option Buying Scan", type="primary"):
+        if not app_id or not access_token:
+            st.warning("Please enter your Fyers App ID and Access Token in the left sidebar first.")
+        elif index_master_df.empty and stock_master_df.empty:
+            st.error("Fyers master data is empty. Please refresh the page.")
         else:
-            st.info("No indices or stocks currently satisfy all 3 Spot + CE + PE trend-hold & price-distance rules.")
+            fyers = fyersModel.FyersModel(client_id=app_id, is_async=False, token=access_token, log_path="")
+            all_signals = []
+            all_diagnostics = []
+            progress_bar = st.progress(0)
+            status_text = st.empty()
 
-        with st.expander(f"📊 View Diagnostics Across {len(all_diagnostics)} Evaluated Strike Pairs"):
-            if all_diagnostics:
-                st.dataframe(pd.DataFrame(all_diagnostics), use_container_width=True)
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = {executor.submit(scan_single_symbol, fyers, sym): sym for sym in target_symbols}
+                for i, future in enumerate(as_completed(futures)):
+                    sigs, diags = future.result()
+                    all_signals.extend(sigs)
+                    all_diagnostics.extend(diags)
+                    progress_bar.progress((i + 1) / max(len(target_symbols), 1))
+                    status_text.text(f"Scanned {i + 1} / {len(target_symbols)} symbols...")
+
+            status_text.empty()
+            if all_signals:
+                res_df = pd.DataFrame(all_signals).sort_values("Opt Above PDH %", ascending=False).reset_index(drop=True)
+                st.success(f"🔥 Found {len(res_df)} Synchronized Option Buying Setup(s)!")
+                st.dataframe(res_df, use_container_width=True)
+            else:
+                st.info("No indices or stocks currently satisfy all 3 Spot + CE + PE trend-hold & price-distance rules.")
+
+            with st.expander(f"📊 View Diagnostics Across {len(all_diagnostics)} Evaluated Strike Pairs"):
+                if all_diagnostics:
+                    st.dataframe(pd.DataFrame(all_diagnostics), use_container_width=True)
+
+with tab2:
+    st.markdown(
+        "#### Step 1: Pre-Market EOD Shortlist (Run Before 09:15 AM)\n"
+        "Filters the universe using **latest EOD data** to find symbols that already meet your Spot Range and Option Range thresholds for the next morning's open."
+    )
+
+    if st.button("📋 Build Pre-Market EOD Shortlist"):
+        if not app_id or not access_token:
+            st.warning("Please enter your Fyers App ID and Access Token in the left sidebar first.")
+        else:
+            fyers = fyersModel.FyersModel(client_id=app_id, is_async=False, token=access_token, log_path="")
+            shortlist_rows = []
+            p_bar = st.progress(0)
+            p_txt = st.empty()
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = {
+                    executor.submit(
+                        evaluate_premarket_readiness,
+                        fyers, sym, min_spot_pct, min_opt_pts, min_opp_pts, min_opt_ltp
+                    ): sym for sym in target_symbols
+                }
+                for i, future in enumerate(as_completed(futures)):
+                    res_row = future.result()
+                    if res_row:
+                        shortlist_rows.append(res_row)
+                    p_bar.progress((i + 1) / max(len(target_symbols), 1))
+                    p_txt.text(f"Checking EOD readiness: {i + 1} / {len(target_symbols)}...")
+
+            p_txt.empty()
+            st.session_state["premarket_shortlist"] = shortlist_rows
+
+    shortlist_data = st.session_state.get("premarket_shortlist", [])
+    if shortlist_data:
+        shortlist_df = pd.DataFrame(shortlist_data)
+        st.success(f"✅ {len(shortlist_df)} Symbol(s) Primed for Morning Breakout/Breakdown Watch")
+        st.dataframe(shortlist_df, use_container_width=True)
+
+        st.divider()
+        st.markdown(
+            "#### Step 2: Fast Morning Auto-Refresh Monitor (09:15 AM – 10:30 AM)\n"
+            f"Scans **only the {len(shortlist_df)} shortlisted symbols** in ~3–5 seconds per cycle to catch live breakouts/breakdowns as soon as they trigger."
+        )
+        m_col1, m_col2 = st.columns([1, 2])
+        with m_col1:
+            refresh_sec = st.selectbox("Refresh Interval (Seconds)", [30, 60, 120], index=1)
+        with m_col2:
+            auto_live = st.toggle("⚡ Enable Auto-Refresh Live Morning Alerts", value=False)
+
+        if auto_live:
+            if not app_id or not access_token:
+                st.warning("Please enter your Fyers App ID and Access Token in the left sidebar.")
+            else:
+                fyers = fyersModel.FyersModel(client_id=app_id, is_async=False, token=access_token, log_path="")
+                shortlisted_syms = shortlist_df["Symbol"].tolist()
+                live_signals = []
+
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    futures = {executor.submit(scan_single_symbol, fyers, sym): sym for sym in shortlisted_syms}
+                    for future in as_completed(futures):
+                        sigs, _ = future.result()
+                        live_signals.extend(sigs)
+
+                ist_stamp = (datetime.utcnow() + timedelta(hours=5, minutes=30)).strftime("%H:%M:%S IST")
+                st.caption(f"⏱️ Last scanned {len(shortlisted_syms)} primed symbols at **{ist_stamp}** (auto-refreshing every {refresh_sec}s)")
+
+                if live_signals:
+                    live_df = pd.DataFrame(live_signals).sort_values("Opt Above PDH %", ascending=False).reset_index(drop=True)
+                    st.success(f"🚨 LIVE MORNING TRIGGER: {len(live_df)} Active Setup(s)!")
+                    st.dataframe(live_df, use_container_width=True)
+                else:
+                    st.info("Monitoring primed shortlist... No symbol has crossed all 3 Spot + CE + PE triggers yet.")
+
+                time.sleep(refresh_sec)
+                st.rerun()
