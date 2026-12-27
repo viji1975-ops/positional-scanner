@@ -169,6 +169,27 @@ def get_fyers_client():
         return None
     return fyersModel.FyersModel(client_id=app_id, token=token, is_async=False, log_path="")
 
+def get_verified_expired_options(fyers, spot_symbol: str, expiry_yyyy_mm_dd: str) -> dict:
+    """Fetches canonical expired option symbols from FYERS Prime keyed by (strike, opt_type)."""
+    try:
+        resp = fyers.history_underlying_symbols(data={
+            "symbol": spot_symbol,
+            "expiry_date": expiry_yyyy_mm_dd
+        })
+        if resp.get("s") == "ok":
+            opts = resp.get("data", {}).get("contracts", {}).get("options", [])
+            mapping = {}
+            for sym in opts:
+                opt_type = sym[-2:]
+                digits = "".join(ch for ch in sym[:-2] if ch.isdigit())
+                # Last 5 digits are the strike for NIFTY/BANKNIFTY/SENSEX
+                strike = int(digits[-5:])
+                mapping[(strike, opt_type)] = sym
+            return mapping
+    except Exception:
+        pass
+    return {}
+
 def fetch_5m_candles(fyers, symbol: str, target_date: date = None, is_index_spot: bool = False) -> pd.DataFrame:
     today_dt = datetime.now().date()
     ref_dt = target_date if target_date else today_dt
@@ -571,10 +592,13 @@ if run_scan:
             atm = round(spot_ltp / cfg["step"]) * cfg["step"]
             strikes = [atm + (s * cfg["step"]) for s in range(-strike_range, strike_range + 1)]
             exp_code = EXPIRY_MAP[idx_name]
+            exp_date_str = auto_exp[idx_name]["date"].split(" ")[0]  # e.g. '22-Dec-2026'
+            exp_iso = datetime.strptime(exp_date_str, "%d-%b-%Y").strftime("%Y-%m-%d")
+            verified_map = get_verified_expired_options(fyers, cfg["spot"], exp_iso) if scan_mode == "Historical Backtest Date" else {}
 
             for strike in strikes:
-                ce_sym = build_option_symbol(idx_name, exp_code, strike, "CE")
-                pe_sym = build_option_symbol(idx_name, exp_code, strike, "PE")
+                ce_sym = verified_map.get((strike, "CE")) or build_option_symbol(idx_name, exp_code, strike, "CE")
+                pe_sym = verified_map.get((strike, "PE")) or build_option_symbol(idx_name, exp_code, strike, "PE")
 
                 ce_df = fetch_5m_candles(fyers, ce_sym, target_scan_date)
                 pe_df = fetch_5m_candles(fyers, pe_sym, target_scan_date)
