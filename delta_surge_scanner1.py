@@ -11,7 +11,7 @@ from fyers_apiv3 import fyersModel
 # ==========================================
 st.set_page_config(page_title="Fyers Delta Surge & Trap Scanner", layout="wide")
 
-SCHEMA_VERSION = "v7_prime_expired_fix"
+SCHEMA_VERSION = "v9_ema9_runner"
 if st.session_state.get("schema_version") != SCHEMA_VERSION:
     st.session_state.pop("delta_surge_results", None)
     st.session_state["schema_version"] = SCHEMA_VERSION
@@ -421,7 +421,6 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
 
 def build_trade_row(df_day, idx, symbol, strike, leg, index_name, lot_size, grade, ce_pe_label, prev_bar, curr_bar, max_sl_pct):
     entry = round(float(curr_bar["close"]), 2)
-    # Use midpoint/low of breakout structure capped at max_sl_pct so targets stay realistic
     structural_sl = float(min(prev_bar["low"], curr_bar["low"]))
     max_allowed_sl = entry * (1.0 - max_sl_pct / 100.0)
     sl = round(max(structural_sl, max_allowed_sl), 2)
@@ -433,6 +432,9 @@ def build_trade_row(df_day, idx, symbol, strike, leg, index_name, lot_size, grad
     future_bars = df_day.iloc[idx + 1:]
     day_high_after = round(float(future_bars["high"].max()), 2) if not future_bars.empty else entry
 
+    # -------------------------------------------------------
+    # MODE A: Standard Fixed T1 (1:1.2) / T2 (1:2) Exit
+    # -------------------------------------------------------
     outcome = "Active / Open"
     net_pts = 0.0
     active_sl = sl
@@ -459,6 +461,48 @@ def build_trade_row(df_day, idx, symbol, strike, leg, index_name, lot_size, grad
             outcome = "Hit T1 (1:1.2)"
             net_pts = round(t1 - entry, 2)
 
+    # -------------------------------------------------------
+    # MODE B: Hybrid 50% at T1 + 50% Trailing 9-EMA Runner
+    # -------------------------------------------------------
+    ema_outcome = "Active / Open"
+    ema_net_pts = 0.0
+    ema_sl = sl
+    ema_t1_hit = False
+
+    for _, fbar in future_bars.iterrows():
+        bar_t = fbar["datetime"].time()
+
+        # 1. Stop-loss / Breakeven check
+        if fbar["low"] <= ema_sl:
+            if ema_t1_hit:
+                # 50% booked at T1 + 50% exited at Entry (Breakeven)
+                ema_outcome = "50% T1 + 50% BE"
+                ema_net_pts = round(0.5 * (t1 - entry), 2)
+            else:
+                ema_outcome = "Hit SL"
+                ema_net_pts = round(ema_sl - entry, 2)
+            break
+
+        # 2. Check T1 hit (books 50% and moves SL to Breakeven)
+        if fbar["high"] >= t1 and not ema_t1_hit:
+            ema_t1_hit = True
+            ema_sl = entry
+            ema_outcome = "Running 9-EMA (>T1)"
+            ema_net_pts = round(0.5 * (t1 - entry) + 0.5 * (float(fbar["close"]) - entry), 2)
+
+        # 3. Once T1 is achieved, trail remaining 50% on 5m close < 9-EMA or 15:20 EOD
+        if ema_t1_hit:
+            f_close = float(fbar["close"])
+            f_ema9 = float(fbar["ema9"])
+            ema_net_pts = round(0.5 * (t1 - entry) + 0.5 * (f_close - entry), 2)
+
+            if f_close < f_ema9:
+                ema_outcome = f"50% T1 + 50% 9-EMA ({round(f_close, 1)})"
+                break
+            if bar_t >= datetime.strptime("15:20", "%H:%M").time():
+                ema_outcome = f"50% T1 + 50% EOD ({round(f_close, 1)})"
+                break
+
     return {
         "CE/PE Cross": ce_pe_label,
         "Signal Time": curr_bar["datetime"].strftime("%d-%b %H:%M"),
@@ -474,10 +518,13 @@ def build_trade_row(df_day, idx, symbol, strike, leg, index_name, lot_size, grad
         "Day High After": day_high_after,
         "Outcome": outcome,
         "Net Pts": net_pts,
-        "1-Lot P&L (₹)": int(round(net_pts * lot_size)),
+        "1-Lot P&L (₹)": round(net_pts * lot_size, 0),
+        "EMA Outcome": ema_outcome,
+        "EMA Net Pts": ema_net_pts,
+        "EMA 1-Lot P&L (₹)": round(ema_net_pts * lot_size, 0),
         "Trigger Vol": int(curr_bar["volume"]),
-        "Est. Bar Delta": int(curr_bar["bar_delta"]),
-        "Surge": f"{round(curr_bar['bar_delta'] / max(abs(prev_bar['bar_delta']), 1), 1)}x"
+        "Est. Bar Delta": round(float(curr_bar["bar_delta"]), 0),
+        "Surge": f"{round(float(curr_bar['volume']) / max(float(curr_bar['avg_vol_5']), 1), 1)}x",
     }
 
 def render_summary_and_table(df_view, title_label):
@@ -566,6 +613,11 @@ with r2:
     regime_filter = st.checkbox("📈 Trend Regime Only (Straddle > VWAP)", value=True)
 with r3:
     strict_opp_filter = st.checkbox("📉 Strict Opposite Breakdown (Below VWAP + Low)", value=True)
+
+use_ema9_runner = st.toggle(
+    "🚀 Exit Mode: 50% T1 + 50% Trailing 9-EMA Runner (OFF = Fixed T1/T2)",
+    value=True
+)
 
 EXPIRY_MAP = {
     "NIFTY": nifty_code.strip(),
@@ -659,6 +711,11 @@ if "delta_surge_results" in st.session_state:
         st.warning("No high-probability Delta Surge setups found. Try unchecking 'Cluster Signals Only' or lowering 'Min Opposite Leg LTP (₹)'.")
     else:
         df_filtered = df_all.copy()
+
+        if use_ema9_runner and "EMA Net Pts" in df_filtered.columns:
+            df_filtered["Outcome"] = df_filtered["EMA Outcome"]
+            df_filtered["Net Pts"] = df_filtered["EMA Net Pts"]
+            df_filtered["1-Lot P&L (₹)"] = df_filtered["EMA 1-Lot P&L (₹)"]
 
         if morning_only and "is_morning" in df_filtered.columns:
             df_filtered = df_filtered[df_filtered["is_morning"]]
