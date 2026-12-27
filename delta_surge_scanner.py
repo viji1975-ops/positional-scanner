@@ -446,6 +446,65 @@ def render_summary_and_table(df_view, title_label):
     display_cols = [c for c in preferred_cols if c in df_view.columns]
     st.dataframe(df_view[display_cols], use_container_width=True, hide_index=True)
 
+def apply_filter_combo(df_raw: pd.DataFrame, use_cluster: bool, use_best: bool, use_crossed: bool) -> pd.DataFrame:
+    if df_raw.empty:
+        return df_raw
+    df_sub = df_raw.copy()
+
+    if use_crossed:
+        df_sub = df_sub[df_sub["CE/PE Cross"].str.startswith(("CROSSED", "CONVERGING"))]
+
+    if use_cluster and not df_sub.empty:
+        cluster_counts = df_sub.groupby(["Signal Time", "Index", "Leg"])["Strike"].transform("nunique")
+        df_sub = df_sub[cluster_counts >= 3]
+
+    if use_best and not df_sub.empty:
+        df_sub = (
+            df_sub.sort_values(by=["Est. Bar Delta"], ascending=False)
+            .drop_duplicates(subset=["Signal Time", "Index", "Leg"], keep="first")
+        )
+    return df_sub
+
+
+def render_filter_matrix(df_raw: pd.DataFrame, index_label: str):
+    combos = [
+        ("1. All Unchecked (Raw Signals)", False, False, False),
+        ("2. 🔥 Cluster Only (3+ Strikes)", True, False, False),
+        ("3. ⭐ Best Strikes Only", False, True, False),
+        ("4. ⚔️ CE/PE Crossed/Converging Only", False, False, True),
+        ("5. 🔥 Cluster + ⭐ Best Strikes", True, True, False),
+        ("6. 🔥 Cluster + ⚔️ CE/PE Crossed", True, False, True),
+        ("7. ⭐ Best Strikes + ⚔️ CE/PE Crossed", False, True, True),
+        ("8. 🔥 Cluster + ⭐ Best + ⚔️ Crossed (All 3)", True, True, True),
+    ]
+
+    rows = []
+    for label, c_flag, b_flag, x_flag in combos:
+        sub = apply_filter_combo(df_raw, c_flag, b_flag, x_flag)
+        closed = sub[sub["Outcome"] != "Active / Open"] if not sub.empty else pd.DataFrame()
+        wins = closed[closed["Net Pts"] > 0] if not closed.empty else pd.DataFrame()
+        losses = closed[closed["Net Pts"] < 0] if not closed.empty else pd.DataFrame()
+        t2_cnt = len(closed[closed["Outcome"] == "Hit T2 (1:2)"]) if not closed.empty else 0
+        t1_cnt = len(closed[closed["Outcome"].str.contains("Hit T1", na=False)]) if not closed.empty else 0
+        win_rate = round((len(wins) / len(closed) * 100), 1) if len(closed) > 0 else 0.0
+        net_pts = round(sub["Net Pts"].sum(), 2) if not sub.empty else 0.0
+        net_pnl = int(sub["1-Lot P&L (₹)"].sum()) if not sub.empty else 0
+
+        rows.append({
+            "Filter Combination": label,
+            "Total Setups": len(sub),
+            "Closed (W/L)": f"{len(closed)} ({len(wins)}W/{len(losses)}L)",
+            "Win Rate %": f"{win_rate}%",
+            "T2 / T1": f"{t2_cnt} / {t1_cnt}",
+            "Gross Won": f"+{round(wins['Net Pts'].sum(), 2) if not wins.empty else 0.0}",
+            "Gross Lost": f"{round(losses['Net Pts'].sum(), 2) if not losses.empty else 0.0}",
+            "Net Pts": f"{net_pts:+.2f}",
+            "1-Lot Net P&L (₹)": f"₹{net_pnl:,}",
+        })
+
+    st.markdown(f"#### 📊 8-Combination Filter Comparison Matrix — *{index_label}*")
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
 # ==========================================
 # MAIN DASHBOARD UI
 # ==========================================
@@ -521,7 +580,7 @@ if run_scan:
             "max_sl_pct": max_sl_pct,
             "only_aplus": only_aplus,
             "include_forming": include_forming,
-            "crossed_only": crossed_only,
+            "crossed_only": False,  # Always store full results; filter dynamically below
         }
 
         for idx_i, idx_name in enumerate(indices_to_scan):
@@ -598,11 +657,15 @@ if "delta_surge_results" in st.session_state:
             f"SENSEX ({n_sx})"
         ])
 
-        with tab_all:
-            render_summary_and_table(df_filtered, "All Active Index Filters")
-        with tab_nifty:
-            render_summary_and_table(df_filtered[df_filtered["Index"] == "NIFTY"], "NIFTY Only")
-        with tab_bn:
-            render_summary_and_table(df_filtered[df_filtered["Index"] == "BANKNIFTY"], "BANKNIFTY Only")
-        with tab_sx:
-            render_summary_and_table(df_filtered[df_filtered["Index"] == "SENSEX"], "SENSEX Only")
+     with tab_all:
+         render_filter_matrix(df_all, "All Indices Combined")
+         render_summary_and_table(df_filtered, "All Active Index Filters")
+     with tab_nifty:
+         render_filter_matrix(df_all[df_all["Index"] == "NIFTY"], "NIFTY Only")
+         render_summary_and_table(df_filtered[df_filtered["Index"] == "NIFTY"], "NIFTY Only")
+     with tab_bn:
+         render_filter_matrix(df_all[df_all["Index"] == "BANKNIFTY"], "BANKNIFTY Only")
+         render_summary_and_table(df_filtered[df_filtered["Index"] == "BANKNIFTY"], "BANKNIFTY Only")
+     with tab_sx:
+         render_filter_matrix(df_all[df_all["Index"] == "SENSEX"], "SENSEX Only")
+         render_summary_and_table(df_filtered[df_filtered["Index"] == "SENSEX"], "SENSEX Only")
