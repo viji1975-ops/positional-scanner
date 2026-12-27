@@ -200,6 +200,8 @@ def fetch_5m_candles(fyers, symbol: str, target_date: date = None, is_index_spot
             "include_greeks": "0"
         }
         exp_resp = fyers.fno_historical_data(data=exp_data)
+        if exp_resp.get("s") != "ok":
+            st.toast(f"Prime F&O fallback msg for {symbol}: {exp_resp.get('message', exp_resp)}")
         if exp_resp.get("s") == "ok" and exp_resp.get("candles"):
             candles = [c[:6] for c in exp_resp["candles"]]
 
@@ -236,12 +238,21 @@ def fetch_5m_candles(fyers, symbol: str, target_date: date = None, is_index_spot
 # HIGH-PRECISION FULL-DAY SCANNER
 # ==========================================
 def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
-    today_date = datetime.now().date()
-    ce_today = ce_df[ce_df["date"] == today_date].reset_index(drop=True)
-    pe_today = pe_df[pe_df["date"] == today_date].reset_index(drop=True)
+    target_dt = params.get("target_date") or datetime.now().date()
+    is_backtest = params.get("is_backtest", False)
+
+    ce_today = ce_df[ce_df["date"] == target_dt].reset_index(drop=True)
+    pe_today = pe_df[pe_df["date"] == target_dt].reset_index(drop=True)
 
     if ce_today.empty or pe_today.empty:
-        last_date = ce_df["date"].max()
+        # In Historical Backtest mode, NEVER fall back to another date
+        if is_backtest:
+            return []
+        # In Live mode on weekends/holidays, use the latest common trading date
+        common_dates = sorted(set(ce_df["date"]).intersection(set(pe_df["date"])))
+        if not common_dates:
+            return []
+        last_date = common_dates[-1]
         ce_today = ce_df[ce_df["date"] == last_date].reset_index(drop=True)
         pe_today = pe_df[pe_df["date"] == last_date].reset_index(drop=True)
 
