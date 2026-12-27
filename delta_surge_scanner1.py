@@ -169,22 +169,44 @@ def get_fyers_client():
         return None
     return fyersModel.FyersModel(client_id=app_id, token=token, is_async=False, log_path="")
 
-def fetch_5m_candles(fyers, symbol: str) -> pd.DataFrame:
-    today = datetime.now().strftime("%Y-%m-%d")
-    yesterday = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
+def fetch_5m_candles(fyers, symbol: str, target_date: date = None, is_index_spot: bool = False) -> pd.DataFrame:
+    today_dt = datetime.now().date()
+    ref_dt = target_date if target_date else today_dt
+    range_to = ref_dt.strftime("%Y-%m-%d")
+    range_from = (ref_dt - timedelta(days=7)).strftime("%Y-%m-%d")
+
+    candles = []
+    # 1. Try standard history() first (works for spot indices & active unexpired options)
     data = {
         "symbol": symbol,
         "resolution": "5",
         "date_format": "1",
-        "range_from": yesterday,
-        "range_to": today,
+        "range_from": range_from,
+        "range_to": range_to,
         "cont_flag": "1"
     }
     resp = fyers.history(data=data)
-    if resp.get("s") != "ok" or not resp.get("candles"):
+    if resp.get("s") == "ok" and resp.get("candles"):
+        candles = resp["candles"]
+    elif not is_index_spot and ref_dt <= today_dt:
+        # 2. FYERS Prime fallback for expired weekly/monthly option contracts
+        exp_data = {
+            "symbol": symbol,
+            "resolution": "5",
+            "date_format": "1",
+            "range_from": range_from,
+            "range_to": range_to,
+            "include_oi": "0",
+            "include_greeks": "0"
+        }
+        exp_resp = fyers.fno_historical_data(data=exp_data)
+        if exp_resp.get("s") == "ok" and exp_resp.get("candles"):
+            candles = [c[:6] for c in exp_resp["candles"]]
+
+    if not candles:
         return pd.DataFrame()
 
-    df = pd.DataFrame(resp["candles"], columns=["timestamp", "open", "high", "low", "close", "volume"])
+    df = pd.DataFrame(candles, columns=["timestamp", "open", "high", "low", "close", "volume"])
     df["datetime"] = pd.to_datetime(df["timestamp"], unit="s").dt.tz_localize("UTC").dt.tz_convert("Asia/Kolkata")
     df["date"] = df["datetime"].dt.date
 
@@ -199,7 +221,7 @@ def fetch_5m_candles(fyers, symbol: str) -> pd.DataFrame:
     df["ema9"] = df.groupby("date")["close"].transform(lambda s: s.ewm(span=9, adjust=False).mean())
     df["body_pct"] = (df["close"] - df["open"]).abs() / bar_range.fillna(1)
 
-    # Intraday VWAP (Vectorized - prevents Pandas single-date ValueError)
+    # Intraday VWAP (Vectorized)
     df["tp_vol"] = ((df["high"] + df["low"] + df["close"]) / 3) * df["volume"]
     cum_tp_vol = df.groupby("date")["tp_vol"].cumsum()
     cum_vol = df.groupby("date")["volume"].cumsum().replace(0, np.nan)
@@ -439,7 +461,25 @@ def render_summary_and_table(df_view, title_label):
 # ==========================================
 st.title("⚡ Institutional Delta Surge & Opposite-Leg Trap Scanner")
 
-auto_exp = get_auto_expiry_details()
+mode_c1, mode_c2 = st.columns([1, 1])
+with mode_c1:
+    scan_mode = st.radio(
+        "Session Mode",
+        ["Live / Latest Session", "Historical Backtest Date"],
+        horizontal=True
+    )
+with mode_c2:
+    if scan_mode == "Historical Backtest Date":
+        target_scan_date = st.date_input(
+            "Select Backtest Trading Date (FYERS Prime Expired F&O Enabled)",
+            value=date(2026, 12, 22),
+            min_value=date(2023, 8, 7),
+            max_value=datetime.now().date()
+        )
+    else:
+        target_scan_date = datetime.now().date()
+
+auto_exp = get_auto_expiry_details(target_scan_date)
 e1, e2, e3 = st.columns(3)
 with e1:
     nifty_code = st.text_input(f"NIFTY Weekly (Tue: {auto_exp['NIFTY']['date']})", value=auto_exp["NIFTY"]["code"])
