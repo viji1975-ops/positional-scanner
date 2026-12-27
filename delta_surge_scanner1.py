@@ -630,6 +630,7 @@ if run_scan:
             idx_exp_dt = datetime.strptime(exp_date_str, "%d-%b-%Y").date()
             strike_params = {**scan_params, "is_expiry_day": (target_scan_date == idx_exp_dt)}
 
+            loaded_pairs = 0
             for strike in strikes:
                 ce_sym = verified_map.get((strike, "CE")) or build_option_symbol(idx_name, exp_code, strike, "CE")
                 pe_sym = verified_map.get((strike, "PE")) or build_option_symbol(idx_name, exp_code, strike, "PE")
@@ -638,11 +639,15 @@ if run_scan:
                 pe_df = fetch_5m_candles(fyers, pe_sym, target_scan_date)
 
                 if not ce_df.empty and not pe_df.empty:
+                    loaded_pairs += 1
                     rows = scan_full_day(
                         ce_df, pe_df, ce_sym, pe_sym,
                         strike, idx_name, strike_params
                     )
                     all_signals.extend(rows)
+
+            if scan_mode == "Historical Backtest Date" and loaded_pairs == 0:
+                st.warning(f"{idx_name}: 0 candle pairs loaded for {target_scan_date} (sample symbol: {ce_sym})")
 
             progress.progress((idx_i + 1) / len(indices_to_scan))
 
