@@ -1,28 +1,12 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
-import threading
 import calendar
 from datetime import datetime, timedelta
 from urllib.parse import urlparse, parse_qs
 from fyers_apiv3 import fyersModel
-from fyers_apiv3.FyersWebsocket import data_ws
 
-st.set_page_config(page_title="Fyers Multi-Index Order Flow Scanner", layout="wide")
-
-# ==========================================
-# 0. THREAD-SAFE SHARED STORE (LIVE + POST-MARKET)
-# ==========================================
-@st.cache_resource
-def get_shared_store():
-    return {
-        "ticks": [],
-        "last_vol": {},
-        "ws_running": False,
-        "active_symbols": []
-    }
-
-store = get_shared_store()
+st.set_page_config(page_title="Institutional Delta Surge & Opposite-Leg Trap Scanner", layout="wide")
 
 # ==========================================
 # 1. SIDEBAR: FYERS LIVE CONNECTION
@@ -67,333 +51,336 @@ with st.sidebar.expander("Generate Fyers Token", expanded=True):
         else:
             st.sidebar.warning("Enter Secret ID and Redirected URL first.")
 
+st.sidebar.divider()
+tf_min = st.sidebar.selectbox("Candle Timeframe (Min)", [3, 5, 15], index=1)
+strike_width = st.sidebar.slider("Strikes Around ATM (±)", 3, 10, 6)
+min_surge_mult = st.sidebar.number_input("Min Volume Surge (x)", value=2.5, step=0.5)
+
 # ==========================================
-# 2. EXPIRY & FYERS SYMBOL BUILDER
+# 2. DEFAULT EXPIRY CODE HELPERS
 # ==========================================
 MONTH_CODE_WEEKLY = {
     1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6",
     7: "7", 8: "8", 9: "9", 10: "O", 11: "N", 12: "D"
 }
 
-def get_next_weekday(target_weekday):
-    today = datetime.now().date()
-    days_ahead = (target_weekday - today.weekday() + 7) % 7
-    # If today is expiry day and market is closed (>15:30), roll to next week
-    if days_ahead == 0 and datetime.now().hour >= 16:
-        days_ahead = 7
-    return today + timedelta(days=days_ahead)
+LOT_SIZES = {
+    "NIFTY": 75,
+    "BANKNIFTY": 30,
+    "SENSEX": 20
+}
 
-def get_last_weekday_of_month(target_weekday):
+def get_default_expiry_codes():
     today = datetime.now().date()
-    for offset in [0, 1]:
-        year = today.year + (today.month + offset - 1) // 12
-        month = (today.month + offset - 1) % 12 + 1
-        last_day = calendar.monthrange(year, month)[1]
-        dt = datetime(year, month, last_day).date()
-        while dt.weekday() != target_weekday:
+
+    def next_wd(wd):
+        d = (wd - today.weekday() + 7) % 7
+        return today + timedelta(days=d)
+
+    def last_wd_month(wd):
+        last_day = calendar.monthrange(today.year, today.month)[1]
+        dt = datetime(today.year, today.month, last_day).date()
+        while dt.weekday() != wd:
             dt -= timedelta(days=1)
-        if dt > today or (dt == today and datetime.now().hour < 16):
-            return dt
-    return today
+        if dt < today:
+            nxt_m = today.month % 12 + 1
+            nxt_y = today.year + (1 if today.month == 12 else 0)
+            last_day = calendar.monthrange(nxt_y, nxt_m)[1]
+            dt = datetime(nxt_y, nxt_m, last_day).date()
+            while dt.weekday() != wd:
+                dt -= timedelta(days=1)
+        return dt
 
-def is_last_weekday_of_month(dt, target_weekday):
-    last_day = calendar.monthrange(dt.year, dt.month)[1]
-    check = datetime(dt.year, dt.month, last_day).date()
-    while check.weekday() != target_weekday:
-        check -= timedelta(days=1)
-    return dt == check
+    def format_code(dt, wd):
+        last_day = calendar.monthrange(dt.year, dt.month)[1]
+        chk = datetime(dt.year, dt.month, last_day).date()
+        while chk.weekday() != wd:
+            chk -= timedelta(days=1)
+        yy = str(dt.year)[-2:]
+        if dt == chk:
+            return f"{yy}{dt.strftime('%b').upper()}", dt
+        return f"{yy}{MONTH_CODE_WEEKLY[dt.month]}{dt.day:02d}", dt
 
-def build_fyers_option_symbols(index_name, spot_price, strike_range=2):
-    yy_str = lambda d: str(d.year)[-2:]
-    mmm_str = lambda d: d.strftime("%b").upper()
-
-    if index_name == "NIFTY":
-        step = 50
-        expiry = get_next_weekday(1)  # Tuesday
-        atm = round(spot_price / step) * step
-        strikes = [atm + i * step for i in range(-strike_range, strike_range + 1)]
-        if is_last_weekday_of_month(expiry, 1):
-            prefix = f"NSE:NIFTY{yy_str(expiry)}{mmm_str(expiry)}"
-        else:
-            prefix = f"NSE:NIFTY{yy_str(expiry)}{MONTH_CODE_WEEKLY[expiry.month]}{expiry.day:02d}"
-
-    elif index_name == "SENSEX":
-        step = 100
-        expiry = get_next_weekday(3)  # Thursday
-        atm = round(spot_price / step) * step
-        strikes = [atm + i * step for i in range(-strike_range, strike_range + 1)]
-        if is_last_weekday_of_month(expiry, 3):
-            prefix = f"BSE:SENSEX{yy_str(expiry)}{mmm_str(expiry)}"
-        else:
-            prefix = f"BSE:SENSEX{yy_str(expiry)}{MONTH_CODE_WEEKLY[expiry.month]}{expiry.day:02d}"
-
-    elif index_name == "BANKNIFTY":
-        step = 100
-        expiry = get_last_weekday_of_month(1)  # Last Tuesday of month
-        atm = round(spot_price / step) * step
-        strikes = [atm + i * step for i in range(-strike_range, strike_range + 1)]
-        prefix = f"NSE:BANKNIFTY{yy_str(expiry)}{mmm_str(expiry)}"
-
-    symbols = []
-    for k in strikes:
-        symbols.append(f"{prefix}{int(k)}CE")
-        symbols.append(f"{prefix}{int(k)}PE")
-    return symbols, expiry
+    nifty_code, nifty_dt = format_code(next_wd(1), 1)
+    sensex_code, sensex_dt = format_code(next_wd(3), 3)
+    bn_dt = last_wd_month(1)
+    bn_code = f"{str(bn_dt.year)[-2:]}{bn_dt.strftime('%b').upper()}"
+    return (nifty_code, nifty_dt), (sensex_code, sensex_dt), (bn_code, bn_dt)
 
 # ==========================================
-# 3. POST-MARKET HISTORICAL INTRADAY BACKFILL
+# 3. HISTORICAL DATA & CE/PE TRAP ENGINE
 # ==========================================
-def fetch_post_market_ticks(fyers, symbols_list, lookback_days=4):
-    """
-    Reconstructs sub-bar order flow ticks from 1-minute intraday candles
-    so the scanner works identically after market close (3:30 PM IST).
-    """
+def fetch_session_bars(fyers, symbol, tf_minutes, same_day_only=True, include_forming=True):
     end_dt = datetime.now().date()
-    start_dt = end_dt - timedelta(days=lookback_days)
-    synthetic_ticks = []
+    start_dt = end_dt - timedelta(days=4)
+    res = fyers.history(data={
+        "symbol": symbol,
+        "resolution": str(tf_minutes),
+        "date_format": "1",
+        "range_from": start_dt.strftime("%Y-%m-%d"),
+        "range_to": end_dt.strftime("%Y-%m-%d"),
+        "cont_flag": "1"
+    })
+    if res.get("s") != "ok" or not res.get("candles"):
+        return pd.DataFrame()
 
-    for sym in symbols_list:
-        data = {
-            "symbol": sym,
-            "resolution": "1",
-            "date_format": "1",
-            "range_from": start_dt.strftime("%Y-%m-%d"),
-            "range_to": end_dt.strftime("%Y-%m-%d"),
-            "cont_flag": "1"
-        }
-        res = fyers.history(data=data)
-        if res.get("s") == "ok" and res.get("candles"):
-            df = pd.DataFrame(res["candles"], columns=["ts", "open", "high", "low", "close", "volume"])
-            df["dt"] = pd.to_datetime(df["ts"], unit="s", utc=True).dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
-            # Keep only the most recent trading session
-            latest_session = df["dt"].dt.date.max()
-            df = df[df["dt"].dt.date == latest_session]
+    df = pd.DataFrame(res["candles"], columns=["ts", "open", "high", "low", "close", "volume"])
+    df["dt"] = pd.to_datetime(df["ts"], unit="s", utc=True).dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
 
-            for _, row in df.iterrows():
-                vol = int(row["volume"])
-                if vol <= 0:
-                    continue
-                rng = max(row["high"] - row["low"], 0.05)
-                # Close Location Value (CLV) splits 1-min volume into aggressive Ask (Buy) vs Bid (Sell)
-                buy_ratio = np.clip((row["close"] - row["low"]) / rng, 0.10, 0.90)
-                ask_vol = int(vol * buy_ratio)
-                bid_vol = vol - ask_vol
+    latest_day = df["dt"].dt.date.max()
+    if same_day_only:
+        df = df[df["dt"].dt.date == latest_day].copy()
 
-                if ask_vol > 0:
-                    synthetic_ticks.append({
-                        "timestamp": row["dt"],
-                        "symbol": sym,
-                        "ltp": float(row["close"]),
-                        "vol_delta": ask_vol,
-                        "side": "BUY"
-                    })
-                if bid_vol > 0:
-                    synthetic_ticks.append({
-                        "timestamp": row["dt"],
-                        "symbol": sym,
-                        "ltp": float(row["open"]),
-                        "vol_delta": bid_vol,
-                        "side": "SELL"
-                    })
-    return synthetic_ticks
+    if not include_forming and len(df) > 1:
+        now_ist = datetime.now()
+        if df["dt"].iloc[-1].date() == now_ist.date() and (now_ist - df["dt"].iloc[-1]).total_seconds() < tf_minutes * 60:
+            df = df.iloc[:-1].copy()
+
+    if df.empty:
+        return df
+
+    rng = (df["high"] - df["low"]).replace(0, 0.05)
+    buy_ratio = np.clip((df["close"] - df["low"]) / rng, 0.05, 0.95)
+    df["ask_vol"] = (df["volume"] * buy_ratio).astype(int)
+    df["bid_vol"] = df["volume"] - df["ask_vol"]
+    df["bar_delta"] = df["ask_vol"] - df["bid_vol"]
+    df["vol_ma"] = df["volume"].rolling(5, min_periods=1).mean().shift(1).fillna(df["volume"])
+    df["surge"] = (df["volume"] / df["vol_ma"].replace(0, 1)).round(1)
+    return df
+
+def evaluate_trade_outcome(df_after, entry_price, sl_price, t1_price, t2_price):
+    """Simulates forward price action after signal bar to compute Outcome & Net Pts."""
+    if df_after.empty:
+        return entry_price, "Open", 0.0, False
+
+    day_high = df_after["high"].max()
+    hit_t1 = False
+    for _, r in df_after.iterrows():
+        if not hit_t1 and r["low"] <= sl_price:
+            return round(day_high, 2), "Hit SL", round(sl_price - entry_price, 2), True
+        if r["high"] >= t2_price:
+            return round(day_high, 2), "Hit T2 (1:2)", round(t2_price - entry_price, 2), True
+        if r["high"] >= t1_price:
+            hit_t1 = True
+        if hit_t1 and r["low"] <= entry_price:
+            return round(day_high, 2), "Hit T1 + Trail BE", round(t1_price - entry_price, 2), True
+
+    last_close = df_after["close"].iloc[-1]
+    if hit_t1:
+        return round(day_high, 2), "Hit T1 + Trail BE", round(max(t1_price - entry_price, last_close - entry_price), 2), True
+    return round(day_high, 2), "Open", round(last_close - entry_price, 2), False
+
+def scan_all_indices(fyers, expiry_map, strike_width, tf_min, same_day_only, include_forming, min_surge):
+    spot_symbols = {
+        "NIFTY": "NSE:NIFTY50-INDEX",
+        "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
+        "SENSEX": "BSE:SENSEX-INDEX"
+    }
+    step_map = {"NIFTY": 50, "BANKNIFTY": 100, "SENSEX": 100}
+    exch_map = {"NIFTY": "NSE", "BANKNIFTY": "NSE", "SENSEX": "BSE"}
+
+    q = fyers.quotes({"symbols": ",".join(spot_symbols.values())})
+    if q.get("s") != "ok":
+        st.error(f"Spot Quote Error: {q}")
+        return pd.DataFrame()
+
+    spots = {item["n"]: item["v"]["lp"] for item in q["d"]}
+    all_signals = []
+
+    for idx_name, exp_code in expiry_map.items():
+        if not exp_code.strip():
+            continue
+        spot = spots.get(spot_symbols[idx_name])
+        if not spot:
+            continue
+
+        step = step_map[idx_name]
+        exch = exch_map[idx_name]
+        atm = round(spot / step) * step
+        strikes = [atm + i * step for i in range(-strike_width, strike_width + 1)]
+
+        for k in strikes:
+            ce_sym = f"{exch}:{idx_name}{exp_code.strip()}{int(k)}CE"
+            pe_sym = f"{exch}:{idx_name}{exp_code.strip()}{int(k)}PE"
+
+            df_ce = fetch_session_bars(fyers, ce_sym, tf_min, same_day_only, include_forming)
+            df_pe = fetch_session_bars(fyers, pe_sym, tf_min, same_day_only, include_forming)
+            if df_ce.empty or df_pe.empty:
+                continue
+
+            merged = pd.merge(df_ce, df_pe, on="dt", suffixes=("_ce", "_pe")).sort_values("dt").reset_index(drop=True)
+
+            for i in range(1, len(merged)):
+                row = merged.iloc[i]
+                # Check both CE and PE legs for Institutional Delta Surge + Opposite-Leg Trap
+                for active_leg, opp_leg, sym in [("ce", "pe", ce_sym), ("pe", "ce", pe_sym)]:
+                    act_close = row[f"close_{active_leg}"]
+                    act_open = row[f"open_{active_leg}"]
+                    act_low = row[f"low_{active_leg}"]
+                    act_delta = row[f"bar_delta_{active_leg}"]
+                    act_vol = row[f"volume_{active_leg}"]
+                    act_surge = row[f"surge_{active_leg}"]
+
+                    opp_close = row[f"close_{opp_leg}"]
+                    opp_open = row[f"open_{opp_leg}"]
+                    opp_delta = row[f"bar_delta_{opp_leg}"]
+
+                    # Surge + Opposite-Leg Trap condition
+                    is_green = act_close > act_open
+                    opp_trapped = (opp_close < opp_open) or (opp_delta < 0)
+                    if is_green and opp_trapped and act_delta > 0 and act_surge >= min_surge and act_close >= 15:
+                        entry = round(act_close, 2)
+                        sl = round(min(act_low, act_open) * 0.98, 2)
+                        risk = max(entry - sl, entry * 0.08)
+                        sl = round(entry - risk, 2)
+                        t1 = round(entry + risk * 1.2, 2)
+                        t2 = round(entry + risk * 2.0, 2)
+
+                        df_after = pd.DataFrame({
+                            "high": merged.iloc[i + 1:][f"high_{active_leg}"],
+                            "low": merged.iloc[i + 1:][f"low_{active_leg}"],
+                            "close": merged.iloc[i + 1:][f"close_{active_leg}"]
+                        })
+                        day_high, outcome, net_pts, is_closed = evaluate_trade_outcome(df_after, entry, sl, t1, t2)
+
+                        # Cross / Converging check
+                        ratio = act_close / max(opp_close, 0.05)
+                        is_crossed_or_conv = ratio >= 0.85
+                        cross_label = f"ACTIVE ({act_close:.1f} vs {opp_close:.1f})" if act_close >= opp_close else f"UNDER ({act_close:.1f} vs {opp_close:.1f})"
+
+                        grade = "A+ Surge + Trap" if (act_surge >= 4.0 and opp_delta < -act_delta * 0.25) else "A Surge + Trap"
+                        lot_pnl = int(round(net_pts * LOT_SIZES[idx_name]))
+
+                        all_signals.append({
+                            "CE/PE Cross": cross_label,
+                            "Signal Time": row["dt"].strftime("%d-%b %H:%M"),
+                            "dt_raw": row["dt"],
+                            "Index": idx_name,
+                            "TradingView Symbol": sym,
+                            "Setup Grade": grade,
+                            "Entry (Close)": entry,
+                            "SL": sl,
+                            "Target 1 (1:1.2)": t1,
+                            "Target 2 (1:2)": t2,
+                            "Day High After": day_high,
+                            "Outcome": outcome,
+                            "Net Pts": net_pts,
+                            "1-Lot P&L (₹)": lot_pnl,
+                            "Trigger Vol": int(act_vol),
+                            "Est. Bar Delta": int(act_delta),
+                            "Surge": f"{act_surge:.1f}x",
+                            "surge_num": act_surge,
+                            "is_closed": is_closed,
+                            "is_crossed_or_conv": is_crossed_or_conv
+                        })
+
+    return pd.DataFrame(all_signals)
 
 # ==========================================
-# 4. FOOTPRINT & ABSORPTION ENGINE
+# 4. MAIN DASHBOARD UI (EXACT IMAGE 1 LAYOUT)
 # ==========================================
-def analyze_multi_symbol_footprint(ticks_df, tf_minutes=5, min_delta=5000):
-    if ticks_df.empty:
-        return pd.DataFrame(), []
+st.title("⚡ Institutional Delta Surge & Opposite-Leg Trap Scanner")
 
-    ticks_df["timestamp"] = pd.to_datetime(ticks_df["timestamp"])
-    ticks_df["bar_time"] = ticks_df["timestamp"].dt.floor(f"{tf_minutes}min")
-    ticks_df["price_level"] = (ticks_df["ltp"] / 2.0).round() * 2.0
+(def_nifty, dt_nifty), (def_sensex, dt_sensex), (def_bn, dt_bn) = get_default_expiry_codes()
 
-    summary_rows = []
-    alerts = []
+exp_col1, exp_col2, exp_col3 = st.columns(3)
+nifty_exp = exp_col1.text_input(f"NIFTY Weekly ({dt_nifty.strftime('%a: %d-%b-%Y (%a)')})", value=def_nifty)
+sensex_exp = exp_col2.text_input(f"SENSEX Weekly ({dt_sensex.strftime('%a: %d-%b-%Y (%a)')})", value=def_sensex)
+bn_exp = exp_col3.text_input(f"BANKNIFTY Monthly ({dt_bn.strftime('%d-%b-%Y (Monthly)')})", value=def_bn)
 
-    for sym, sym_df in ticks_df.groupby("symbol"):
-        running_cvd = 0
-        for bar_time, group in sym_df.groupby("bar_time"):
-            open_p = group["ltp"].iloc[0]
-            high_p = group["ltp"].max()
-            low_p = group["ltp"].min()
-            close_p = group["ltp"].iloc[-1]
+opt_col1, opt_col2 = st.columns([1, 1])
+same_day = opt_col1.checkbox("Same Day Lookback (9:15 AM Onwards)", value=True)
+include_forming = opt_col2.checkbox("Include forming bar", value=True)
 
-            bid_vol = group[group["side"] == "SELL"]["vol_delta"].sum()
-            ask_vol = group[group["side"] == "BUY"]["vol_delta"].sum()
-            bar_delta = ask_vol - bid_vol
-            running_cvd += bar_delta
-
-            ladder = group.pivot_table(
-                index="price_level", columns="side", values="vol_delta",
-                aggfunc="sum", fill_value=0
-            ).sort_index()
-            for col in ["BUY", "SELL"]:
-                if col not in ladder.columns:
-                    ladder[col] = 0
-
-            ladder["Total"] = ladder["BUY"] + ladder["SELL"]
-            poc_price = ladder["Total"].idxmax() if not ladder.empty else close_p
-
-            levels = ladder.index.tolist()
-            stacked, max_stacked = 0, 0
-            for i in range(1, len(levels)):
-                ask_curr = ladder.loc[levels[i], "BUY"]
-                bid_prev = ladder.loc[levels[i - 1], "SELL"]
-                if ask_curr > 0 and (bid_prev == 0 or ask_curr >= 3 * bid_prev):
-                    stacked += 1
-                    max_stacked = max(max_stacked, stacked)
-                else:
-                    stacked = 0
-
-            body = close_p - open_p
-            rng = max(high_p - low_p, 0.05)
-            lower_wick = min(open_p, close_p) - low_p
-
-            signal = "Neutral"
-            if body > 0 and (body / rng) >= 0.65 and bar_delta >= min_delta and max_stacked >= 2:
-                signal = "🚀 INSTITUTIONAL BREAKOUT"
-                alerts.append((bar_time, sym, close_p, poc_price, signal, bar_delta))
-            elif bar_delta <= -(min_delta * 0.4) and close_p >= open_p and (lower_wick / rng) >= 0.35:
-                signal = "🛡️ BULLISH ABSORPTION"
-                alerts.append((bar_time, sym, close_p, poc_price, signal, bar_delta))
-
-            summary_rows.append({
-                "Time": bar_time.strftime("%Y-%m-%d %H:%M"),
-                "Symbol": sym,
-                "Open": round(open_p, 2),
-                "High": round(high_p, 2),
-                "Low": round(low_p, 2),
-                "Close": round(close_p, 2),
-                "Bid Vol": int(bid_vol),
-                "Ask Vol": int(ask_vol),
-                "Bar Delta": int(bar_delta),
-                "CVD": int(running_cvd),
-                "POC (SL)": round(poc_price, 2),
-                "Stacked Imb": max_stacked,
-                "Signal": signal
-            })
-
-    return pd.DataFrame(summary_rows), alerts
-
-# ==========================================
-# 5. STREAMLIT UI & MULTI-INDEX STREAMER
-# ==========================================
-st.title("📊 Multi-Index Live & Post-Market Footprint Scanner")
-
-c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
-selected_indices = c1.multiselect(
-    "Select Indices to Scan",
-    ["NIFTY", "SENSEX", "BANKNIFTY"],
-    default=["NIFTY", "SENSEX", "BANKNIFTY"]
-)
-strike_width = c2.selectbox("Strikes Around ATM (±)", [1, 2, 3], index=1)
-tf_min = c3.selectbox("Timeframe (Min)", [1, 3, 5], index=2)
-min_breakout_delta = c4.number_input("Min Breakout Delta", value=5000, step=1000)
-
-def on_message(message):
-    if "ltp" in message and "vol_traded_today" in message and "symbol" in message:
-        sym = message["symbol"]
-        ltp = float(message["ltp"])
-        vol_today = int(message["vol_traded_today"])
-        bid_p = float(message.get("bid_price", ltp))
-        ask_p = float(message.get("ask_price", ltp))
-
-        prev_vol = store["last_vol"].get(sym, vol_today)
-        vol_delta = max(0, vol_today - prev_vol)
-        store["last_vol"][sym] = vol_today
-
-        if vol_delta > 0:
-            if ltp >= ask_p:
-                side = "BUY"
-            elif ltp <= bid_p:
-                side = "SELL"
-            else:
-                side = "BUY" if (ltp - bid_p) >= (ask_p - ltp) else "SELL"
-
-            store["ticks"].append({
-                "timestamp": datetime.now(),
-                "symbol": sym,
-                "ltp": ltp,
-                "vol_delta": vol_delta,
-                "side": side
-            })
-
-def start_multi_ws(token, symbols_list):
-    fyers_ws = data_ws.FyersDataSocket(
-        access_token=f"{app_id}:{token}",
-        log_path="",
-        litemode=False,
-        write_to_file=False,
-        reconnect=True,
-        on_message=on_message
-    )
-    fyers_ws.connect()
-    fyers_ws.subscribe(symbols=symbols_list, data_type="SymbolUpdate")
-    fyers_ws.keep_running()
-
-if "fyers_token" in st.session_state:
-    fyers = fyersModel.FyersModel(client_id=app_id, token=st.session_state["fyers_token"], is_async=False)
-
-    col_btn1, col_btn2 = st.columns(2)
-
-    if col_btn1.button("▶️ Fetch ATM Strikes & Start Live / Post-Market Scan"):
-        spot_map = {
-            "NIFTY": "NSE:NIFTY50-INDEX",
-            "SENSEX": "BSE:SENSEX-INDEX",
-            "BANKNIFTY": "NSE:NIFTYBANK-INDEX"
-        }
-        active_spot_syms = [spot_map[idx] for idx in selected_indices]
-        quote_resp = fyers.quotes({"symbols": ",".join(active_spot_syms)})
-
-        all_option_symbols = []
-        if quote_resp.get("s") == "ok":
-            spot_prices = {item["n"]: item["v"]["lp"] for item in quote_resp["d"]}
-            for idx in selected_indices:
-                lp = spot_prices.get(spot_map[idx])
-                if lp:
-                    opts, exp = build_fyers_option_symbols(idx, lp, strike_width)
-                    all_option_symbols.extend(opts)
-                    st.write(f"**{idx}** Spot: `{lp}` | Expiry: `{exp}` | Contracts: `{len(opts)}`")
-
-            store["active_symbols"] = all_option_symbols
-
-            # Start Live WebSocket if not already running
-            if all_option_symbols and not store["ws_running"]:
-                store["ws_running"] = True
-                t = threading.Thread(
-                    target=start_multi_ws,
-                    args=(st.session_state["fyers_token"], all_option_symbols),
-                    daemon=True
-                )
-                t.start()
-
-            # Automatically load today's session history if market is closed or no live ticks yet
-            if not store["ticks"] and all_option_symbols:
-                with st.spinner("Market closed or waiting for live ticks — loading today's session intraday candles..."):
-                    store["ticks"] = fetch_post_market_ticks(fyers, all_option_symbols)
-                    st.info(f"Loaded {len(store['ticks'])} reconstructed order flow records from the latest trading session.")
-
-    if col_btn2.button("🔄 Refresh Footprint Table"):
-        if not store["ticks"] and store["active_symbols"]:
-            store["ticks"] = fetch_post_market_ticks(fyers, store["active_symbols"])
-
-    if store["ticks"]:
-        df_ticks = pd.DataFrame(store["ticks"])
-        bars_df, alerts = analyze_multi_symbol_footprint(df_ticks, tf_minutes=tf_min, min_delta=min_breakout_delta)
-
-        if not bars_df.empty:
-            if alerts:
-                st.subheader("🎯 Detected Institutional Entries (Breakouts & Absorption)")
-                for a in reversed(alerts):
-                    st.success(
-                        f"**{a[0].strftime('%Y-%m-%d %H:%M')}** | **{a[1]}** | {a[4]} | "
-                        f"Entry: **{a[2]}** | POC Stop-Loss: **{a[3]}** | Bar Delta: **{a[5]:+}**"
-                    )
-
-            st.subheader("Multi-Index Option Footprint Table")
-            filter_signals_only = st.checkbox("Show Only Breakout & Absorption Candles", value=False)
-            display_df = bars_df[bars_df["Signal"] != "Neutral"] if filter_signals_only else bars_df
-            st.dataframe(display_df.iloc[::-1], use_container_width=True)
+if "fyers_token" not in st.session_state:
+    st.info("👈 Connect your Fyers account in the sidebar to run the scan.")
 else:
-    st.info("👈 Connect your Fyers account in the sidebar first.")
+    if st.button("🚨 Scan Active Option Strikes", type="primary"):
+        fyers = fyersModel.FyersModel(client_id=app_id, token=st.session_state["fyers_token"], is_async=False)
+        with st.spinner("Scanning CE & PE order flow across NIFTY, BANKNIFTY & SENSEX..."):
+            res_df = scan_all_indices(
+                fyers,
+                {"NIFTY": nifty_exp, "BANKNIFTY": bn_exp, "SENSEX": sensex_exp},
+                strike_width,
+                tf_min,
+                same_day,
+                include_forming,
+                min_surge_mult
+            )
+            st.session_state["scan_results"] = res_df
+
+    if "scan_results" in st.session_state and not st.session_state["scan_results"].empty:
+        df = st.session_state["scan_results"].copy()
+
+        # Filter checkboxes matching Image 1
+        f1, f2, f3 = st.columns(3)
+        cluster_only = f1.checkbox("🎯 Cluster Signals Only (3+ Strikes)", value=True)
+        best_only = f2.checkbox("⭐ Best Strikes Only (1 Top Pick/Cluster)", value=False)
+        crossed_only = f3.checkbox("⚔️ CE/PE Crossed or Converging Only", value=False)
+
+        if cluster_only:
+            counts = df.groupby(["Index", "Signal Time"])["TradingView Symbol"].transform("count")
+            df = df[counts >= 3]
+
+        if best_only and not df.empty:
+            df = df.sort_values("surge_num", ascending=False).groupby(["Index", "Signal Time"], as_index=False).first()
+
+        if crossed_only and not df.empty:
+            df = df[df["is_crossed_or_conv"]]
+
+        # Index Tabs with live counts
+        all_cnt = len(df)
+        nifty_cnt = len(df[df["Index"] == "NIFTY"])
+        bn_cnt = len(df[df["Index"] == "BANKNIFTY"])
+        sensex_cnt = len(df[df["Index"] == "SENSEX"])
+
+        tabs = st.tabs([
+            f"All ({all_cnt})",
+            f"NIFTY ({nifty_cnt})",
+            f"BANKNIFTY ({bn_cnt})",
+            f"SENSEX ({sensex_cnt})"
+        ])
+
+        tab_filters = [None, "NIFTY", "BANKNIFTY", "SENSEX"]
+        display_cols = [
+            "CE/PE Cross", "Signal Time", "Index", "TradingView Symbol", "Setup Grade",
+            "Entry (Close)", "SL", "Target 1 (1:1.2)", "Target 2 (1:2)", "Day High After",
+            "Outcome", "Net Pts", "1-Lot P&L (₹)", "Trigger Vol", "Est. Bar Delta", "Surge"
+        ]
+
+        for tab, idx_filter in zip(tabs, tab_filters):
+            with tab:
+                sub = df if idx_filter is None else df[df["Index"] == idx_filter]
+                label = "All Indices" if idx_filter is None else f"{idx_filter} Only"
+
+                st.subheader(f"🔥 Live Net Points & 1-Lot P&L Summary — {label}")
+
+                closed_sub = sub[sub["is_closed"]]
+                open_cnt = len(sub) - len(closed_sub)
+                wins = closed_sub[closed_sub["Net Pts"] > 0]
+                losses = closed_sub[closed_sub["Net Pts"] <= 0]
+
+                w_cnt, l_cnt = len(wins), len(losses)
+                win_rate = (w_cnt / len(closed_sub) * 100) if len(closed_sub) > 0 else 0.0
+                t2_cnt = len(closed_sub[closed_sub["Outcome"] == "Hit T2 (1:2)"])
+                t1_cnt = len(closed_sub[closed_sub["Outcome"] == "Hit T1 + Trail BE"])
+
+                gross_won = wins["Net Pts"].sum()
+                gross_lost = abs(losses["Net Pts"].sum())
+                net_pts_total = closed_sub["Net Pts"].sum()
+                net_pnl_inr = closed_sub["1-Lot P&L (₹)"].sum()
+
+                m1, m2, m3, m4, m5 = st.columns(5)
+                m1.metric("Closed Trades (W / L)", f"{len(closed_sub)} ({w_cnt}W / {l_cnt}L)", f"{open_cnt} Open", delta_color="off")
+                m2.metric("Win Rate (%)", f"{win_rate:.1f}%", f"T2: {t2_cnt} | T1: {t1_cnt}")
+                m3.metric("Gross Points Won", f"+{gross_won:.2f} pts")
+                m4.metric("Gross Points Lost", f"{gross_lost:.2f} pts")
+                m5.metric("Est. 1-Lot Net P&L", f"₹{net_pnl_inr:,}", f"{net_pts_total:+.2f} pts")
+
+                if not sub.empty:
+                    sub_sorted = sub.sort_values(["dt_raw", "surge_num"], ascending=[True, False])
+                    st.dataframe(sub_sorted[display_cols], use_container_width=True, hide_index=True)
+                else:
+                    st.info("No signals match the active filter checkboxes for this index.")
+    elif "scan_results" in st.session_state:
+        st.warning("No surge + trap signals found for the selected expiry codes. Verify the expiry strings at the top.")
