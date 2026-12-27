@@ -587,11 +587,18 @@ with tab2:
 
     shortlist_data = st.session_state.get("premarket_shortlist", [])
     if shortlist_data:
+        raw_shortlist_df = pd.DataFrame(shortlist_data)
+        if "Max Spot Range %" not in raw_shortlist_df.columns:
+            st.session_state.pop("premarket_shortlist", None)
+            st.info("Session cache cleared after update. Click **📋 Build Pre-Market EOD Shortlist** to generate the ranked list.")
+            st.stop()
+
         full_shortlist_df = (
-            pd.DataFrame(shortlist_data)
+            raw_shortlist_df
             .sort_values("Max Spot Range %", ascending=False)
             .reset_index(drop=True)
         )
+        
         shortlist_df = full_shortlist_df.head(int(top_n_shortlist)).reset_index(drop=True)
 
         st.success(
