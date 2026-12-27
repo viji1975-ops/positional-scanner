@@ -11,7 +11,7 @@ from fyers_apiv3 import fyersModel
 # ==========================================
 st.set_page_config(page_title="Fyers Delta Surge & Trap Scanner", layout="wide")
 
-SCHEMA_VERSION = "v5_regime_toggles"
+SCHEMA_VERSION = "v7_prime_expired_fix"
 if st.session_state.get("schema_version") != SCHEMA_VERSION:
     st.session_state.pop("delta_surge_results", None)
     st.session_state["schema_version"] = SCHEMA_VERSION
@@ -169,6 +169,8 @@ def get_fyers_client():
         return None
     return fyersModel.FyersModel(client_id=app_id, token=token, is_async=False, log_path="")
 
+import re
+
 def get_verified_expired_options(fyers, spot_symbol: str, expiry_yyyy_mm_dd: str) -> dict:
     """Fetches canonical expired option symbols from FYERS Prime keyed by (strike, opt_type)."""
     try:
@@ -180,15 +182,17 @@ def get_verified_expired_options(fyers, spot_symbol: str, expiry_yyyy_mm_dd: str
             opts = resp.get("data", {}).get("contracts", {}).get("options", [])
             mapping = {}
             for sym in opts:
-                opt_type = sym[-2:]
-                digits = "".join(ch for ch in sym[:-2] if ch.isdigit())
-                # Last 5 digits are the strike for NIFTY/BANKNIFTY/SENSEX
-                strike = int(digits[-5:])
-                mapping[(strike, opt_type)] = sym
+                # Match trailing 5 or 6 digits before CE/PE (e.g., 25800CE, 62900PE, 82500CE)
+                m = re.search(r"(\d{5,6})(CE|PE)$", sym)
+                if m:
+                    mapping[(int(m.group(1)), m.group(2))] = sym
             return mapping
-    except Exception:
-        pass
+        else:
+            st.warning(f"Expired contracts lookup ({spot_symbol} @ {expiry_yyyy_mm_dd}): {resp.get('message', resp)}")
+    except Exception as e:
+        st.warning(f"Expired contracts exception ({spot_symbol}): {e}")
     return {}
+
 
 def fetch_5m_candles(fyers, symbol: str, target_date: date = None, is_index_spot: bool = False) -> pd.DataFrame:
     today_dt = datetime.now().date()
