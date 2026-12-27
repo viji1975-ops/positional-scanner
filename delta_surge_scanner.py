@@ -657,15 +657,16 @@ if "delta_surge_results" in st.session_state:
             f"SENSEX ({n_sx})"
         ])
 
-         with tab_all:
-             render_filter_matrix(df_all, "All Indices Combined")
-             render_summary_and_table(df_filtered, "All Active Index Filters")
-         with tab_nifty:
-             render_filter_matrix(df_all[df_all["Index"] == "NIFTY"], "NIFTY Only")
-             render_summary_and_table(df_filtered[df_filtered["Index"] == "NIFTY"], "NIFTY Only")
-         with tab_bn:
-             render_filter_matrix(df_all[df_all["Index"] == "BANKNIFTY"], "BANKNIFTY Only")
-             render_summary_and_table(df_filtered[df_filtered["Index"] == "BANKNIFTY"], "BANKNIFTY Only")
-         with tab_sx:
-             render_filter_matrix(df_all[df_all["Index"] == "SENSEX"], "SENSEX Only")
-             render_summary_and_table(df_filtered[df_filtered["Index"] == "SENSEX"], "SENSEX Only")
+        with tab_all:
+            render_filter_matrix(df_all, "All Indices Combined")
+            render_summary_and_table(df_filtered, "All Active Index Filters")
+        with tab_nifty:
+            render_filter_matrix(df_all[df_all["Index"] == "NIFTY"], "NIFTY Only")
+            render_summary_and_table(df_filtered[df_filtered["Index"] == "NIFTY"], "NIFTY Only")
+        with tab_bn:
+            render_filter_matrix(df_all[df_all["Index"] == "BANKNIFTY"], "BANKNIFTY Only")
+            render_summary_and_table(df_filtered[df_filtered["Index"] == "BANKNIFTY"], "BANKNIFTY Only")
+        with tab_sx:
+            render_filter_matrix(df_all[df_all["Index"] == "SENSEX"], "SENSEX Only")
+            render_summary_and_table(df_filtered[df_filtered["Index"] == "SENSEX"], "SENSEX Only")
+
