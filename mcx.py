@@ -504,7 +504,7 @@ def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
     )
     return combined
 
-MCX_TARGET_SYMBOLS = ["CRUDEOIL", "CRUDEOILM", "NATURALGAS", "GOLDM", "SILVERM"]
+MCX_TARGET_SYMBOLS = ["CRUDEOIL", "CRUDEOILM", "NATURALGAS", "GOLD", "GOLDM", "SILVER", "SILVERM"]
 
 def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
     """
