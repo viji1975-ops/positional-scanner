@@ -215,6 +215,15 @@ def fetch_spot_5m_and_pdh(fyers, spot_symbol: str, target_date: date):
         last_d = df_s["date"].max()
         day_df = df_s[df_s["date"] == last_d].reset_index(drop=True)
 
+    actual_d = day_df.iloc[-1]["date"] if not day_df.empty else target_date
+    prior_days = df_s[df_s["date"] < actual_d]
+    pdh, pdl = None, None
+    if not prior_days.empty:
+        prev_d = prior_days["date"].max()
+        prev_df = prior_days[prior_days["date"] == prev_d]
+        pdh = float(prev_df["high"].max())
+        pdl = float(prev_df["low"].min())
+
     return day_df, pdh, pdl
 
 def fetch_5m_candles(fyers, symbol: str, ref_date: date, use_expired_api: bool = False) -> pd.DataFrame:
@@ -276,10 +285,15 @@ def fetch_5m_candles(fyers, symbol: str, ref_date: date, use_expired_api: bool =
 # ==========================================
 # EARLY MORNING REGIME DETECTOR (09:15 - 09:45 AM)
 # ==========================================
+# ==========================================
+# EARLY MORNING REGIME DETECTOR (09:15 - 09:45 AM)
+# ==========================================
 def analyze_morning_regime(index_name, spot_df, pdh, pdl, atm_ce_df, atm_pe_df, idx_signals, target_date):
     if spot_df.empty or atm_ce_df.empty or atm_pe_df.empty:
         return {
             "index": index_name,
+            "candle_date": target_date,
+            "orb_dir": "NONE",
             "status": "NO DATA",
             "css": "regime-chop",
             "orb_text": "Insufficient morning candles",
@@ -288,14 +302,17 @@ def analyze_morning_regime(index_name, spot_df, pdh, pdl, atm_ce_df, atm_pe_df, 
             "guidance": "Wait for 09:20–09:45 AM candles to form."
         }
 
-    ce_day = atm_ce_df[atm_ce_df["date"] == target_date].reset_index(drop=True)
-    pe_day = atm_pe_df[atm_pe_df["date"] == target_date].reset_index(drop=True)
+    actual_candle_date = spot_df.iloc[-1]["date"]
+
+    ce_day = atm_ce_df[atm_ce_df["date"] == actual_candle_date].reset_index(drop=True)
+    pe_day = atm_pe_df[atm_pe_df["date"] == actual_candle_date].reset_index(drop=True)
     if ce_day.empty or pe_day.empty:
-        last_d = max(set(atm_ce_df["date"]).intersection(set(atm_pe_df["date"])))
+        common = set(atm_ce_df["date"]).intersection(set(atm_pe_df["date"]))
+        last_d = max(common) if common else actual_candle_date
         ce_day = atm_ce_df[atm_ce_df["date"] == last_d].reset_index(drop=True)
         pe_day = atm_pe_df[atm_pe_df["date"] == last_d].reset_index(drop=True)
 
-    # Focus on morning window up to 09:45 AM (first 6 bars: 09:15, 09:20, 09:25, 09:30, 09:35, 09:40)
+    # Focus on morning window up to 09:45 AM
     morn_spot = spot_df[spot_df["datetime"].dt.time <= dt_time(9, 45)].reset_index(drop=True)
     morn_ce = ce_day[ce_day["datetime"].dt.time <= dt_time(9, 45)].reset_index(drop=True)
     morn_pe = pe_day[pe_day["datetime"].dt.time <= dt_time(9, 45)].reset_index(drop=True)
@@ -320,10 +337,13 @@ def analyze_morning_regime(index_name, spot_df, pdh, pdl, atm_ce_df, atm_pe_df, 
     pdl_break = (pdl is not None and curr_spot < pdl)
 
     if orb_break_up:
+        orb_dir = "BULL_PDH" if pdh_break else "BULL"
         orb_text = f"Bullish 15m ORB Break ({curr_spot:.0f} > {orb_high:.0f})" + (" + Above PDH" if pdh_break else "")
     elif orb_break_dn:
+        orb_dir = "BEAR_PDL" if pdl_break else "BEAR"
         orb_text = f"Bearish 15m ORB Break ({curr_spot:.0f} < {orb_low:.0f})" + (" + Below PDL" if pdl_break else "")
     else:
+        orb_dir = "NONE"
         orb_text = f"Inside 15m ORB ({orb_low:.0f} – {orb_high:.0f}) @ {as_of_time}"
 
     # 2. ATM Straddle Expansion / Decay %
@@ -332,7 +352,7 @@ def analyze_morning_regime(index_name, spot_df, pdh, pdl, atm_ce_df, atm_pe_df, 
     straddle_chg_pct = ((curr_straddle - open_straddle) / max(open_straddle, 1.0)) * 100.0
     straddle_text = f"₹{open_straddle:.1f} → ₹{curr_straddle:.1f} ({straddle_chg_pct:+.1f}%)"
 
-    # 3. VWAP Dominance & Early Cluster Check (before 09:50 AM)
+    # 3. VWAP Dominance & Early Cluster Check (before 09:45 AM)
     c_last = morn_ce.iloc[-1]
     p_last = morn_pe.iloc[-1]
     ce_dom = (c_last["close"] > c_last["vwap"]) and (p_last["close"] < p_last["vwap"])
@@ -358,7 +378,7 @@ def analyze_morning_regime(index_name, spot_df, pdh, pdl, atm_ce_df, atm_pe_df, 
         else "0 Early Clusters before 09:45"
     )
 
-    # 4. Regime Scoring
+    # 4. Individual Index Regime Scoring
     if (orb_break_up or orb_break_dn) and (ce_dom or pe_dom) and (straddle_chg_pct >= -3.0 or early_clusters > 0):
         bias = "BULLISH (CE)" if (orb_break_up and ce_dom) else "BEARISH (PE)" if (orb_break_dn and pe_dom) else "DIRECTIONAL"
         status = f"🟢 TREND DAY ALERT — {bias}"
@@ -375,6 +395,8 @@ def analyze_morning_regime(index_name, spot_df, pdh, pdl, atm_ce_df, atm_pe_df, 
 
     return {
         "index": index_name,
+        "candle_date": actual_candle_date,
+        "orb_dir": orb_dir,
         "status": status,
         "css": css,
         "orb_text": orb_text,
@@ -383,21 +405,51 @@ def analyze_morning_regime(index_name, spot_df, pdh, pdl, atm_ce_df, atm_pe_df, 
         "guidance": guidance
     }
 
-def render_morning_regime_banner(regime_list, target_date):
+def render_morning_regime_banner(regime_list, fallback_date):
     if not regime_list:
         return
-    st.markdown(f"### 🌅 09:15–09:45 AM Morning Trend Regime Detector (*{target_date.strftime('%d-%b-%Y')}*)")
+
+    # Use actual candle date (e.g., 24-Dec-2026 on weekends/holidays)
+    display_date = regime_list[0].get("candle_date", fallback_date)
+    st.markdown(f"### 🌅 09:15–09:45 AM Morning Trend Regime Detector (*{display_date.strftime('%d-%b-%Y')}*)")
+
+    # Multi-Index Alignment Bonus Check (all 3 indices breaking 15m ORB + PDH/PDL in same direction)
+    dirs = [r.get("orb_dir", "NONE") for r in regime_list]
+    all_bear_pdl = len(dirs) == 3 and all(d == "BEAR_PDL" for d in dirs)
+    all_bull_pdh = len(dirs) == 3 and all(d == "BULL_PDH" for d in dirs)
+    all_bear_orb = len(dirs) == 3 and all(d in ("BEAR", "BEAR_PDL") for d in dirs)
+    all_bull_orb = len(dirs) == 3 and all(d in ("BULL", "BULL_PDH") for d in dirs)
+
+    if all_bear_pdl:
+        st.success("🔥 **MULTI-INDEX ALIGNMENT BONUS (BEARISH):** All 3 indices (NIFTY, BANKNIFTY & SENSEX) simultaneously broke below 15m ORB + PDL before 09:45 AM — strong cross-market PE trend confirmation!")
+    elif all_bull_pdh:
+        st.success("🔥 **MULTI-INDEX ALIGNMENT BONUS (BULLISH):** All 3 indices (NIFTY, BANKNIFTY & SENSEX) simultaneously broke above 15m ORB + PDH before 09:45 AM — strong cross-market CE trend confirmation!")
+    elif all_bear_orb or all_bull_orb:
+        side = "BEARISH (PE)" if all_bear_orb else "BULLISH (CE)"
+        st.info(f"⚡ **3-INDEX ORB ALIGNMENT ({side}):** All 3 indices broke their 15m Opening Range in the same direction before 09:45 AM.")
+
     cols = st.columns(len(regime_list))
     for col, reg in zip(cols, regime_list):
+        status_label = reg["status"]
+        card_css = reg["css"]
+        guidance_text = reg["guidance"]
+
+        # Upgrade DEVELOPING/WATCH cards when all 3 indices confirm 15m ORB + PDH/PDL alignment
+        if (all_bear_pdl or all_bull_pdh) and "DEVELOPING" in status_label:
+            align_side = "BEARISH (PE)" if all_bear_pdl else "BULLISH (CE)"
+            status_label = f"🟢 TREND ALIGNED — {align_side} (3-Index Bonus)"
+            card_css = "regime-trend"
+            guidance_text = "Upgraded via 3-Index ORB + PDH/PDL Alignment Bonus. Favor Cluster + Best Strike setups."
+
         with col:
             st.markdown(f"""
-            <div class="regime-card {reg['css']}">
+            <div class="regime-card {card_css}">
                 <div style="font-size: 0.85rem; color: #8b949e; font-weight: 600;">{reg['index']}</div>
-                <div style="font-size: 1.05rem; font-weight: 700; margin: 4px 0 8px 0;">{reg['status']}</div>
+                <div style="font-size: 1.05rem; font-weight: 700; margin: 4px 0 8px 0;">{status_label}</div>
                 <div style="font-size: 0.85rem; margin-bottom: 3px;">📐 <b>ORB / Spot:</b> {reg['orb_text']}</div>
                 <div style="font-size: 0.85rem; margin-bottom: 3px;">⚖️ <b>ATM Straddle:</b> {reg['straddle_text']}</div>
                 <div style="font-size: 0.85rem; margin-bottom: 6px;">⚡ <b>Early Surge:</b> {reg['cluster_text']}</div>
-                <div style="font-size: 0.80rem; color: #c9d1d9; border-top: 1px solid #30363d; padding-top: 6px;">💡 {reg['guidance']}</div>
+                <div style="font-size: 0.80rem; color: #c9d1d9; border-top: 1px solid #30363d; padding-top: 6px;">💡 {guidance_text}</div>
             </div>
             """, unsafe_allow_html=True)
 
