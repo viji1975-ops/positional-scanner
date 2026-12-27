@@ -212,7 +212,7 @@ def get_verified_expired_options(fyers, spot_symbol: str, expiry_yyyy_mm_dd: str
 def fetch_5m_candles(fyers, symbol: str, target_date: date = None, is_index_spot: bool = False) -> pd.DataFrame:
     today_dt = datetime.now().date()
     ref_dt = target_date if target_date else today_dt
-    range_to = ref_dt.strftime("%Y-%m-%d")
+    range_to = (ref_dt + timedelta(days=1)).strftime("%Y-%m-%d")
     range_from = (ref_dt - timedelta(days=7)).strftime("%Y-%m-%d")
 
     candles = []
@@ -310,13 +310,17 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
     signals = []
     lot_size = LOT_SIZES[index_name]
 
+    is_expiry_day = params.get("is_expiry_day", False)
+    eff_min_ltp = params["min_ltp"] * (0.35 if is_expiry_day else (0.6 if index_name == "NIFTY" else 1.0))
+    eff_min_opp_ltp = params["min_opp_ltp"] * (0.25 if is_expiry_day else (0.5 if index_name == "NIFTY" else 1.0))
+    
     # Start at index 3 (after 9:30 AM opening noise settles)
     for i in range(3, end_idx):
         c_curr, c_prev, c_prev2 = ce_today.iloc[i], ce_today.iloc[i - 1], ce_today.iloc[i - 2]
         p_curr, p_prev, p_prev2 = pe_today.iloc[i], pe_today.iloc[i - 1], pe_today.iloc[i - 2]
 
         # Skip dead deep-ITM chases where opposite leg has no liquidity left
-        if c_curr["close"] < params["min_opp_ltp"] or p_curr["close"] < params["min_opp_ltp"]:
+        if c_curr["close"] < eff_min_opp_ltp or p_curr["close"] < eff_min_opp_ltp:
             continue
 
         # Time & Regime metadata (for instant UI toggles)
@@ -341,7 +345,7 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
         ce_base_delta = max(abs(c_prev["bar_delta"]), c_curr["avg_vol_5"] * 0.12)
 
         ce_surge = (
-            c_curr["close"] >= params["min_ltp"] and
+            c_curr["close"] >= eff_min_ltp and
             c_curr["close"] > c_prev["high"] and
             c_curr["body_pct"] >= 0.45 and
             c_curr["bar_delta"] > 0 and
@@ -381,6 +385,7 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
         pe_base_delta = max(abs(p_prev["bar_delta"]), p_curr["avg_vol_5"] * 0.12)
 
         pe_surge = (
+            p_curr["close"] >= eff_min_ltp and
             p_curr["close"] >= params["min_ltp"] and
             p_curr["close"] > p_prev["high"] and
             p_curr["body_pct"] >= 0.45 and
@@ -621,6 +626,9 @@ if run_scan:
                 verified_map = get_verified_expired_options(fyers, cfg["spot"], prime_exp_iso)
                 if not verified_map:
                     st.info(f"{idx_name}: Checked expiry {prime_exp_iso} — 0 contracts matched strikes {strikes[0]}–{strikes[-1]}")
+            exp_date_str = auto_exp[idx_name]["date"].split(" ")[0]
+            idx_exp_dt = datetime.strptime(exp_date_str, "%d-%b-%Y").date()
+            strike_params = {**scan_params, "is_expiry_day": (target_scan_date == idx_exp_dt)}
 
             for strike in strikes:
                 ce_sym = verified_map.get((strike, "CE")) or build_option_symbol(idx_name, exp_code, strike, "CE")
@@ -632,7 +640,7 @@ if run_scan:
                 if not ce_df.empty and not pe_df.empty:
                     rows = scan_full_day(
                         ce_df, pe_df, ce_sym, pe_sym,
-                        strike, idx_name, scan_params
+                        strike, idx_name, strike_params
                     )
                     all_signals.extend(rows)
 
