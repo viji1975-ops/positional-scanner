@@ -534,7 +534,7 @@ if "delta_surge_results" in st.session_state:
     if df_all.empty:
         st.warning("No high-probability Delta Surge setups found. Try unchecking 'Cluster Signals Only' or lowering 'Min Opposite Leg LTP (₹)'.")
     else:
-         df_filtered = df_all.copy()
+        df_filtered = df_all.copy()
 
         if morning_only and "is_morning" in df_filtered.columns:
             df_filtered = df_filtered[df_filtered["is_morning"]]
