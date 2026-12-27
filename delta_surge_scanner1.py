@@ -536,9 +536,9 @@ def render_summary_and_table(df_view, title_label):
     closed = df_view[df_view["Outcome"] != "Active / Open"]
     wins = closed[closed["Net Pts"] > 0]
     losses = closed[closed["Net Pts"] < 0]
-    t2_count = len(closed[closed["Outcome"] == "Hit T2 (1:2)"])
-    t1_count = len(closed[closed["Outcome"].str.contains("Hit T1", na=False)])
-
+    t2_cnt = df_view["Outcome"].astype(str).str.contains("Hit T2|9-EMA|EOD", regex=True).sum()
+    t1_cnt = df_view["Outcome"].astype(str).str.contains("Hit T1|50% BE", regex=True).sum()
+    
     win_rate = (len(wins) / len(closed) * 100) if len(closed) > 0 else 0.0
     net_pts_total = df_view["Net Pts"].sum()
     net_pnl_total = df_view["1-Lot P&L (₹)"].sum()
