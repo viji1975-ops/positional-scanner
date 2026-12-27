@@ -194,13 +194,12 @@ def fetch_5m_candles(fyers, symbol: str) -> pd.DataFrame:
     df["ema9"] = df.groupby("date")["close"].transform(lambda s: s.ewm(span=9, adjust=False).mean())
     df["body_pct"] = (df["close"] - df["open"]).abs() / bar_range.fillna(1)
 
-    # Intraday VWAP
-    tp = (df["high"] + df["low"] + df["close"]) / 3
-    df["vwap"] = (
-        df.groupby("date")
-        .apply(lambda g: (tp.loc[g.index] * g["volume"]).cumsum() / g["volume"].cumsum())
-        .reset_index(level=0, drop=True)
-    )
+    # Intraday VWAP (Vectorized - prevents Pandas single-date ValueError)
+    df["tp_vol"] = ((df["high"] + df["low"] + df["close"]) / 3) * df["volume"]
+    cum_tp_vol = df.groupby("date")["tp_vol"].cumsum()
+    cum_vol = df.groupby("date")["volume"].cumsum().replace(0, np.nan)
+    df["vwap"] = (cum_tp_vol / cum_vol).fillna(df["close"])
+    df.drop(columns=["tp_vol"], inplace=True)
 
     # Upper Wick %
     df["upper_wick_pct"] = (df["high"] - df[["open", "close"]].max(axis=1)) / bar_range.fillna(1)
