@@ -11,7 +11,7 @@ from fyers_apiv3 import fyersModel
 # ==========================================
 st.set_page_config(page_title="Fyers Delta Surge & Trap Scanner", layout="wide")
 
-SCHEMA_VERSION = "v5_complete"
+SCHEMA_VERSION = "v6_backtest_vwap_fix"
 if st.session_state.get("schema_version") != SCHEMA_VERSION:
     st.session_state.pop("delta_surge_results", None)
     st.session_state["schema_version"] = SCHEMA_VERSION
@@ -117,6 +117,12 @@ def get_last_weekday_of_month(year: int, month: int, target_weekday: int) -> dat
         d -= timedelta(days=1)
     return d
 
+def format_fyers_expiry(exp_date: date, last_weekday_of_month: date) -> str:
+    yy = str(exp_date.year)[-2:]
+    if exp_date == last_weekday_of_month:
+        return f"{yy}{exp_date.strftime('%b').upper()}"
+    return f"{yy}{FYERS_MONTH_CODES[exp_date.month]}{exp_date.strftime('%d')}"
+
 def get_auto_expiry_details(ref_date: date = None):
     if ref_date is None:
         ref_date = datetime.now().date()
@@ -124,12 +130,12 @@ def get_auto_expiry_details(ref_date: date = None):
     # 1. NIFTY Weekly (Tuesday = 1)
     nifty_exp = get_next_weekday(ref_date, 1)
     nifty_last_tue = get_last_weekday_of_month(nifty_exp.year, nifty_exp.month, 1)
-    yy_n = str(nifty_exp.year)[-2:]
-    nifty_code = f"{yy_n}{nifty_exp.strftime('%b').upper()}" if nifty_exp == nifty_last_tue else f"{yy_n}{FYERS_MONTH_CODES[nifty_exp.month]}{nifty_exp.strftime('%d')}"
+    nifty_code = format_fyers_expiry(nifty_exp, nifty_last_tue)
 
     # 2. SENSEX Weekly (Thursday = 3)
     sensex_exp = get_next_weekday(ref_date, 3)
-    sensex_code = sensex_exp.strftime("%y%m%d")
+    sensex_last_thu = get_last_weekday_of_month(sensex_exp.year, sensex_exp.month, 3)
+    sensex_code = format_fyers_expiry(sensex_exp, sensex_last_thu)
 
     # 3. BANKNIFTY Monthly (Last Tuesday = 1)
     bn_exp = get_last_weekday_of_month(ref_date.year, ref_date.month, 1)
@@ -148,16 +154,13 @@ def get_auto_expiry_details(ref_date: date = None):
 LOT_SIZES = {"NIFTY": 75, "BANKNIFTY": 30, "SENSEX": 20}
 
 INDEX_CONFIG = {
-    "NIFTY": {"spot": "NSE:NIFTY50-INDEX", "prefix": "NSE:NIFTY", "step": 50, "bse_style": False},
-    "BANKNIFTY": {"spot": "NSE:NIFTYBANK-INDEX", "prefix": "NSE:BANKNIFTY", "step": 100, "bse_style": False},
-    "SENSEX": {"spot": "BSE:SENSEX-INDEX", "prefix": "BSE:BSX", "step": 100, "bse_style": True},
+    "NIFTY": {"spot": "NSE:NIFTY50-INDEX", "prefix": "NSE:NIFTY", "step": 50},
+    "BANKNIFTY": {"spot": "NSE:NIFTYBANK-INDEX", "prefix": "NSE:BANKNIFTY", "step": 100},
+    "SENSEX": {"spot": "BSE:SENSEX-INDEX", "prefix": "BSE:SENSEX", "step": 100},
 }
 
 def build_option_symbol(index_name: str, expiry_code: str, strike: int, opt_type: str) -> str:
     cfg = INDEX_CONFIG[index_name]
-    if cfg["bse_style"]:
-        short_type = "C" if opt_type == "CE" else "P"
-        return f"{cfg['prefix']}{expiry_code}{short_type}{strike}"
     return f"{cfg['prefix']}{expiry_code}{strike}{opt_type}"
 
 def get_fyers_client():
@@ -166,18 +169,34 @@ def get_fyers_client():
         return None
     return fyersModel.FyersModel(client_id=app_id, token=token, is_async=False, log_path="")
 
-def fetch_5m_candles(fyers, symbol: str) -> pd.DataFrame:
-    today = datetime.now().strftime("%Y-%m-%d")
-    yesterday = (datetime.now() - timedelta(days=3)).strftime("%Y-%m-%d")
+def fetch_5m_candles(fyers, symbol: str, target_date: date = None, is_backtest: bool = False) -> pd.DataFrame:
+    if is_backtest and target_date is not None:
+        range_from = (target_date - timedelta(days=5)).strftime("%Y-%m-%d")
+        range_to = target_date.strftime("%Y-%m-%d")
+    else:
+        range_to = datetime.now().strftime("%Y-%m-%d")
+        range_from = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
+
     data = {
         "symbol": symbol,
         "resolution": "5",
         "date_format": "1",
-        "range_from": yesterday,
-        "range_to": today,
+        "range_from": range_from,
+        "range_to": range_to,
         "cont_flag": "1"
     }
+
     resp = fyers.history(data=data)
+    if (resp.get("s") != "ok" or not resp.get("candles")) and hasattr(fyers, "fno_historical_data"):
+        fno_data = {
+            "symbol": symbol,
+            "resolution": "5",
+            "date_format": "1",
+            "range_from": range_from,
+            "range_to": range_to,
+        }
+        resp = fyers.fno_historical_data(data=fno_data)
+
     if resp.get("s") != "ok" or not resp.get("candles"):
         return pd.DataFrame()
 
@@ -207,41 +226,55 @@ def fetch_5m_candles(fyers, symbol: str) -> pd.DataFrame:
     df["upper_wick_pct"] = (df["high"] - df[["open", "close"]].max(axis=1)) / bar_range.fillna(1)
     return df
 
+def get_reference_spot_price(fyers, spot_symbol: str, target_date: date, is_backtest: bool):
+    if not is_backtest:
+        quote = fyers.quotes(data={"symbols": spot_symbol})
+        if quote.get("s") == "ok" and quote.get("d"):
+            return quote["d"][0]["v"]["lp"]
+        return None
+
+    spot_df = fetch_5m_candles(fyers, spot_symbol, target_date=target_date, is_backtest=True)
+    if spot_df.empty:
+        return None
+    day_df = spot_df[spot_df["date"] == target_date]
+    if day_df.empty:
+        last_d = spot_df["date"].max()
+        day_df = spot_df[spot_df["date"] == last_d]
+    return float(day_df.iloc[0]["open"]) if not day_df.empty else None
+
 # ==========================================
 # HIGH-PRECISION FULL-DAY SCANNER
 # ==========================================
-def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params, is_expiry_day):
-    today_date = datetime.now().date()
-    ce_today = ce_df[ce_df["date"] == today_date].reset_index(drop=True)
-    pe_today = pe_df[pe_df["date"] == today_date].reset_index(drop=True)
+def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params, is_expiry_day, target_date=None):
+    ref_date = target_date if target_date is not None else datetime.now().date()
+    ce_today = ce_df[ce_df["date"] == ref_date].reset_index(drop=True)
+    pe_today = pe_df[pe_df["date"] == ref_date].reset_index(drop=True)
 
-    if ce_today.empty or pe_today.empty:
-        last_date = ce_df["date"].max()
-        ce_today = ce_df[ce_df["date"] == last_date].reset_index(drop=True)
-        pe_today = pe_df[pe_df["date"] == last_date].reset_index(drop=True)
+    if (ce_today.empty or pe_today.empty) and not params.get("is_backtest", False):
+        common_dates = sorted(set(ce_df["date"]).intersection(set(pe_df["date"])))
+        if common_dates:
+            last_date = common_dates[-1]
+            ce_today = ce_df[ce_df["date"] == last_date].reset_index(drop=True)
+            pe_today = pe_df[pe_df["date"] == last_date].reset_index(drop=True)
 
     n = min(len(ce_today), len(pe_today))
-    end_idx = n if params["include_forming"] else n - 1
+    end_idx = n if (params["include_forming"] or params.get("is_backtest", False)) else n - 1
     if end_idx < 4:
         return []
 
-    # Auto-adjust minimum premiums on Expiry Day (₹70 -> ₹35 for active leg, ₹40 -> ₹25 for opposite leg)
     eff_min_ltp = min(params["min_ltp"], 35.0) if (is_expiry_day and params["auto_expiry_adj"]) else params["min_ltp"]
     eff_min_opp = min(params["min_opp_ltp"], 25.0) if (is_expiry_day and params["auto_expiry_adj"]) else params["min_opp_ltp"]
 
     signals = []
     lot_size = LOT_SIZES[index_name]
 
-    # Start at index 3 (after 9:30 AM opening noise settles)
     for i in range(3, end_idx):
         c_curr, c_prev, c_prev2 = ce_today.iloc[i], ce_today.iloc[i - 1], ce_today.iloc[i - 2]
         p_curr, p_prev, p_prev2 = pe_today.iloc[i], pe_today.iloc[i - 1], pe_today.iloc[i - 2]
 
-        # Skip dead deep-ITM chases where opposite leg has no liquidity left
         if c_curr["close"] < eff_min_opp or p_curr["close"] < eff_min_opp:
             continue
 
-        # CE/PE Crossover or Parity Status
         price_ratio = max(c_curr["close"], p_curr["close"]) / max(min(c_curr["close"], p_curr["close"]), 1.0)
         just_crossed = (c_prev["close"] <= p_prev["close"] and c_curr["close"] > p_curr["close"]) or (p_prev["close"] <= c_prev["close"] and p_curr["close"] > c_curr["close"])
         is_converging_or_crossed = just_crossed or (price_ratio <= 1.35)
@@ -251,9 +284,7 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params, is_e
 
         ce_pe_label = f"{'CROSSED' if just_crossed else 'CONVERGING' if price_ratio <= 1.35 else 'ACTIVE'} ({round(c_curr['close'],1)} vs {round(p_curr['close'],1)})"
 
-        # -------------------------------------------------------
         # 1. CE DELTA SURGE + OPPOSITE PE TRAP / BREAKDOWN
-        # -------------------------------------------------------
         ce_absorption = (c_prev["bar_delta"] <= 0 or c_prev2["bar_delta"] < 0 or c_prev["close"] <= c_prev["vwap"])
         ce_base_delta = max(abs(c_prev["bar_delta"]), c_curr["avg_vol_5"] * 0.12)
 
@@ -284,9 +315,7 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params, is_e
                 )
             )
 
-        # -------------------------------------------------------
         # 2. PE DELTA SURGE + OPPOSITE CE TRAP / BREAKDOWN
-        # -------------------------------------------------------
         pe_absorption = (p_prev["bar_delta"] <= 0 or p_prev2["bar_delta"] < 0 or p_prev["close"] <= p_prev["vwap"])
         pe_base_delta = max(abs(p_prev["bar_delta"]), p_curr["avg_vol_5"] * 0.12)
 
@@ -415,14 +444,50 @@ def render_summary_and_table(df_view, title_label):
 # ==========================================
 st.title("⚡ Institutional Delta Surge & Opposite-Leg Trap Scanner")
 
-auto_exp = get_auto_expiry_details()
+mode_col1, mode_col2 = st.columns([1, 1])
+with mode_col1:
+    session_mode = st.radio(
+        "Session Mode",
+        ["Live / Latest Session", "Historical Backtest Date"],
+        horizontal=True
+    )
+is_backtest = (session_mode == "Historical Backtest Date")
+
+with mode_col2:
+    if is_backtest:
+        default_bt_date = datetime.now().date() - timedelta(days=1)
+        while default_bt_date.weekday() >= 5:
+            default_bt_date -= timedelta(days=1)
+        backtest_date = st.date_input(
+            "Select Backtest Trading Date (FYERS Prime Expired F&O Enabled)",
+            value=default_bt_date,
+            max_value=datetime.now().date()
+        )
+    else:
+        backtest_date = datetime.now().date()
+
+ref_scan_date = backtest_date if is_backtest else datetime.now().date()
+auto_exp = get_auto_expiry_details(ref_scan_date)
+
 e1, e2, e3 = st.columns(3)
 with e1:
-    nifty_code = st.text_input(f"NIFTY Weekly (Tue: {auto_exp['NIFTY']['date']})", value=auto_exp["NIFTY"]["code"])
+    nifty_code = st.text_input(
+        f"NIFTY Weekly (Tue: {auto_exp['NIFTY']['date']})",
+        value=auto_exp["NIFTY"]["code"],
+        key=f"nifty_exp_{ref_scan_date}"
+    )
 with e2:
-    sensex_code = st.text_input(f"SENSEX Weekly (Thu: {auto_exp['SENSEX']['date']})", value=auto_exp["SENSEX"]["code"])
+    sensex_code = st.text_input(
+        f"SENSEX Weekly (Thu: {auto_exp['SENSEX']['date']})",
+        value=auto_exp["SENSEX"]["code"],
+        key=f"sensex_exp_{ref_scan_date}"
+    )
 with e3:
-    bn_code = st.text_input(f"BANKNIFTY Monthly ({auto_exp['BANKNIFTY']['date']})", value=auto_exp["BANKNIFTY"]["code"])
+    bn_code = st.text_input(
+        f"BANKNIFTY Monthly ({auto_exp['BANKNIFTY']['date']})",
+        value=auto_exp["BANKNIFTY"]["code"],
+        key=f"bn_exp_{ref_scan_date}"
+    )
 
 top_c1, top_c2 = st.columns([1, 1])
 with top_c1:
@@ -430,7 +495,8 @@ with top_c1:
 with top_c2:
     include_forming = st.checkbox("Include forming bar", value=False)
 
-run_scan = st.button("🔴 Scan Active Option Strikes", type="primary")
+btn_label = f"⏪ Run Backtest ({backtest_date.strftime('%d-%b-%Y')})" if is_backtest else "🔴 Scan Active Option Strikes"
+run_scan = st.button(btn_label, type="primary")
 
 f1, f2, f3 = st.columns(3)
 with f1:
@@ -466,32 +532,33 @@ if run_scan:
             "only_aplus": only_aplus,
             "include_forming": include_forming,
             "crossed_only": crossed_only,
+            "is_backtest": is_backtest,
         }
 
         for idx_i, idx_name in enumerate(indices_to_scan):
             cfg = INDEX_CONFIG[idx_name]
-            quote = fyers.quotes(data={"symbols": cfg["spot"]})
-            if quote.get("s") != "ok":
-                st.warning(f"Could not fetch spot quote for {idx_name}")
+            spot_ltp = get_reference_spot_price(fyers, cfg["spot"], ref_scan_date, is_backtest)
+            if spot_ltp is None:
+                st.warning(f"Could not fetch spot price for {idx_name} on {ref_scan_date}")
                 continue
 
-            spot_ltp = quote["d"][0]["v"]["lp"]
             atm = round(spot_ltp / cfg["step"]) * cfg["step"]
             strikes = [atm + (s * cfg["step"]) for s in range(-strike_range, strike_range + 1)]
             exp_code = EXPIRY_MAP[idx_name]
-            is_exp_today = auto_exp[idx_name]["is_today"] or (idx_name == "SENSEX" and datetime.now().weekday() == 3)
+            is_exp_today = auto_exp[idx_name]["is_today"] or (idx_name == "SENSEX" and ref_scan_date.weekday() == 3)
 
             for strike in strikes:
                 ce_sym = build_option_symbol(idx_name, exp_code, strike, "CE")
                 pe_sym = build_option_symbol(idx_name, exp_code, strike, "PE")
 
-                ce_df = fetch_5m_candles(fyers, ce_sym)
-                pe_df = fetch_5m_candles(fyers, pe_sym)
+                ce_df = fetch_5m_candles(fyers, ce_sym, target_date=ref_scan_date, is_backtest=is_backtest)
+                pe_df = fetch_5m_candles(fyers, pe_sym, target_date=ref_scan_date, is_backtest=is_backtest)
 
                 if not ce_df.empty and not pe_df.empty:
                     rows = scan_full_day(
                         ce_df, pe_df, ce_sym, pe_sym,
-                        strike, idx_name, scan_params, is_exp_today
+                        strike, idx_name, scan_params, is_exp_today,
+                        target_date=ref_scan_date
                     )
                     all_signals.extend(rows)
 
