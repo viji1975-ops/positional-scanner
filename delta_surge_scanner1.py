@@ -171,6 +171,21 @@ def get_fyers_client():
 
 import re
 
+def get_prime_next_expiry_iso(fyers, spot_symbol: str, target_dt: date) -> str:
+    """Queries FYERS Prime Get Expiry Dates API and returns the nearest valid expiry >= target_dt."""
+    try:
+        # Check method name in fyers_apiv3 (history_expiry_dates)
+        if hasattr(fyers, "history_expiry_dates"):
+            resp = fyers.history_expiry_dates(data={"symbol": spot_symbol})
+            if resp.get("s") == "ok":
+                raw_dates = resp.get("data", {}).get("expiry_dates", []) or resp.get("expiry_dates", [])
+                valid_exps = sorted([d for d in raw_dates if d >= target_dt.strftime("%Y-%m-%d")])
+                if valid_exps:
+                    return valid_exps[0]
+    except Exception:
+        pass
+    return ""
+
 def get_verified_expired_options(fyers, spot_symbol: str, expiry_yyyy_mm_dd: str) -> dict:
     """Fetches canonical expired option symbols from FYERS Prime keyed by (strike, opt_type)."""
     try:
@@ -596,9 +611,16 @@ if run_scan:
             atm = round(spot_ltp / cfg["step"]) * cfg["step"]
             strikes = [atm + (s * cfg["step"]) for s in range(-strike_range, strike_range + 1)]
             exp_code = EXPIRY_MAP[idx_name]
-            exp_date_str = auto_exp[idx_name]["date"].split(" ")[0]  # e.g. '22-Dec-2026'
-            exp_iso = datetime.strptime(exp_date_str, "%d-%b-%Y").strftime("%Y-%m-%d")
-            verified_map = get_verified_expired_options(fyers, cfg["spot"], exp_iso) if scan_mode == "Historical Backtest Date" else {}
+            verified_map = {}
+            if scan_mode == "Historical Backtest Date":
+                # 1. Ask FYERS Prime for the exact valid expiry date on or after target_scan_date
+                prime_exp_iso = get_prime_next_expiry_iso(fyers, cfg["spot"], target_scan_date)
+                if not prime_exp_iso:
+                    exp_date_str = auto_exp[idx_name]["date"].split(" ")[0]
+                    prime_exp_iso = datetime.strptime(exp_date_str, "%d-%b-%Y").strftime("%Y-%m-%d")
+                verified_map = get_verified_expired_options(fyers, cfg["spot"], prime_exp_iso)
+                if not verified_map:
+                    st.info(f"{idx_name}: Checked expiry {prime_exp_iso} — 0 contracts matched strikes {strikes[0]}–{strikes[-1]}")
 
             for strike in strikes:
                 ce_sym = verified_map.get((strike, "CE")) or build_option_symbol(idx_name, exp_code, strike, "CE")
