@@ -77,7 +77,7 @@ def load_unified_masters(stock_rollover_days: int = 3):
     - SENSEX: Weekly Thursday expiry (auto-shifts to next Thursday after 15:30 IST on expiry day)
     - Monthly Indices (BANKNIFTY, FINNIFTY, MIDCPNIFTY) & F&O Stocks: Auto-rollover in final `stock_rollover_days`
     """
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 5.1; Win64; x64)"}
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
     base_cdn = "".join(["https://", "public.", "fyers.in", "/sym_details/"])
     nse_url = base_cdn + "NSE_FO.csv"
     bse_url = base_cdn + "BSE_FO.csv"
@@ -312,8 +312,8 @@ def evaluate_option_buying_setup(
 # ==========================================
 def evaluate_premarket_readiness(fyers, sym: str, min_spot_pct: float, min_opt_pts: float, min_opp_pts: float, min_opt_ltp: float):
     """
-    Checks purely using the latest completed EOD candle (candles[-1]) which symbols
-    already satisfy the EOD range & option premium thresholds for the upcoming session.
+    Checks purely using the latest completed EOD candle which symbols already satisfy
+    EOD range & option premium thresholds, and returns ranking metrics for Top-N sorting.
     """
     time.sleep(0.06)
     is_index = sym in INDEX_SPOT_MAP
@@ -326,7 +326,6 @@ def evaluate_premarket_readiness(fyers, sym: str, min_spot_pct: float, min_opt_p
 
     ist_now = datetime.utcnow() + timedelta(hours=5, minutes=30)
     today_str = ist_now.strftime("%d-%b-%Y")
-    # If market has already opened today, yesterday is prev_day; before 09:15 AM or on holidays, latest EOD is curr_day
     use_curr = (spot_data["curr_date"] != today_str) or (ist_now.hour < 9) or (ist_now.hour == 9 and ist_now.minute < 15)
 
     eod_high  = spot_data["high"] if use_curr else spot_data["pdh"]
@@ -369,11 +368,19 @@ def evaluate_premarket_readiness(fyers, sym: str, min_spot_pct: float, min_opt_p
     if not (bull_ready or bear_ready):
         return None
 
+    qualified_pcts = []
+    if bull_ready:
+        qualified_pcts.append(bull_pct)
+    if bear_ready:
+        qualified_pcts.append(bear_pct)
+    max_spot_range_pct = max(qualified_pcts)
+
     bias = "BOTH (BULL & BEAR)" if (bull_ready and bear_ready) else ("BULLISH WATCH (CE)" if bull_ready else "BEARISH WATCH (PE)")
     return {
         "Symbol": sym,
         "EOD Date": eod_date,
         "Primed Bias": bias,
+        "Max Spot Range %": max_spot_range_pct,
         "ATM Strike": k_val,
         "Spot EOD Close": eod_close,
         "Bull Trigger (> PDH)": eod_high if bull_ready else None,
@@ -538,8 +545,19 @@ with tab1:
 with tab2:
     st.markdown(
         "#### Step 1: Pre-Market EOD Shortlist (Run Before 09:15 AM)\n"
-        "Filters the universe using **latest EOD data** to find symbols that already meet your Spot Range and Option Range thresholds for the next morning's open."
+        "Ranks primed symbols by **highest EOD Spot Range %** and narrows your watchlist to the top candidates for fast morning monitoring."
     )
+
+    pm_col1, pm_col2 = st.columns([1, 2])
+    with pm_col1:
+        top_n_shortlist = st.number_input(
+            "Top N Shortlist Limit",
+            min_value=5,
+            max_value=100,
+            value=20,
+            step=5,
+            help="Keeps only the top N setups ranked by highest EOD Spot Range %."
+        )
 
     if st.button("📋 Build Pre-Market EOD Shortlist"):
         if not app_id or not access_token:
@@ -569,14 +587,23 @@ with tab2:
 
     shortlist_data = st.session_state.get("premarket_shortlist", [])
     if shortlist_data:
-        shortlist_df = pd.DataFrame(shortlist_data)
-        st.success(f"✅ {len(shortlist_df)} Symbol(s) Primed for Morning Breakout/Breakdown Watch")
+        full_shortlist_df = (
+            pd.DataFrame(shortlist_data)
+            .sort_values("Max Spot Range %", ascending=False)
+            .reset_index(drop=True)
+        )
+        shortlist_df = full_shortlist_df.head(int(top_n_shortlist)).reset_index(drop=True)
+
+        st.success(
+            f"✅ Showing Top **{len(shortlist_df)}** of **{len(full_shortlist_df)}** Primed Symbol(s) "
+            f"(Ranked Highest → Lowest by EOD Spot Range %)"
+        )
         st.dataframe(shortlist_df, use_container_width=True)
 
         st.divider()
         st.markdown(
             "#### Step 2: Fast Morning Auto-Refresh Monitor (09:15 AM – 10:30 AM)\n"
-            f"Scans **only the {len(shortlist_df)} shortlisted symbols** in ~3–5 seconds per cycle to catch live breakouts/breakdowns as soon as they trigger."
+            f"Scans **only these Top {len(shortlist_df)} shortlisted symbols** in ~3 seconds per cycle to catch live breakouts/breakdowns as soon as they trigger."
         )
         m_col1, m_col2 = st.columns([1, 2])
         with m_col1:
@@ -599,14 +626,14 @@ with tab2:
                         live_signals.extend(sigs)
 
                 ist_stamp = (datetime.utcnow() + timedelta(hours=5, minutes=30)).strftime("%H:%M:%S IST")
-                st.caption(f"⏱️ Last scanned {len(shortlisted_syms)} primed symbols at **{ist_stamp}** (auto-refreshing every {refresh_sec}s)")
+                st.caption(f"⏱️ Last scanned Top {len(shortlisted_syms)} primed symbols at **{ist_stamp}** (auto-refreshing every {refresh_sec}s)")
 
                 if live_signals:
                     live_df = pd.DataFrame(live_signals).sort_values("Opt Above PDH %", ascending=False).reset_index(drop=True)
                     st.success(f"🚨 LIVE MORNING TRIGGER: {len(live_df)} Active Setup(s)!")
                     st.dataframe(live_df, use_container_width=True)
                 else:
-                    st.info("Monitoring primed shortlist... No symbol has crossed all 3 Spot + CE + PE triggers yet.")
+                    st.info("Monitoring Top-N primed shortlist... No symbol has crossed all 3 Spot + CE + PE triggers yet.")
 
                 time.sleep(refresh_sec)
                 st.rerun()
