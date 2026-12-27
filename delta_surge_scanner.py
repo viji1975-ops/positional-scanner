@@ -2,7 +2,7 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import calendar
-from datetime import datetime, timedelta, date
+from datetime import datetime, timedelta, date, time as dt_time
 from urllib.parse import urlparse, parse_qs
 from fyers_apiv3 import fyersModel
 
@@ -11,9 +11,10 @@ from fyers_apiv3 import fyersModel
 # ==========================================
 st.set_page_config(page_title="Fyers Delta Surge & Trap Scanner", layout="wide")
 
-SCHEMA_VERSION = "v6_prime_backtest"
+SCHEMA_VERSION = "v7_morning_regime_matrix"
 if st.session_state.get("schema_version") != SCHEMA_VERSION:
     st.session_state.pop("delta_surge_results", None)
+    st.session_state.pop("morning_regime_data", None)
     st.session_state["schema_version"] = SCHEMA_VERSION
 
 st.markdown("""
@@ -25,6 +26,16 @@ st.markdown("""
         padding: 12px 16px;
         border-radius: 8px;
     }
+    .regime-card {
+        background-color: #161b22;
+        border: 1px solid #30363d;
+        border-radius: 10px;
+        padding: 14px 16px;
+        margin-bottom: 10px;
+    }
+    .regime-trend { border-left: 5px solid #2ea043; }
+    .regime-watch { border-left: 5px solid #d29922; }
+    .regime-chop  { border-left: 5px solid #f85149; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -173,25 +184,38 @@ def get_fyers_client():
         return None
     return fyersModel.FyersModel(client_id=app_id, token=token, is_async=False, log_path="")
 
-def get_historical_spot_price(fyers, spot_symbol: str, target_date: date):
-    range_from = (target_date - timedelta(days=5)).strftime("%Y-%m-%d")
+def fetch_spot_5m_and_pdh(fyers, spot_symbol: str, target_date: date):
+    range_from = (target_date - timedelta(days=7)).strftime("%Y-%m-%d")
     range_to = target_date.strftime("%Y-%m-%d")
     resp = fyers.history(data={
         "symbol": spot_symbol,
-        "resolution": "1D",
+        "resolution": "5",
         "date_format": "1",
         "range_from": range_from,
         "range_to": range_to,
         "cont_flag": "1"
     })
     if resp.get("s") != "ok" or not resp.get("candles"):
-        return None
-    df_spot = pd.DataFrame(resp["candles"], columns=["timestamp", "open", "high", "low", "close", "volume"])
-    df_spot["date"] = pd.to_datetime(df_spot["timestamp"], unit="s").dt.tz_localize("UTC").dt.tz_convert("Asia/Kolkata").dt.date
-    day_row = df_spot[df_spot["date"] == target_date]
-    if day_row.empty:
-        return float(df_spot.iloc[-1]["close"])
-    return float(day_row.iloc[0]["open"])
+        return pd.DataFrame(), None, None
+
+    df_s = pd.DataFrame(resp["candles"], columns=["timestamp", "open", "high", "low", "close", "volume"])
+    df_s["datetime"] = pd.to_datetime(df_s["timestamp"], unit="s").dt.tz_localize("UTC").dt.tz_convert("Asia/Kolkata")
+    df_s["date"] = df_s["datetime"].dt.date
+
+    prior_days = df_s[df_s["date"] < target_date]
+    pdh, pdl = None, None
+    if not prior_days.empty:
+        prev_d = prior_days["date"].max()
+        prev_df = prior_days[prior_days["date"] == prev_d]
+        pdh = float(prev_df["high"].max())
+        pdl = float(prev_df["low"].min())
+
+    day_df = df_s[df_s["date"] == target_date].reset_index(drop=True)
+    if day_df.empty and not df_s.empty:
+        last_d = df_s["date"].max()
+        day_df = df_s[df_s["date"] == last_d].reset_index(drop=True)
+
+    return day_df, pdh, pdl
 
 def fetch_5m_candles(fyers, symbol: str, ref_date: date, use_expired_api: bool = False) -> pd.DataFrame:
     range_to = ref_date.strftime("%Y-%m-%d")
@@ -248,6 +272,134 @@ def fetch_5m_candles(fyers, symbol: str, ref_date: date, use_expired_api: bool =
     # Upper Wick %
     df["upper_wick_pct"] = (df["high"] - df[["open", "close"]].max(axis=1)) / bar_range.fillna(1)
     return df
+
+# ==========================================
+# EARLY MORNING REGIME DETECTOR (09:15 - 09:45 AM)
+# ==========================================
+def analyze_morning_regime(index_name, spot_df, pdh, pdl, atm_ce_df, atm_pe_df, idx_signals, target_date):
+    if spot_df.empty or atm_ce_df.empty or atm_pe_df.empty:
+        return {
+            "index": index_name,
+            "status": "NO DATA",
+            "css": "regime-chop",
+            "orb_text": "Insufficient morning candles",
+            "straddle_text": "N/A",
+            "cluster_text": "N/A",
+            "guidance": "Wait for 09:20–09:45 AM candles to form."
+        }
+
+    ce_day = atm_ce_df[atm_ce_df["date"] == target_date].reset_index(drop=True)
+    pe_day = atm_pe_df[atm_pe_df["date"] == target_date].reset_index(drop=True)
+    if ce_day.empty or pe_day.empty:
+        last_d = max(set(atm_ce_df["date"]).intersection(set(atm_pe_df["date"])))
+        ce_day = atm_ce_df[atm_ce_df["date"] == last_d].reset_index(drop=True)
+        pe_day = atm_pe_df[atm_pe_df["date"] == last_d].reset_index(drop=True)
+
+    # Focus on morning window up to 09:45 AM (first 6 bars: 09:15, 09:20, 09:25, 09:30, 09:35, 09:40)
+    morn_spot = spot_df[spot_df["datetime"].dt.time <= dt_time(9, 45)].reset_index(drop=True)
+    morn_ce = ce_day[ce_day["datetime"].dt.time <= dt_time(9, 45)].reset_index(drop=True)
+    morn_pe = pe_day[pe_day["datetime"].dt.time <= dt_time(9, 45)].reset_index(drop=True)
+
+    if morn_spot.empty:
+        morn_spot = spot_df.iloc[:6]
+    if morn_ce.empty:
+        morn_ce = ce_day.iloc[:6]
+    if morn_pe.empty:
+        morn_pe = pe_day.iloc[:6]
+
+    # 1. Opening Range Breakout (15m ORB = first 3 bars: 09:15-09:30)
+    orb_bars = morn_spot.iloc[:min(3, len(morn_spot))]
+    orb_high = float(orb_bars["high"].max())
+    orb_low = float(orb_bars["low"].min())
+    curr_spot = float(morn_spot.iloc[-1]["close"])
+    as_of_time = morn_spot.iloc[-1]["datetime"].strftime("%H:%M")
+
+    orb_break_up = curr_spot > orb_high
+    orb_break_dn = curr_spot < orb_low
+    pdh_break = (pdh is not None and curr_spot > pdh)
+    pdl_break = (pdl is not None and curr_spot < pdl)
+
+    if orb_break_up:
+        orb_text = f"Bullish 15m ORB Break ({curr_spot:.0f} > {orb_high:.0f})" + (" + Above PDH" if pdh_break else "")
+    elif orb_break_dn:
+        orb_text = f"Bearish 15m ORB Break ({curr_spot:.0f} < {orb_low:.0f})" + (" + Below PDL" if pdl_break else "")
+    else:
+        orb_text = f"Inside 15m ORB ({orb_low:.0f} – {orb_high:.0f}) @ {as_of_time}"
+
+    # 2. ATM Straddle Expansion / Decay %
+    open_straddle = float(morn_ce.iloc[0]["open"] + morn_pe.iloc[0]["open"])
+    curr_straddle = float(morn_ce.iloc[-1]["close"] + morn_pe.iloc[-1]["close"])
+    straddle_chg_pct = ((curr_straddle - open_straddle) / max(open_straddle, 1.0)) * 100.0
+    straddle_text = f"₹{open_straddle:.1f} → ₹{curr_straddle:.1f} ({straddle_chg_pct:+.1f}%)"
+
+    # 3. VWAP Dominance & Early Cluster Check (before 09:50 AM)
+    c_last = morn_ce.iloc[-1]
+    p_last = morn_pe.iloc[-1]
+    ce_dom = (c_last["close"] > c_last["vwap"]) and (p_last["close"] < p_last["vwap"])
+    pe_dom = (p_last["close"] > p_last["vwap"]) and (c_last["close"] < c_last["vwap"])
+    both_below_vwap = (c_last["close"] < c_last["vwap"]) and (p_last["close"] < p_last["vwap"])
+
+    early_clusters = 0
+    early_dir = ""
+    if idx_signals:
+        df_idx_sig = pd.DataFrame(idx_signals)
+        df_idx_sig["sig_t"] = pd.to_datetime(df_idx_sig["Signal Time"], format="%d-%b %H:%M").dt.time
+        early_df = df_idx_sig[df_idx_sig["sig_t"] <= dt_time(9, 45)]
+        if not early_df.empty:
+            grp = early_df.groupby(["Signal Time", "Leg"])["Strike"].nunique()
+            clusters = grp[grp >= 3]
+            early_clusters = len(clusters)
+            if early_clusters > 0:
+                early_dir = clusters.index[0][1]
+
+    cluster_text = (
+        f"🔥 {early_clusters} Early Cluster(s) ({early_dir}) by 09:45"
+        if early_clusters > 0
+        else "0 Early Clusters before 09:45"
+    )
+
+    # 4. Regime Scoring
+    if (orb_break_up or orb_break_dn) and (ce_dom or pe_dom) and (straddle_chg_pct >= -3.0 or early_clusters > 0):
+        bias = "BULLISH (CE)" if (orb_break_up and ce_dom) else "BEARISH (PE)" if (orb_break_dn and pe_dom) else "DIRECTIONAL"
+        status = f"🟢 TREND DAY ALERT — {bias}"
+        css = "regime-trend"
+        guidance = "High-conviction directional open. Ride Cluster + Best Strike setups with T1->T2 trail."
+    elif both_below_vwap and straddle_chg_pct < -6.0 and early_clusters == 0:
+        status = "🔴 CHOPPY / THETA DECAY"
+        css = "regime-chop"
+        guidance = "Writers crushing both legs below VWAP. Avoid loose entries; require All 3 Filters."
+    else:
+        status = "🟡 DEVELOPING / WATCH"
+        css = "regime-watch"
+        guidance = "Awaiting decisive 15m/30m ORB + opposite-leg VWAP breakdown before sizing up."
+
+    return {
+        "index": index_name,
+        "status": status,
+        "css": css,
+        "orb_text": orb_text,
+        "straddle_text": straddle_text,
+        "cluster_text": cluster_text,
+        "guidance": guidance
+    }
+
+def render_morning_regime_banner(regime_list, target_date):
+    if not regime_list:
+        return
+    st.markdown(f"### 🌅 09:15–09:45 AM Morning Trend Regime Detector (*{target_date.strftime('%d-%b-%Y')}*)")
+    cols = st.columns(len(regime_list))
+    for col, reg in zip(cols, regime_list):
+        with col:
+            st.markdown(f"""
+            <div class="regime-card {reg['css']}">
+                <div style="font-size: 0.85rem; color: #8b949e; font-weight: 600;">{reg['index']}</div>
+                <div style="font-size: 1.05rem; font-weight: 700; margin: 4px 0 8px 0;">{reg['status']}</div>
+                <div style="font-size: 0.85rem; margin-bottom: 3px;">📐 <b>ORB / Spot:</b> {reg['orb_text']}</div>
+                <div style="font-size: 0.85rem; margin-bottom: 3px;">⚖️ <b>ATM Straddle:</b> {reg['straddle_text']}</div>
+                <div style="font-size: 0.85rem; margin-bottom: 6px;">⚡ <b>Early Surge:</b> {reg['cluster_text']}</div>
+                <div style="font-size: 0.80rem; color: #c9d1d9; border-top: 1px solid #30363d; padding-top: 6px;">💡 {reg['guidance']}</div>
+            </div>
+            """, unsafe_allow_html=True)
 
 # ==========================================
 # HIGH-PRECISION FULL-DAY SCANNER
@@ -415,37 +567,9 @@ def build_trade_row(df_day, idx, symbol, strike, leg, index_name, lot_size, grad
         "Surge": f"{round(curr_bar['bar_delta'] / max(abs(prev_bar['bar_delta']), 1), 1)}x"
     }
 
-def render_summary_and_table(df_view, title_label):
-    st.markdown(f"### 🔥 Net Points & 1-Lot P&L Summary — *{title_label}*")
-    if df_view.empty:
-        st.info("No trades match the active filters for this index.")
-        return
-
-    closed = df_view[df_view["Outcome"] != "Active / Open"]
-    wins = closed[closed["Net Pts"] > 0]
-    losses = closed[closed["Net Pts"] < 0]
-    t2_count = len(closed[closed["Outcome"] == "Hit T2 (1:2)"])
-    t1_count = len(closed[closed["Outcome"].str.contains("Hit T1", na=False)])
-
-    win_rate = (len(wins) / len(closed) * 100) if len(closed) > 0 else 0.0
-    net_pts_total = df_view["Net Pts"].sum()
-    net_pnl_total = df_view["1-Lot P&L (₹)"].sum()
-
-    m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("Closed Trades (W / L)", f"{len(closed)} ({len(wins)}W / {len(losses)}L)", f"{len(df_view) - len(closed)} Open")
-    m2.metric("Win Rate (%)", f"{win_rate:.1f}%", f"T2: {t2_count} | T1: {t1_count}")
-    m3.metric("Gross Points Won", f"+{wins['Net Pts'].sum():.2f} pts")
-    m4.metric("Gross Points Lost", f"{losses['Net Pts'].sum():.2f} pts")
-    m5.metric("Est. 1-Lot Net P&L", f"₹{net_pnl_total:,}", f"{net_pts_total:+.2f} pts")
-
-    preferred_cols = [
-        "CE/PE Cross", "Signal Time", "Index", "TradingView Symbol", "Setup Grade",
-        "Entry (Close)", "SL", "Target 1 (1:1.2)", "Target 2 (1:2)",
-        "Day High After", "Outcome", "Net Pts", "1-Lot P&L (₹)", "Trigger Vol", "Est. Bar Delta", "Surge"
-    ]
-    display_cols = [c for c in preferred_cols if c in df_view.columns]
-    st.dataframe(df_view[display_cols], use_container_width=True, hide_index=True)
-
+# ==========================================
+# 8-COMBINATION MATRIX & SUMMARY RENDERERS
+# ==========================================
 def apply_filter_combo(df_raw: pd.DataFrame, use_cluster: bool, use_best: bool, use_crossed: bool) -> pd.DataFrame:
     if df_raw.empty:
         return df_raw
@@ -464,7 +588,6 @@ def apply_filter_combo(df_raw: pd.DataFrame, use_cluster: bool, use_best: bool, 
             .drop_duplicates(subset=["Signal Time", "Index", "Leg"], keep="first")
         )
     return df_sub
-
 
 def render_filter_matrix(df_raw: pd.DataFrame, index_label: str):
     combos = [
@@ -504,6 +627,37 @@ def render_filter_matrix(df_raw: pd.DataFrame, index_label: str):
 
     st.markdown(f"#### 📊 8-Combination Filter Comparison Matrix — *{index_label}*")
     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+def render_summary_and_table(df_view, title_label):
+    st.markdown(f"### 🔥 Net Points & 1-Lot P&L Summary — *{title_label}*")
+    if df_view.empty:
+        st.info("No trades match the active filters for this index.")
+        return
+
+    closed = df_view[df_view["Outcome"] != "Active / Open"]
+    wins = closed[closed["Net Pts"] > 0]
+    losses = closed[closed["Net Pts"] < 0]
+    t2_count = len(closed[closed["Outcome"] == "Hit T2 (1:2)"])
+    t1_count = len(closed[closed["Outcome"].str.contains("Hit T1", na=False)])
+
+    win_rate = (len(wins) / len(closed) * 100) if len(closed) > 0 else 0.0
+    net_pts_total = df_view["Net Pts"].sum()
+    net_pnl_total = df_view["1-Lot P&L (₹)"].sum()
+
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Closed Trades (W / L)", f"{len(closed)} ({len(wins)}W / {len(losses)}L)", f"{len(df_view) - len(closed)} Open")
+    m2.metric("Win Rate (%)", f"{win_rate:.1f}%", f"T2: {t2_count} | T1: {t1_count}")
+    m3.metric("Gross Points Won", f"+{wins['Net Pts'].sum():.2f} pts")
+    m4.metric("Gross Points Lost", f"{losses['Net Pts'].sum():.2f} pts")
+    m5.metric("Est. 1-Lot Net P&L", f"₹{net_pnl_total:,}", f"{net_pts_total:+.2f} pts")
+
+    preferred_cols = [
+        "CE/PE Cross", "Signal Time", "Index", "TradingView Symbol", "Setup Grade",
+        "Entry (Close)", "SL", "Target 1 (1:1.2)", "Target 2 (1:2)",
+        "Day High After", "Outcome", "Net Pts", "1-Lot P&L (₹)", "Trigger Vol", "Est. Bar Delta", "Surge"
+    ]
+    display_cols = [c for c in preferred_cols if c in df_view.columns]
+    st.dataframe(df_view[display_cols], use_container_width=True, hide_index=True)
 
 # ==========================================
 # MAIN DASHBOARD UI
@@ -565,6 +719,7 @@ if run_scan:
         st.error("Please generate or paste your Active Access Token in the sidebar first.")
     else:
         all_signals = []
+        regime_results = []
         indices_to_scan = ["NIFTY", "BANKNIFTY", "SENSEX"]
         progress = st.progress(0)
         is_backtest = "Backtest" in scan_mode
@@ -585,12 +740,13 @@ if run_scan:
 
         for idx_i, idx_name in enumerate(indices_to_scan):
             cfg = INDEX_CONFIG[idx_name]
+            spot_5m_df, pdh, pdl = fetch_spot_5m_and_pdh(fyers, cfg["spot"], target_scan_date)
 
             if is_backtest:
-                spot_ltp = get_historical_spot_price(fyers, cfg["spot"], target_scan_date)
-                if spot_ltp is None:
+                if spot_5m_df.empty:
                     st.warning(f"No spot history found for {idx_name} on {target_scan_date} (may be a weekend/holiday).")
                     continue
+                spot_ltp = float(spot_5m_df.iloc[0]["open"])
             else:
                 quote = fyers.quotes(data={"symbols": cfg["spot"]})
                 if quote.get("s") != "ok":
@@ -603,9 +759,11 @@ if run_scan:
             exp_code = EXPIRY_MAP[idx_name]
             contract_exp_date = auto_exp[idx_name]["exp_date"]
             is_exp_day = (contract_exp_date == target_scan_date)
-
-            # Automatically use Expired F&O endpoint if contract expiry date is in the past
             contract_is_expired = contract_exp_date < today_real
+
+            atm_ce_df = pd.DataFrame()
+            atm_pe_df = pd.DataFrame()
+            idx_signals = []
 
             for strike in strikes:
                 ce_sym = build_option_symbol(idx_name, exp_code, strike, "CE")
@@ -614,16 +772,32 @@ if run_scan:
                 ce_df = fetch_5m_candles(fyers, ce_sym, target_scan_date, use_expired_api=contract_is_expired)
                 pe_df = fetch_5m_candles(fyers, pe_sym, target_scan_date, use_expired_api=contract_is_expired)
 
+                if strike == atm:
+                    atm_ce_df = ce_df
+                    atm_pe_df = pe_df
+
                 if not ce_df.empty and not pe_df.empty:
                     rows = scan_full_day(
                         ce_df, pe_df, ce_sym, pe_sym,
                         strike, idx_name, scan_params, is_exp_day, target_scan_date
                     )
-                    all_signals.extend(rows)
+                    idx_signals.extend(rows)
 
+            all_signals.extend(idx_signals)
+            regime_results.append(
+                analyze_morning_regime(idx_name, spot_5m_df, pdh, pdl, atm_ce_df, atm_pe_df, idx_signals, target_scan_date)
+            )
             progress.progress((idx_i + 1) / len(indices_to_scan))
 
         st.session_state["delta_surge_results"] = pd.DataFrame(all_signals)
+        st.session_state["morning_regime_data"] = regime_results
+        st.session_state["last_scanned_date"] = target_scan_date
+
+if "morning_regime_data" in st.session_state:
+    render_morning_regime_banner(
+        st.session_state["morning_regime_data"],
+        st.session_state.get("last_scanned_date", target_scan_date)
+    )
 
 if "delta_surge_results" in st.session_state:
     df_all = st.session_state["delta_surge_results"]
@@ -631,18 +805,7 @@ if "delta_surge_results" in st.session_state:
     if df_all.empty:
         st.warning("No high-liquidity Delta Surge setups found for this date/filter combination.")
     else:
-        df_filtered = df_all.copy()
-
-        if cluster_only:
-            cluster_counts = df_filtered.groupby(["Signal Time", "Index", "Leg"])["Strike"].transform("nunique")
-            df_filtered = df_filtered[cluster_counts >= 3]
-
-        if best_strike_only and not df_filtered.empty:
-            df_filtered = (
-                df_filtered.sort_values(by=["Est. Bar Delta"], ascending=False)
-                .drop_duplicates(subset=["Signal Time", "Index", "Leg"], keep="first")
-            )
-
+        df_filtered = apply_filter_combo(df_all, cluster_only, best_strike_only, crossed_only)
         df_filtered = df_filtered.sort_values(by=["Signal Time", "Index"], ascending=[False, True])
 
         n_all = len(df_filtered)
@@ -669,4 +832,3 @@ if "delta_surge_results" in st.session_state:
         with tab_sx:
             render_filter_matrix(df_all[df_all["Index"] == "SENSEX"], "SENSEX Only")
             render_summary_and_table(df_filtered[df_filtered["Index"] == "SENSEX"], "SENSEX Only")
-
