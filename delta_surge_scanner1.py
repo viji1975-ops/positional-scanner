@@ -154,16 +154,13 @@ def get_auto_expiry_details(ref_date: date = None):
 LOT_SIZES = {"NIFTY": 75, "BANKNIFTY": 30, "SENSEX": 20}
 
 INDEX_CONFIG = {
-    "NIFTY": {"spot": "NSE:NIFTY50-INDEX", "prefix": "NSE:NIFTY", "step": 50, "bse_style": False},
-    "BANKNIFTY": {"spot": "NSE:NIFTYBANK-INDEX", "prefix": "NSE:BANKNIFTY", "step": 100, "bse_style": False},
-    "SENSEX": {"spot": "BSE:SENSEX-INDEX", "prefix": "BSE:BSX", "step": 100, "bse_style": True},
+    "NIFTY": {"spot": "NSE:NIFTY50-INDEX", "prefix": "NSE:NIFTY", "step": 50},
+    "BANKNIFTY": {"spot": "NSE:NIFTYBANK-INDEX", "prefix": "NSE:BANKNIFTY", "step": 100},
+    "SENSEX": {"spot": "BSE:SENSEX-INDEX", "prefix": "BSE:SENSEX", "step": 100},
 }
 
 def build_option_symbol(index_name: str, expiry_code: str, strike: int, opt_type: str) -> str:
     cfg = INDEX_CONFIG[index_name]
-    if cfg["bse_style"]:
-        short_type = "C" if opt_type == "CE" else "P"
-        return f"{cfg['prefix']}{expiry_code}{short_type}{strike}"
     return f"{cfg['prefix']}{expiry_code}{strike}{opt_type}"
 
 def get_fyers_client():
@@ -174,7 +171,7 @@ def get_fyers_client():
 
 def fetch_5m_candles(fyers, symbol: str) -> pd.DataFrame:
     today = datetime.now().strftime("%Y-%m-%d")
-    yesterday = (datetime.now() - timedelta(days=3)).strftime("%Y-%m-%d")
+    yesterday = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
     data = {
         "symbol": symbol,
         "resolution": "5",
