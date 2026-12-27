@@ -346,7 +346,6 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
 
         ce_surge = (
             c_curr["close"] >= eff_min_ltp and
-            c_curr["close"] > c_prev["high"] and
             c_curr["body_pct"] >= 0.45 and
             c_curr["bar_delta"] > 0 and
             c_curr["bar_delta"] >= ce_base_delta * params["surge_mult"] and
@@ -386,7 +385,6 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
 
         pe_surge = (
             p_curr["close"] >= eff_min_ltp and
-            p_curr["close"] >= params["min_ltp"] and
             p_curr["close"] > p_prev["high"] and
             p_curr["body_pct"] >= 0.45 and
             p_curr["bar_delta"] > 0 and
