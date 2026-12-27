@@ -11,7 +11,7 @@ from fyers_apiv3 import fyersModel
 # ==========================================
 st.set_page_config(page_title="Fyers Delta Surge & Trap Scanner", layout="wide")
 
-SCHEMA_VERSION = "v3_precision"
+SCHEMA_VERSION = "v5_regime_toggles"
 if st.session_state.get("schema_version") != SCHEMA_VERSION:
     st.session_state.pop("delta_surge_results", None)
     st.session_state["schema_version"] = SCHEMA_VERSION
@@ -228,6 +228,12 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
     if end_idx < 4:
         return []
 
+    # Precompute running session lows & combined straddle VWAP
+    ce_today["session_low_prev"] = ce_today["low"].cummin().shift(1)
+    pe_today["session_low_prev"] = pe_today["low"].cummin().shift(1)
+    straddle_close = ce_today["close"] + pe_today["close"]
+    straddle_vwap = ce_today["vwap"] + pe_today["vwap"]
+
     signals = []
     lot_size = LOT_SIZES[index_name]
 
@@ -239,6 +245,11 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
         # Skip dead deep-ITM chases where opposite leg has no liquidity left
         if c_curr["close"] < params["min_opp_ltp"] or p_curr["close"] < params["min_opp_ltp"]:
             continue
+
+        # Time & Regime metadata (for instant UI toggles)
+        bar_time = c_curr["datetime"].time()
+        is_morning = (bar_time >= datetime.strptime("09:30", "%H:%M").time()) and (bar_time <= datetime.strptime("11:30", "%H:%M").time())
+        straddle_expanding = straddle_close.iloc[i] >= straddle_vwap.iloc[i]
 
         # CE/PE Crossover or Parity Status
         price_ratio = max(c_curr["close"], p_curr["close"]) / max(min(c_curr["close"], p_curr["close"]), 1.0)
@@ -253,7 +264,6 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
         # -------------------------------------------------------
         # 1. CE DELTA SURGE + OPPOSITE PE TRAP / BREAKDOWN
         # -------------------------------------------------------
-        # Absorption check: prior 2 bars had negative/shrinking delta OR price just reclaimed VWAP/EMA9
         ce_absorption = (c_prev["bar_delta"] <= 0 or c_prev2["bar_delta"] < 0 or c_prev["close"] <= c_prev["vwap"])
         ce_base_delta = max(abs(c_prev["bar_delta"]), c_curr["avg_vol_5"] * 0.12)
 
@@ -269,20 +279,27 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
             ce_absorption
         )
 
-        # Opposite PE Trap: PE closes red AND breaks below its prior bar low or VWAP
+        # Standard vs. Strict Opposite PE Breakdown
         pe_trapped = (
             p_curr["close"] < p_curr["open"] and
             (p_curr["close"] < p_prev["low"] or p_curr["close"] < p_curr["vwap"] or p_curr["upper_wick_pct"] > 0.35)
         )
+        pe_strict_break = (
+            p_curr["close"] < p_curr["open"] and
+            p_curr["close"] < p_curr["vwap"] and
+            (p_curr["close"] < p_prev["low"] or p_curr["close"] < p_curr["session_low_prev"])
+        )
 
         if ce_surge and (not params["only_aplus"] or pe_trapped):
-            signals.append(
-                build_trade_row(
-                    ce_today, i, ce_sym, strike, "CE", index_name, lot_size,
-                    "A+ Surge + Trap" if pe_trapped else "B Delta Surge",
-                    ce_pe_label, c_prev, c_curr, params["max_sl_pct"]
-                )
+            row = build_trade_row(
+                ce_today, i, ce_sym, strike, "CE", index_name, lot_size,
+                "A+ Surge + Trap" if pe_trapped else "B Delta Surge",
+                ce_pe_label, c_prev, c_curr, params["max_sl_pct"]
             )
+            row["is_morning"] = is_morning
+            row["straddle_expanding"] = straddle_expanding
+            row["strict_opp_break"] = pe_strict_break
+            signals.append(row)
 
         # -------------------------------------------------------
         # 2. PE DELTA SURGE + OPPOSITE CE TRAP / BREAKDOWN
@@ -306,15 +323,22 @@ def scan_full_day(ce_df, pe_df, ce_sym, pe_sym, strike, index_name, params):
             c_curr["close"] < c_curr["open"] and
             (c_curr["close"] < c_prev["low"] or c_curr["close"] < c_curr["vwap"] or c_curr["upper_wick_pct"] > 0.35)
         )
+        ce_strict_break = (
+            c_curr["close"] < c_curr["open"] and
+            c_curr["close"] < c_curr["vwap"] and
+            (c_curr["close"] < c_prev["low"] or c_curr["close"] < c_curr["session_low_prev"])
+        )
 
         if pe_surge and (not params["only_aplus"] or ce_trapped):
-            signals.append(
-                build_trade_row(
-                    pe_today, i, pe_sym, strike, "PE", index_name, lot_size,
-                    "A+ Surge + Trap" if ce_trapped else "B Delta Surge",
-                    ce_pe_label, p_prev, p_curr, params["max_sl_pct"]
-                )
+            row = build_trade_row(
+                pe_today, i, pe_sym, strike, "PE", index_name, lot_size,
+                "A+ Surge + Trap" if ce_trapped else "B Delta Surge",
+                ce_pe_label, p_prev, p_curr, params["max_sl_pct"]
             )
+            row["is_morning"] = is_morning
+            row["straddle_expanding"] = straddle_expanding
+            row["strict_opp_break"] = ce_strict_break
+            signals.append(row)
 
     return signals
 
@@ -440,6 +464,14 @@ with f2:
 with f3:
     crossed_only = st.checkbox("⚔️ CE/PE Crossed or Converging Only", value=False)
 
+r1, r2, r3 = st.columns(3)
+with r1:
+    morning_only = st.checkbox("🌅 Morning Session Only (9:30–11:30 AM)", value=True)
+with r2:
+    regime_filter = st.checkbox("📈 Trend Regime Only (Straddle > VWAP)", value=True)
+with r3:
+    strict_opp_filter = st.checkbox("📉 Strict Opposite Breakdown (Below VWAP + Low)", value=True)
+
 EXPIRY_MAP = {
     "NIFTY": nifty_code.strip(),
     "SENSEX": sensex_code.strip(),
@@ -502,9 +534,18 @@ if "delta_surge_results" in st.session_state:
     if df_all.empty:
         st.warning("No high-probability Delta Surge setups found. Try unchecking 'Cluster Signals Only' or lowering 'Min Opposite Leg LTP (₹)'.")
     else:
-        df_filtered = df_all.copy()
+         df_filtered = df_all.copy()
 
-        if cluster_only:
+        if morning_only and "is_morning" in df_filtered.columns:
+            df_filtered = df_filtered[df_filtered["is_morning"]]
+
+        if regime_filter and "straddle_expanding" in df_filtered.columns:
+            df_filtered = df_filtered[df_filtered["straddle_expanding"]]
+
+        if strict_opp_filter and "strict_opp_break" in df_filtered.columns:
+            df_filtered = df_filtered[df_filtered["strict_opp_break"]]
+
+        if cluster_only and not df_filtered.empty:
             cluster_counts = df_filtered.groupby(["Signal Time", "Index", "Leg"])["Strike"].transform("nunique")
             df_filtered = df_filtered[cluster_counts >= 3]
 
