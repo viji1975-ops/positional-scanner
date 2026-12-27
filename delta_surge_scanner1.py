@@ -536,16 +536,27 @@ if run_scan:
             "only_aplus": only_aplus,
             "include_forming": include_forming,
             "crossed_only": crossed_only,
+            "target_date": target_scan_date,
         }
 
         for idx_i, idx_name in enumerate(indices_to_scan):
             cfg = INDEX_CONFIG[idx_name]
-            quote = fyers.quotes(data={"symbols": cfg["spot"]})
-            if quote.get("s") != "ok":
-                st.warning(f"Could not fetch spot quote for {idx_name}")
-                continue
+            if scan_mode == "Historical Backtest Date":
+                spot_df = fetch_5m_candles(fyers, cfg["spot"], target_scan_date, is_index_spot=True)
+                spot_day = spot_df[spot_df["date"] == target_scan_date] if not spot_df.empty else pd.DataFrame()
+                if spot_day.empty and not spot_df.empty:
+                    spot_day = spot_df[spot_df["date"] == spot_df["date"].max()]
+                if spot_day.empty:
+                    st.warning(f"Could not fetch historical spot data for {idx_name} on {target_scan_date}")
+                    continue
+                spot_ltp = float(spot_day.iloc[0]["open"])
+            else:
+                quote = fyers.quotes(data={"symbols": cfg["spot"]})
+                if quote.get("s") != "ok":
+                    st.warning(f"Could not fetch spot quote for {idx_name}")
+                    continue
+                spot_ltp = quote["d"][0]["v"]["lp"]
 
-            spot_ltp = quote["d"][0]["v"]["lp"]
             atm = round(spot_ltp / cfg["step"]) * cfg["step"]
             strikes = [atm + (s * cfg["step"]) for s in range(-strike_range, strike_range + 1)]
             exp_code = EXPIRY_MAP[idx_name]
@@ -554,8 +565,8 @@ if run_scan:
                 ce_sym = build_option_symbol(idx_name, exp_code, strike, "CE")
                 pe_sym = build_option_symbol(idx_name, exp_code, strike, "PE")
 
-                ce_df = fetch_5m_candles(fyers, ce_sym)
-                pe_df = fetch_5m_candles(fyers, pe_sym)
+                ce_df = fetch_5m_candles(fyers, ce_sym, target_scan_date)
+                pe_df = fetch_5m_candles(fyers, pe_sym, target_scan_date)
 
                 if not ce_df.empty and not pe_df.empty:
                     rows = scan_full_day(
