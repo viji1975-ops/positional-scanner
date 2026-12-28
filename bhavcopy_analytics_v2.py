@@ -333,12 +333,13 @@ def render_bhavcopy_section(master, idx, live_price, skip_expired, part_file=Non
         st.subheader(f"Put (PE) {ref_dt.strftime('%d %b')} EOD OI & Pain (Exp: {chosen_exp.strftime('%d %b')})")
         st.dataframe(pe_sum.sort_values(by="EOD_OI", ascending=False).head(12))
 
-
 def render_multi_index_radar(index_config, client_id, token):
     from fyers_apiv3 import fyersModel
 
     if "radar_snapshots" not in st.session_state:
         st.session_state["radar_snapshots"] = {}
+    if "radar_event_tracker" not in st.session_state:
+        st.session_state["radar_event_tracker"] = {}
 
     slots = ["Live Now", "09:30 AM", "10:30 AM", "11:00 AM", "11:30 AM", "01:30 PM", "02:30 PM"]
     c_slot, c_btn, c_view = st.columns(3)
@@ -355,6 +356,10 @@ def render_multi_index_radar(index_config, client_id, token):
         fyers = fyersModel.FyersModel(client_id=client_id.strip(), token=token.strip(), is_async=False)
         rows = []
         squeeze_count = 0
+        now_ist = datetime.datetime.now(IST)
+        today_str = now_ist.strftime("%Y-%m-%d")
+        now_time_str = now_ist.strftime("%I:%M %p IST")
+
         with st.spinner(f"Scanning all 7 indices for {chosen_slot}..."):
             for name, cfg in index_config.items():
                 try:
@@ -387,16 +392,36 @@ def render_multi_index_radar(index_config, client_id, token):
                     trap_pe = pe[(pe["prev_oi"] > pe["prev_oi"].median()) & (pe.index > spot) & (pe["oich"] < 0)]
 
                     atm = round(spot / cfg["step"]) * cfg["step"]
+                    ev_key = f"{today_str}_{name}"
+                    prev_ev = st.session_state["radar_event_tracker"].get(ev_key, {"dir": "NONE", "first_time": "—", "count": 0})
+
                     if not trap_ce.empty:
                         sig = f"🚀 CALL SQUEEZE ({trap_ce.index.tolist()[:2]})"
                         strike = f"{int(atm - cfg['step'])} CE"
                         squeeze_count += 1
+                        if prev_ev["dir"] == "CALL":
+                            cnt = prev_ev["count"] + 1
+                            f_time = prev_ev["first_time"]
+                        else:
+                            cnt = 1
+                            f_time = now_time_str
+                        st.session_state["radar_event_tracker"][ev_key] = {"dir": "CALL", "first_time": f_time, "count": cnt}
+                        occurrence_txt = f"🕒 {f_time} (Hit #{cnt})"
                     elif not trap_pe.empty and pcr < 0.85:
                         sig = f"🔻 PUT SQUEEZE ({trap_pe.index.tolist()[:2]})"
                         strike = f"{int(atm + cfg['step'])} PE"
                         squeeze_count += 1
+                        if prev_ev["dir"] == "PUT":
+                            cnt = prev_ev["count"] + 1
+                            f_time = prev_ev["first_time"]
+                        else:
+                            cnt = 1
+                            f_time = now_time_str
+                        st.session_state["radar_event_tracker"][ev_key] = {"dir": "PUT", "first_time": f_time, "count": cnt}
+                        occurrence_txt = f"🕒 {f_time} (Hit #{cnt})"
                     else:
-                        sig, strike = "⚖️ Range-Bound", "—"
+                        sig, strike, occurrence_txt = "⚖️ Range-Bound", "—", "—"
+                        st.session_state["radar_event_tracker"][ev_key] = {"dir": "NONE", "first_time": "—", "count": 0}
 
                     rows.append({
                         "Time Slot": chosen_slot,
@@ -406,6 +431,7 @@ def render_multi_index_radar(index_config, client_id, token):
                         "Institutional Footprint": bias,
                         "Squeeze Signal": sig,
                         "Best Strike": strike,
+                        "Event Occurrence": occurrence_txt,
                     })
                 except Exception:
                     pass
