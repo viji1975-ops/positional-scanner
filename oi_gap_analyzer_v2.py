@@ -584,6 +584,29 @@ with tab_live:
                     st.session_state[oi_15m_key] = {}
                 now_ts = ist_now.timestamp()
 
+                # Fetch true exchange intraday low_price for top EOD blocks via Fyers quotes
+                low_price_map = {}
+                if use_fyers and client_id and token and ("symbol" in ce_live.columns or "symbol" in pe_live.columns):
+                    try:
+                        from fyers_apiv3 import fyersModel
+                        q_syms = []
+                        for _, _r in top_blocks.iterrows():
+                            _o, _s = str(_r["OptnTp"]).strip(), float(_r["StrkPric"])
+                            if _o == "CE" and _s in ce_live.index and "symbol" in ce_live.columns:
+                                q_syms.append(str(ce_live.loc[_s, "symbol"]))
+                            elif _o == "PE" and _s in pe_live.index and "symbol" in pe_live.columns:
+                                q_syms.append(str(pe_live.loc[_s, "symbol"]))
+                        if q_syms:
+                            _fq = fyersModel.FyersModel(client_id=client_id.strip(), token=token.strip(), is_async=False)
+                            _qres = _fq.quotes(data={"symbols": ",".join(list(dict.fromkeys(q_syms)))})
+                            if _qres.get("s") == "ok":
+                                for _item in _qres.get("d", []):
+                                    _v = _item.get("v", {})
+                                    if "symbol" in _v and "low_price" in _v:
+                                        low_price_map[_v["symbol"]] = float(_v["low_price"])
+                    except Exception:
+                        pass
+
                 for _, r in top_blocks.iterrows():
                     opt = str(r["OptnTp"]).strip()
                     strk = float(r["StrkPric"])
@@ -598,11 +621,13 @@ with tab_live:
                     if opt == "CE" and strk in ce_live.index:
                         live_lots = int(round(ce_live.loc[strk, "oich"] / lot_size))
                         live_ltp = round(float(ce_live.loc[strk, "ltp"]), 2)
-                        day_low_ltp = round(float(ce_live.loc[strk, "low_price"]), 2) if "low_price" in ce_live.columns else live_ltp
+                        sym_str = str(ce_live.loc[strk, "symbol"]) if "symbol" in ce_live.columns else ""
+                        day_low_ltp = round(low_price_map.get(sym_str, live_ltp), 2)
                     elif opt == "PE" and strk in pe_live.index:
                         live_lots = int(round(pe_live.loc[strk, "oich"] / lot_size))
                         live_ltp = round(float(pe_live.loc[strk, "ltp"]), 2)
-                        day_low_ltp = round(float(pe_live.loc[strk, "low_price"]), 2) if "low_price" in pe_live.columns else live_ltp
+                        sym_str = str(pe_live.loc[strk, "symbol"]) if "symbol" in pe_live.columns else ""
+                        day_low_ltp = round(low_price_map.get(sym_str, live_ltp), 2)
 
                     # Track 15-minute rolling OI delta
                     hist_key = f"{strk_int}_{opt}"
@@ -833,7 +858,6 @@ with tab_live:
                         mime="text/csv",
                         key=f"dl_exec_plan_{idx}",
                     )
-
         # ==============================================================================
         # 🏆 UNIFIED CROSS-MODULE SIGNAL BOX (TOP OF TAB 1 — ADDITIVE ONLY)
         # ==============================================================================
@@ -1045,8 +1069,17 @@ with tab_live:
         ce_break_trigger = int(ce_wall_lvl + round(step * 0.3))
         pe_break_trigger = int(pe_wall_lvl - round(step * 0.1))
 
-        ce_confirmed = (live_price > ce_wall_lvl) and (ce_wall_oich_val < 0 or ce_wall_ltp > ce_wall_eod_cls)
-        pe_confirmed = (live_price < pe_wall_lvl) and (pe_wall_oich_val < 0 or pe_wall_ltp > pe_wall_eod_cls)
+        ce_reclaim_hit = any(" CE**" in x for x in locals().get("reclaim_alerts", []))
+        pe_reclaim_hit = any(" PE**" in x for x in locals().get("reclaim_alerts", []))
+
+        ce_confirmed = (
+            ((live_price > ce_wall_lvl) and (ce_wall_oich_val < 0 or ce_wall_ltp > ce_wall_eod_cls))
+            or ce_reclaim_hit
+        )
+        pe_confirmed = (
+            ((live_price < pe_wall_lvl) and (pe_wall_oich_val < 0 or pe_wall_ltp > pe_wall_eod_cls))
+            or pe_reclaim_hit
+        )
 
         with one_line_verdict_slot.container():
             if ce_confirmed:
