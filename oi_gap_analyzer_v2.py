@@ -539,8 +539,8 @@ with tab_live:
                     max_spot_dist = st.number_input(
                         "Max Strike Distance from Live Spot (pts):",
                         min_value=100,
-                        value=600,
-                        step=50,
+                        value=int(step * 15),
+                        step=step,
                         key=f"max_dist_{idx}",
                     )
                 with f_col3:
