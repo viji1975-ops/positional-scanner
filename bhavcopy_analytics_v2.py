@@ -341,6 +341,35 @@ def render_multi_index_radar(index_config, client_id, token):
     if "radar_event_tracker" not in st.session_state:
         st.session_state["radar_event_tracker"] = {}
 
+    def _get_true_squeeze_time(fyers_client, fyers_sym, direction, trapped_strikes, fallback_time):
+        try:
+            today_iso = pd.Timestamp.now(tz=IST).strftime("%Y-%m-%d")
+            h_res = fyers_client.history(data={
+                "symbol": fyers_sym,
+                "resolution": "5",
+                "date_format": "1",
+                "range_from": today_iso,
+                "range_to": today_iso,
+                "cont_flag": "1",
+            })
+            candles = h_res.get("candles", [])
+            if candles and trapped_strikes:
+                hdf = pd.DataFrame(candles, columns=["ts", "o", "h", "l", "c", "v"])
+                hdf["dt"] = pd.to_datetime(hdf["ts"], unit="s", utc=True).dt.tz_convert(IST)
+                if direction == "CALL":
+                    lvl = min(trapped_strikes)
+                    hit = hdf[hdf["c"] > lvl]
+                    if not hit.empty:
+                        return hit.iloc[0]["dt"].strftime("%I:%M %p IST")
+                elif direction == "PUT":
+                    lvl = max(trapped_strikes)
+                    hit = hdf[hdf["c"] < lvl]
+                    if not hit.empty:
+                        return hit.iloc[0]["dt"].strftime("%I:%M %p IST")
+        except Exception:
+            pass
+        return fallback_time
+
     slots = ["Live Now", "09:30 AM", "10:30 AM", "11:00 AM", "11:30 AM", "01:30 PM", "02:30 PM"]
     c_slot, c_btn, c_view = st.columns(3)
     with c_slot:
@@ -360,7 +389,7 @@ def render_multi_index_radar(index_config, client_id, token):
         today_str = now_ist.strftime("%Y-%m-%d")
         now_time_str = now_ist.strftime("%I:%M %p IST")
 
-        with st.spinner(f"Scanning all 7 indices for {chosen_slot}..."):
+        with st.spinner(f"Scanning all 7 indices & checking intraday breakout times for {chosen_slot}..."):
             for name, cfg in index_config.items():
                 try:
                     q_res = fyers.quotes(data={"symbols": cfg["fyers"]})
@@ -396,7 +425,8 @@ def render_multi_index_radar(index_config, client_id, token):
                     prev_ev = st.session_state["radar_event_tracker"].get(ev_key, {"dir": "NONE", "first_time": "—", "count": 0})
 
                     if not trap_ce.empty:
-                        sig = f"🚀 CALL SQUEEZE ({trap_ce.index.tolist()[:2]})"
+                        trapped_list = [float(s) for s in trap_ce.index.tolist()]
+                        sig = f"🚀 CALL SQUEEZE ({[int(s) for s in trapped_list[:2]]})"
                         strike = f"{int(atm - cfg['step'])} CE"
                         squeeze_count += 1
                         if prev_ev["dir"] == "CALL":
@@ -404,11 +434,12 @@ def render_multi_index_radar(index_config, client_id, token):
                             f_time = prev_ev["first_time"]
                         else:
                             cnt = 1
-                            f_time = now_time_str
+                            f_time = _get_true_squeeze_time(fyers, cfg["fyers"], "CALL", trapped_list, now_time_str)
                         st.session_state["radar_event_tracker"][ev_key] = {"dir": "CALL", "first_time": f_time, "count": cnt}
                         occurrence_txt = f"🕒 {f_time} (Hit #{cnt})"
                     elif not trap_pe.empty and pcr < 0.85:
-                        sig = f"🔻 PUT SQUEEZE ({trap_pe.index.tolist()[:2]})"
+                        trapped_list = [float(s) for s in trap_pe.index.tolist()]
+                        sig = f"🔻 PUT SQUEEZE ({[int(s) for s in trapped_list[:2]]})"
                         strike = f"{int(atm + cfg['step'])} PE"
                         squeeze_count += 1
                         if prev_ev["dir"] == "PUT":
@@ -416,7 +447,7 @@ def render_multi_index_radar(index_config, client_id, token):
                             f_time = prev_ev["first_time"]
                         else:
                             cnt = 1
-                            f_time = now_time_str
+                            f_time = _get_true_squeeze_time(fyers, cfg["fyers"], "PUT", trapped_list, now_time_str)
                         st.session_state["radar_event_tracker"][ev_key] = {"dir": "PUT", "first_time": f_time, "count": cnt}
                         occurrence_txt = f"🕒 {f_time} (Hit #{cnt})"
                     else:
@@ -453,7 +484,6 @@ def render_multi_index_radar(index_config, client_id, token):
             file_name=f"multi_index_snapshots_{datetime.date.today()}.csv",
             mime="text/csv",
         )
-
 
 def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, skip_expired, idx="INDEX"):
     if master is None:
