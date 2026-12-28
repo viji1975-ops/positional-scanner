@@ -78,7 +78,6 @@ token = st.sidebar.text_input("Fyers Access Token (Daily JWT)", value=st.session
 manual_spot = st.sidebar.number_input("Simulated / Fallback Spot Price", value=cfg["spot"], step=float(step))
 skip_expired = st.sidebar.checkbox("Auto-Skip Expired Contracts (Bhavcopy)", value=True)
 
-
 def get_fyers_live_chain(cid, tok, sym):
     from fyers_apiv3 import fyersModel
     fyers = fyersModel.FyersModel(client_id=cid.strip(), token=tok.strip(), is_async=False)
@@ -87,7 +86,6 @@ def get_fyers_live_chain(cid, tok, sym):
     oc_res = fyers.optionchain(data={"symbol": sym, "strikecount": 12, "timestamp": ""})
     chain_rows = oc_res.get("data", {}).get("optionsChain", []) if oc_res.get("s") == "ok" else []
     return spot, chain_rows
-
 
 live_price, live_chain = manual_spot, []
 if use_fyers and client_id and token:
@@ -183,9 +181,9 @@ render_smart_checklist(
     skip_expired,
     part_file=part_csv,
 )
+
 with tab_live:
     if live_chain:
-
         live_pcr = round(pe_live["oi"].sum() / ce_live["oi"].sum(), 2) if ce_live["oi"].sum() > 0 else 0
         res_wall, sup_wall = ce_live["oi"].idxmax(), pe_live["oi"].idxmax()
 
@@ -574,10 +572,17 @@ with tab_live:
                 defending_ce = list()
                 breaking_ce = list()
                 action_rows = list()
+                reclaim_alerts = list()
 
                 wall_mem_key = f"watched_walls_{idx}_{near_exp.strftime('%Y%m%d')}"
                 if wall_mem_key not in st.session_state:
                     st.session_state[wall_mem_key] = {"CE": {}, "PE": {}}
+
+                # Rolling 15-minute OI snapshot memory for intraday delta
+                oi_15m_key = f"oi_15m_hist_{idx}_{ist_now.strftime('%Y%m%d')}"
+                if oi_15m_key not in st.session_state:
+                    st.session_state[oi_15m_key] = {}
+                now_ts = ist_now.timestamp()
 
                 for _, r in top_blocks.iterrows():
                     opt = str(r["OptnTp"]).strip()
@@ -589,21 +594,44 @@ with tab_live:
 
                     live_lots = 0
                     live_ltp = eod_cls_val
+                    day_low_ltp = eod_cls_val
                     if opt == "CE" and strk in ce_live.index:
                         live_lots = int(round(ce_live.loc[strk, "oich"] / lot_size))
                         live_ltp = round(float(ce_live.loc[strk, "ltp"]), 2)
+                        day_low_ltp = round(float(ce_live.loc[strk, "low_price"]), 2) if "low_price" in ce_live.columns else live_ltp
                     elif opt == "PE" and strk in pe_live.index:
                         live_lots = int(round(pe_live.loc[strk, "oich"] / lot_size))
                         live_ltp = round(float(pe_live.loc[strk, "ltp"]), 2)
+                        day_low_ltp = round(float(pe_live.loc[strk, "low_price"]), 2) if "low_price" in pe_live.columns else live_ltp
+
+                    # Track 15-minute rolling OI delta
+                    hist_key = f"{strk_int}_{opt}"
+                    hist_list = st.session_state[oi_15m_key].setdefault(hist_key, [])
+                    hist_list.append((now_ts, live_lots))
+                    hist_list[:] = [(t, l) for (t, l) in hist_list if (now_ts - t) <= 1200]
+                    ref_15m = [l for (t, l) in hist_list if (now_ts - t) >= 600]
+                    base_lots_15m = ref_15m[0] if ref_15m else hist_list[0][1]
+                    delta_15m_lots = live_lots - base_lots_15m
+
+                    # Intraday Low-to-LTP EOD Close Reclaim Check
+                    reclaimed_eod_cls = (day_low_ltp < eod_cls_val * 0.95) and (live_ltp > eod_cls_val)
 
                     crossed = (opt == "PE" and live_price < strk) or (opt == "CE" and live_price > strk)
-                    is_unwinding = (live_lots < 0) or (live_ltp > eod_cls_val)
+                    is_unwinding = (live_lots < 0) or (live_ltp > eod_cls_val) or (delta_15m_lots <= -1500)
 
                     if not is_wall:
                         role_label = "🛡️ Margin Hedge"
                         tag = "⚪ DEEP OTM HEDGE (< ₹10)"
                         meaning = f"Cheap wing (₹{eod_cls_val}) bought by institutions for margin benefit."
                         act = "Ignore for intraday support/resistance."
+                    elif reclaimed_eod_cls:
+                        role_label = "🧱 Active Wall"
+                        reclaim_alerts.append(f"**{strk_int} {opt}** (Low ₹{day_low_ltp} → Live **₹{live_ltp}** > EOD ₹{eod_cls_val} | 15m: `{delta_15m_lots:+,}`)")
+                        trapped_list.append(f"**{strk_int} {opt}** (EOD Reclaim ₹{eod_cls_val} → ₹{live_ltp} | 15m: `{delta_15m_lots:+,}`)")
+                        trapped_strikes_map[(opt, strk_int)] = live_lots
+                        tag = "⚡ EOD CLS RECLAIM (Squeeze)"
+                        meaning = f"Dipped below EOD Cls (₹{day_low_ltp}) & reclaimed ₹{eod_cls_val} — writers forced to cover."
+                        act = f"Buy {strk_int} {opt} momentum breakout; SL below ₹{eod_cls_val}."
                     elif crossed and is_unwinding:
                         role_label = "🧱 Active Wall"
                         trapped_list.append(f"**{strk_int} {opt}** ({surge}x EOD | ₹{eod_cls_val} → `{live_lots:+,} lots`)")
@@ -657,12 +685,20 @@ with tab_live:
                         "Strike": f"{strk_int} {opt}",
                         "Role": role_label,
                         "EOD Cls": f"₹{eod_cls_val}",
+                        "Live LTP": f"₹{live_ltp}",
                         "EOD Surge": f"{surge}x",
                         "Live Lots Chg": f"{live_lots:+,}",
+                        "Last 15m Lots": f"{delta_15m_lots:+,}",
                         "Status Tag": tag,
                         "What It Means": meaning,
                         "Exact Live Action": act,
                     })
+
+                if reclaim_alerts:
+                    st.success(
+                        f"⚡ **EOD CLOSE RECLAIM SQUEEZE ALERT ({idx}) — Morning Dip Reversed Above EOD Cls!**\n\n"
+                        + "\n".join([f"• {item}" for item in reclaim_alerts])
+                    )
 
                 breached_ce_walls = [
                     (s, pk, trapped_strikes_map[("CE", s)])
@@ -760,8 +796,10 @@ with tab_live:
                         "Strike": f"📍 {round(live_price, 2)} SPOT",
                         "Role": "⚡ MARKET",
                         "EOD Cls": "—",
+                        "Live LTP": "—",
                         "EOD Surge": "—",
                         "Live Lots Chg": "—",
+                        "Last 15m Lots": "—",
                         "Status Tag": "📍 CURRENT SPOT LEVEL",
                         "What It Means": "Ceilings above | Support floors below",
                         "Exact Live Action": "Watch nearest CE ceiling & PE floor",
@@ -776,7 +814,7 @@ with tab_live:
                         if "Status Tag" in cols:
                             idx_st = cols.index("Status Tag")
                             tag_val = str(row["Status Tag"])
-                            if "TRAPPED" in tag_val:
+                            if "TRAPPED" in tag_val or "RECLAIM" in tag_val:
                                 styles[idx_st] = "color: #FF8A65; font-weight: bold;"
                             elif "DEFENDING" in tag_val:
                                 styles[idx_st] = "color: #66BB6A; font-weight: bold;"
@@ -1091,4 +1129,3 @@ with tab_both:
         call_sq,
         put_sq,
     )
-       
