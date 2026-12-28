@@ -72,6 +72,7 @@ def read_bhav_file(f):
                 return pd.read_csv(c, low_memory=False)
     return pd.read_csv(f, low_memory=False)
 
+
 def _parse_bhav_dates(series):
     """Safely parses YYYY-MM-DD (ISO) without swapping month/day, while supporting DD-MM-YYYY / DD-MMM-YYYY."""
     s = series.astype(str).str.strip()
@@ -82,6 +83,7 @@ def _parse_bhav_dates(series):
     if (~iso_mask).any():
         out.loc[~iso_mask] = pd.to_datetime(s.loc[~iso_mask], format="mixed", dayfirst=True, errors="coerce")
     return out
+
 
 def parse_bhav_master(files, syms):
     """
@@ -144,6 +146,8 @@ def compute_eod_surge_df(eod_df):
     denom = med_chg if (pd.notna(med_chg) and med_chg > 0) else 1.0
     df["Surge_x"] = (df["ChngInOpnIntrst"] / denom).round(1)
     return df
+
+
 def _style_spot_divider(df):
     """Highlights the 📍 SPOT divider row and color-codes the Status column."""
     def _row_style(row):
@@ -164,6 +168,8 @@ def _style_spot_divider(df):
                 styles[idx_st] = "color: #FFEE58; font-weight: bold;"
         return styles
     return df.style.apply(_row_style, axis=1)
+
+
 def render_live_institutional(lc_df, lot_size):
     st.divider()
     st.subheader(f"🏦 Live Institutional Footprint (Lot Size: {lot_size})")
@@ -466,7 +472,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         next_dates = sorted([d for d in avail_dates if d > bt_dt])
         eval_dt = next_dates[0]
 
-        # Automatically adjusts expiry to the active expiry on bt_dt
         active_exps = get_active_expiries(master, bt_dt, skip_expired, is_backtest=True)
         if not active_exps:
             return
@@ -532,7 +537,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         gap_diff = round(live_price - prev_eod_spot, 2)
         gap_pct = round((gap_diff / prev_eod_spot) * 100, 2) if prev_eod_spot > 0 else 0.0
 
-        # Instant Gap Verdict Banner
         eod_surge_tmp = compute_eod_surge_df(eod)
         active_eod_walls = eod_surge_tmp[(eod_surge_tmp["Surge_x"] >= 3.0) & (eod_surge_tmp["ClsPric"] >= 10.0)]
         trapped_ce_gap = sorted(active_eod_walls[(active_eod_walls["OptnTp"] == "CE") & (active_eod_walls["StrkPric"] < live_price)]["StrkPric"].astype(int).tolist())
@@ -556,7 +560,7 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                 f"• Price stays within ±0.25% of baseline close — favors **Iron Condor / Range-Bound** strategies unless a wall breaks intraday."
             )
         header_txt = f"BACKTEST: {bt_dt.strftime('%d %b')} EOD → {eval_dt.strftime('%d %b')} ({gap_mode.split(' ', 1)[1]} | Spot: {live_price})"
-        # --- 📊 MULTI-DAY GAP & WALL BREAKOUT WIN-RATE SUMMARY ---
+
         with st.expander(f"📊 Multi-Day EOD Wall Breakout & Gap Win-Rate Summary ({idx} — All Uploaded Dates)", expanded=True):
             chron_dates = sorted(avail_dates)
             summary_records = []
@@ -654,7 +658,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                 st.info("Need at least 2 consecutive trading days with valid Underlying Prices in Bhavcopy to compute win-rate statistics.")
 
     else:
-        # Intraday Replay (09:15 AM to 03:40 PM IST) with CSV Backup & Restore
         timeline = st.session_state.setdefault("intraday_timeline", {})
 
         up_snap = st.file_uploader(
@@ -767,7 +770,11 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         squeeze_score = round(ltp_diff * (-live_lots / 1000.0), 1) if is_crossed else 0.0
 
         if opt == "CE" and strike < live_price:
-            status = "🏃 TRAPPED & UNWINDING (Fuel)" if live_lots < 0 else "⚠️ Breached (Holding)"
+            status = (
+                "🏃 TRAPPED & UNWINDING (Fuel)"
+                if (live_lots < 0 or live_ltp > eod_cls)
+                else "⚠️ Breached (Writers Holding / Decay)"
+            )
             trapped_rows.append({
                 "Strike": f"{int(strike)} CE",
                 "EOD Cls": f"₹{eod_cls}",
@@ -793,7 +800,11 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                 "Status": status,
             })
         elif opt == "PE" and strike > live_price:
-            status = "🏃 TRAPPED & UNWINDING (Drop Fuel)" if live_lots < 0 else "⚠️ Breached (Holding)"
+            status = (
+                "🏃 TRAPPED & UNWINDING (Drop Fuel)"
+                if (live_lots < 0 or live_ltp > eod_cls)
+                else "⚠️ Breached (Writers Holding / Decay)"
+            )
             trapped_rows.append({
                 "Strike": f"{int(strike)} PE",
                 "EOD Cls": f"₹{eod_cls}",
@@ -818,6 +829,7 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                 "Live Lots Chg": f"{live_lots:+,}",
                 "Status": status,
             })
+
         if not is_crossed and opt == "CE":
             panel = "Right Panel (Defending Ceiling)"
             if live_lots > 0 and live_ltp <= eod_cls:
@@ -861,7 +873,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
             "Actionable Live Trade": action,
         })
 
-    # Sort top-right Active EOD Walls in descending strike ladder + insert Live Spot divider
     sorted_ceiling_rows = sorted(
         ceiling_rows,
         key=lambda x: float(x["Strike"].split()[0]),
@@ -946,7 +957,7 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
             )
         else:
             st.info("No clear directional wall signals within range (uncheck the filter above to view contested walls).")
-  
+
     ce_walls = blocks[(blocks["OptnTp"] == "CE") & (blocks["StrkPric"] >= live_price)].sort_values("StrkPric")
     pe_walls = blocks[(blocks["OptnTp"] == "PE") & (blocks["StrkPric"] <= live_price)].sort_values("StrkPric", ascending=False)
 
@@ -956,7 +967,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
 
         st.markdown(f"#### 💰 Live Strategy Payoff & Intraday MTM Calculator (Lot Size: {lot_size})")
 
-        # 1) Interactive Strike Width Selector + Entry Basis
         base_step = 50.0 if idx in ["NIFTY", "FINNIFTY"] else (25.0 if idx == "MIDCPNIFTY" else 100.0)
         width_options = [base_step * 2, base_step * 3, base_step * 4]
         default_w_idx = 2 if idx in ["NIFTY", "FINNIFTY", "BANKNIFTY", "SENSEX", "BANKEX"] else 1
@@ -993,7 +1003,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         spe_eod, spe_live = _get_prices("PE", short_pe)
         lpe_eod, lpe_live = _get_prices("PE", long_pe)
 
-        # Live OI & Total OI at the Auto-Picked Walls
         ce_wall_oich = int(ce_live.loc[short_ce, "oich"]) if short_ce in ce_live.index else 0
         pe_wall_oich = int(pe_live.loc[short_pe, "oich"]) if short_pe in pe_live.index else 0
         ce_wall_tot_oi = int(ce_live.loc[short_ce, "oi"]) if (short_ce in ce_live.index and "oi" in ce_live.columns) else 0
@@ -1002,7 +1011,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         ce_wall_lots = int(round(ce_wall_oich / lot_size))
         pe_wall_lots = int(round(pe_wall_oich / lot_size))
 
-        # Track Intraday Peak OI Additions for the Active Walls (Baseline = max(0, current oich))
         wall_peak_key = f"wall_oich_peaks_{idx}_{datetime.date.today()}"
         if wall_peak_key not in st.session_state:
             st.session_state[wall_peak_key] = {}
@@ -1019,11 +1027,9 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         st.session_state[wall_peak_key][ce_pk_id] = ce_peak_oich
         st.session_state[wall_peak_key][pe_pk_id] = pe_peak_oich
 
-        # Contracts Unwound From Intraday Peak (covers both Peak-Drop & Net Negative Drop from 0)
         ce_unwound_from_peak = ce_peak_oich - ce_wall_oich
         pe_unwound_from_peak = pe_peak_oich - pe_wall_oich
 
-        # Threshold Controls + Net Negative Toggle + Reset Peaks Button
         tc1, tc2, tc3, tc4 = st.columns([1.1, 1.1, 1.2, 0.8])
         with tc1:
             fixed_unwind_qty = st.number_input(
@@ -1056,7 +1062,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                 st.session_state[wall_peak_key] = {}
                 st.rerun()
 
-        # --- METHOD 1: FIXED CONTRACT CUTOFF (PEAK-DROP + OPTIONAL < 0) ---
         fixed_req = abs(int(fixed_unwind_qty))
         ce_fixed_net_ok = (ce_wall_oich < 0) if require_net_neg else True
         pe_fixed_net_ok = (pe_wall_oich < 0) if require_net_neg else True
@@ -1064,6 +1069,9 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         bull_fixed_active = (live_price > short_ce) and (ce_unwound_from_peak >= fixed_req) and ce_fixed_net_ok
         bear_fixed_active = (live_price < short_pe) and (pe_unwound_from_peak >= fixed_req) and pe_fixed_net_ok
 
+        # --- METHOD 2: DYNAMIC % OF TOTAL OI CUTOFF (PEAK-DROP + OPTIONAL < 0) ---
+        ce_dyn_req = int(round(ce_wall_tot_oi * (dyn_unwind_pct / 100.0)))
+        pe_dyn_req = int(round(pe_wall_tot_oi * (dyn_unwind_pct / 100.0)))
         # --- METHOD 2: DYNAMIC % OF TOTAL OI CUTOFF (PEAK-DROP + OPTIONAL < 0) ---
         ce_dyn_req = int(round(ce_wall_tot_oi * (dyn_unwind_pct / 100.0)))
         pe_dyn_req = int(round(pe_wall_tot_oi * (dyn_unwind_pct / 100.0)))
@@ -1076,7 +1084,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         bull_dyn_active = (live_price > short_ce) and (ce_wall_tot_oi > 0) and (ce_unwound_from_peak >= ce_dyn_req) and ce_dyn_net_ok
         bear_dyn_active = (live_price < short_pe) and (pe_wall_tot_oi > 0) and (pe_unwound_from_peak >= pe_dyn_req) and pe_dyn_net_ok
 
-        # Strategy Table Active Trigger (Fires if EITHER Fixed or Dynamic confirms)
         bull_trig_active = bull_fixed_active or bull_dyn_active
         bear_trig_active = bear_fixed_active or bear_dyn_active
         ic_trig_active = (short_pe <= live_price <= short_ce) and (ce_wall_oich >= 0) and (pe_wall_oich >= 0)
@@ -1100,7 +1107,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         if all(p > 0 for p in [sce_eod, lce_eod, spe_eod, lpe_eod]):
             is_live_entry = entry_mode.startswith("⚡")
 
-            # 1) Iron Condor
             ic_credit_eod = round((sce_eod - lce_eod) + (spe_eod - lpe_eod), 2)
             ic_debit_now = round((sce_live - lce_live) + (spe_live - lpe_live), 2)
             ic_entry = ic_debit_now if is_live_entry else ic_credit_eod
@@ -1109,7 +1115,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
             ic_max_loss = round((wing_width - ic_entry) * lot_size, 2)
             ic_rr = f"{round(ic_max_prof / ic_max_loss, 2)} : 1" if ic_max_loss > 0 else "—"
 
-            # 2) Bull Call Spread
             bcs_debit_eod = round(sce_eod - lce_eod, 2)
             bcs_val_now = round(sce_live - lce_live, 2)
             bcs_entry = bcs_val_now if is_live_entry else bcs_debit_eod
@@ -1118,7 +1123,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
             bcs_max_loss = round(bcs_entry * lot_size, 2)
             bcs_rr = f"{round(bcs_max_prof / bcs_max_loss, 2)} : 1" if bcs_max_loss > 0 else "—"
 
-            # 3) Bear Put Spread
             bps_debit_eod = round(spe_eod - lpe_eod, 2)
             bps_val_now = round(spe_live - lpe_live, 2)
             bps_entry = bps_val_now if is_live_entry else bps_debit_eod
@@ -1163,9 +1167,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
 
             net_neg_tag = " + `Live Chg < 0`" if require_net_neg else " (Peak-Drop Mode)"
 
-            # ==================================================================
-            # OPTION 1: FIXED CONTRACT CUTOFF RESULTS
-            # ==================================================================
             st.markdown(f"##### 1️⃣ Fixed Contract Cutoff Results (`Unwound from Peak >= {fixed_req:,}`{net_neg_tag})")
             fb1, fb2 = st.columns(2)
             with fb1:
@@ -1197,9 +1198,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                         f"(Spot: **{live_price}** | Peak: `+{pe_peak_oich:,}` → Now: `{pe_wall_oich:+,}` | Unwound: `{pe_unwound_from_peak:,}`)."
                     )
 
-            # ==================================================================
-            # OPTION 2: DYNAMIC % OF TOTAL OI RESULTS
-            # ==================================================================
             st.markdown(f"##### 2️⃣ Dynamic % of Total OI Results (`Unwound from Peak >= {dyn_unwind_pct}% of Total Strike OI`{net_neg_tag})")
             db1, db2 = st.columns(2)
             with db1:
@@ -1231,7 +1229,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                         f"(Peak: `+{pe_peak_oich:,}` → Now: `{pe_wall_oich:+,}` | Unwound: `{pe_unwound_from_peak:,}` / `{pe_peak_drop_pct:.2f}%`)."
                     )
 
-            # Separate Dedicated Intraday OI Trap Reversal Badge (Requirement #2)
             trap_mem_key = f"intraday_fresh_writers_{idx}_{datetime.date.today()}"
             if trap_mem_key not in st.session_state:
                 st.session_state[trap_mem_key] = {}
@@ -1246,7 +1243,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                     if cur_lots > prev_peak:
                         st.session_state[trap_mem_key][k_id] = cur_lots
                         prev_peak = cur_lots
-                    # Flag if strike previously built >= +2,500 lots (+1.6L+ qty) and suddenly flipped negative
                     if prev_peak >= 2500 and cur_oich < 0:
                         flipped_traps.append(
                             f"**{int(s_val)} {opt_code}** (Peaked at **+{prev_peak:,} lots** → Flipped to **`{cur_lots:+,} lots`** / `{cur_oich:+,}`)"
@@ -1261,7 +1257,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
             else:
                 st.caption("🛡️ **OI Trap Reversal Monitor:** Active — watching strikes with ≥ +2,500 lots fresh addition for sudden negative flips.")
 
-    # 5) Automatic Live Naked Call / Put Buying Opportunity Detector (With Noise Filter)
     st.markdown("#### 🎯 Live Option Buying Opportunity Radar (Naked CE / PE Trigger)")
 
     min_unwind_lots = st.number_input(
@@ -1326,6 +1321,7 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
             "• No breached EOD institutional block has unwound enough lots with rising LTP yet.\n"
             "• **Action:** Avoid buying naked CE/PE; stick to **Credit Spreads / Iron Condor** above until a wall breaks and unwinds."
         )
+
 
 def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, skip_expired, call_sq, put_sq):
     st.subheader(f"🎯 Master Confluence Signal ({idx} @ {live_price})")
@@ -1411,13 +1407,11 @@ def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, sk
     st.markdown(f"**📊 Combined EOD + Live Strike Matrix (Exp: {near_exp.strftime('%d %b')})**")
     st.dataframe(pd.DataFrame(merged_rows), hide_index=True, use_container_width=True)
 
-    # Separate Badges Wired Directly to Strike Matrix Live Chg & Walls (Synced with Tab 1)
     ce_res_chg = int(ce_live.loc[top_res, "oich"]) if top_res in ce_live.index else 0
     pe_sup_chg = int(pe_live.loc[top_sup, "oich"]) if top_sup in pe_live.index else 0
     ce_res_tot_oi = int(ce_live.loc[top_res, "oi"]) if (top_res in ce_live.index and "oi" in ce_live.columns) else 0
     pe_sup_tot_oi = int(pe_live.loc[top_sup, "oi"]) if (top_sup in pe_live.index and "oi" in pe_live.columns) else 0
 
-    # Track Intraday Peak OI Additions for Strike Matrix Walls
     m_peak_key = f"matrix_wall_peaks_{idx}_{datetime.date.today()}"
     if m_peak_key not in st.session_state:
         st.session_state[m_peak_key] = {}
@@ -1434,7 +1428,6 @@ def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, sk
     m_ce_unwound = m_ce_peak - ce_res_chg
     m_pe_unwound = m_pe_peak - pe_sup_chg
 
-    # Tab 3 Controls (Fixed, Dynamic %, Net Negative Toggle, Reset Peaks)
     mc1, mc2, mc3, mc4 = st.columns([1.1, 1.1, 1.2, 0.8])
     with mc1:
         m_fixed_qty = st.number_input(
@@ -1471,11 +1464,9 @@ def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, sk
     m_ce_net_ok = (ce_res_chg < 0) if m_req_net_neg else True
     m_pe_net_ok = (pe_sup_chg < 0) if m_req_net_neg else True
 
-    # Method 1: Fixed Cutoff
     m_bull_fixed = (live_price > top_res) and (m_ce_unwound >= m_fixed_req) and m_ce_net_ok
     m_bear_fixed = (live_price < top_sup) and (m_pe_unwound >= m_fixed_req) and m_pe_net_ok
 
-    # Method 2: Dynamic % of Total OI
     m_ce_dyn_req = int(round(ce_res_tot_oi * (m_dyn_pct / 100.0)))
     m_pe_dyn_req = int(round(pe_sup_tot_oi * (m_dyn_pct / 100.0)))
     m_ce_drop_pct = round((m_ce_unwound / ce_res_tot_oi) * 100, 2) if ce_res_tot_oi > 0 else 0.0
@@ -1486,7 +1477,6 @@ def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, sk
 
     m_net_tag = " + `Live Chg < 0`" if m_req_net_neg else " (Peak-Drop Mode)"
 
-    # 1) Fixed Contract Cutoff Badges
     st.markdown(f"##### 1️⃣ Fixed Contract Cutoff Results (`Unwound from Peak >= {m_fixed_req:,}`{m_net_tag})")
     mb1, mb2 = st.columns(2)
     with mb1:
@@ -1516,7 +1506,6 @@ def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, sk
                 f"(Peak: `+{m_pe_peak:,}` → Now: `{pe_sup_chg:+,}` | Unwound: `{m_pe_unwound:,}`)."
             )
 
-    # 2) Dynamic % of Total OI Badges
     st.markdown(f"##### 2️⃣ Dynamic % of Total OI Results (`Unwound from Peak >= {m_dyn_pct}% of Total Strike OI`{m_net_tag})")
     mdb1, mdb2 = st.columns(2)
     with mdb1:
@@ -1546,7 +1535,6 @@ def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, sk
                 f"(Peak: `+{m_pe_peak:,}` → Now: `{pe_sup_chg:+,}` | Unwound: `{m_pe_unwound:,}` / `{m_pe_drop_pct:.2f}%`)."
             )
 
-    # OI Trap Reversal Badge for Strike Matrix (Tracks >= 1.5 Lakh fresh writing flipping negative)
     matrix_trap_key = f"matrix_oi_trap_{idx}_{datetime.date.today()}"
     if matrix_trap_key not in st.session_state:
         st.session_state[matrix_trap_key] = {}
@@ -1571,6 +1559,7 @@ def render_confluence_tab_v2(master, ce_live, pe_live, idx, live_price, step, sk
             f"🚨 **OI TRAP REVERSAL BADGE ({idx}) — Massive Fresh Writers Flipped Negative!**\n\n"
             + "\n".join([f"• {f}" for f in matrix_flips])
         )
+
 
 def render_smart_checklist(master, ce_live, pe_live, idx, live_price, step, skip_expired, part_file=None):
     with st.expander("📋 Smart Pre-Market & Live Execution Checklist (Auto-Populated)", expanded=True):
@@ -1660,3 +1649,4 @@ def render_smart_checklist(master, ce_live, pe_live, idx, live_price, step, skip
             st.markdown(f"• **Suggested Setup:** {strat_txt}")
             st.checkbox("3. Confirmed 9:30 AM opening range & executed BUY wings first", key=f"sc_3_{idx}")
             st.checkbox("4. Exit on 15-min close past Writer_BE or book at 65%–75% decay", key=f"sc_4_{idx}")
+       
