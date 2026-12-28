@@ -210,8 +210,10 @@ with tab_live:
         if not call_sq and not put_sq:
             st.info(f"No confirmed live squeeze. Resistance: **{int(res_wall)} CE** | Support: **{int(sup_wall)} PE**")
 
-        # Placeholder for Unified Cross-Module A+ / B / No-Trade Banner
+        # Placeholders for Unified Cross-Module Banner & Dedicated One-Line Verdict Banner
         unified_grade_slot = st.empty()
+        one_line_verdict_slot = st.empty()
+
         # ==============================================================================
         # ⏰ 9:30 AM OPENING SNAPSHOT RECORDER & HISTORICAL EOD REPLAY BACKTESTER
         # ==============================================================================
@@ -511,6 +513,7 @@ with tab_live:
 
         render_live_institutional(lc_df, lot_size)
         render_eod_vs_live_blocks(eod_master, ce_live, pe_live, live_price, lot_size, skip_expired, idx=idx)
+
         # ==============================================================================
         # 🧠 AUTOMATED EOD BLOCKS VS. LIVE MARKET ACTION ENGINE (UNIFIED EXPIRY & SURGE)
         # ==============================================================================
@@ -585,25 +588,34 @@ with tab_live:
                     is_wall = bool(r["Is_Active_Wall"])
 
                     live_lots = 0
+                    live_ltp = eod_cls_val
                     if opt == "CE" and strk in ce_live.index:
                         live_lots = int(round(ce_live.loc[strk, "oich"] / lot_size))
+                        live_ltp = round(float(ce_live.loc[strk, "ltp"]), 2)
                     elif opt == "PE" and strk in pe_live.index:
                         live_lots = int(round(pe_live.loc[strk, "oich"] / lot_size))
+                        live_ltp = round(float(pe_live.loc[strk, "ltp"]), 2)
 
                     crossed = (opt == "PE" and live_price < strk) or (opt == "CE" and live_price > strk)
+                    is_unwinding = (live_lots < 0) or (live_ltp > eod_cls_val)
 
                     if not is_wall:
                         role_label = "🛡️ Margin Hedge"
                         tag = "⚪ DEEP OTM HEDGE (< ₹10)"
                         meaning = f"Cheap wing (₹{eod_cls_val}) bought by institutions for margin benefit."
                         act = "Ignore for intraday support/resistance."
-                    elif crossed:
+                    elif crossed and is_unwinding:
                         role_label = "🧱 Active Wall"
                         trapped_list.append(f"**{strk_int} {opt}** ({surge}x EOD | ₹{eod_cls_val} → `{live_lots:+,} lots`)")
                         trapped_strikes_map[(opt, strk_int)] = live_lots
                         tag = "🔥 TRAPPED & UNWINDING (Fuel)"
-                        meaning = f"{opt} sellers crossed by spot; forced liquidation fueling trend."
+                        meaning = f"{opt} sellers crossed & unwinding/losing; forced liquidation fueling trend."
                         act = f"Ride {'downside (Buy PE)' if opt == 'PE' else 'upside (Buy CE)'} until unwinding stops."
+                    elif crossed and not is_unwinding:
+                        role_label = "🧱 Active Wall"
+                        tag = "⚠️ BREACHED / WRITERS HOLDING (Theta Decay)"
+                        meaning = f"Spot crossed {strk_int} {opt}, but writers are still adding (`{live_lots:+,} lots`) & LTP (₹{live_ltp}) < EOD (₹{eod_cls_val})."
+                        act = f"Do NOT chase naked {opt}; wait for Live Lots < 0 or LTP > ₹{eod_cls_val}."
                     else:
                         role_label = "🧱 Active Wall"
                         if opt == "PE":
@@ -755,6 +767,7 @@ with tab_live:
                         "Exact Live Action": "Watch nearest CE ceiling & PE floor",
                     }
                     ladder_act_df = pd.DataFrame(ce_act + [spot_act_row] + pe_act)
+
                     def _style_action_ladder(row):
                         styles = [""] * len(row)
                         cols = list(row.index)
@@ -769,7 +782,7 @@ with tab_live:
                                 styles[idx_st] = "color: #66BB6A; font-weight: bold;"
                             elif "BREAKING DOWN" in tag_val:
                                 styles[idx_st] = "color: #EF5350; font-weight: bold;"
-                            elif "WATCHING" in tag_val:
+                            elif "WATCHING" in tag_val or "BREACHED" in tag_val:
                                 styles[idx_st] = "color: #FFEE58; font-weight: bold;"
                         return styles
 
@@ -958,6 +971,62 @@ with tab_live:
                     log_df = pd.DataFrame(st.session_state[log_mem_key]).drop(columns=["_sig_id"])
                     st.dataframe(log_df.iloc[::-1], hide_index=True, use_container_width=True)
 
+        # ==============================================================================
+        # 🎯 SEPARATE ONE-LINE OPTION BUYING VERDICT BANNER (CE / PE / WAIT)
+        # ==============================================================================
+        ce_wall_lvl = int(res_wall)
+        pe_wall_lvl = int(sup_wall)
+        ce_wall_oich_val = int(ce_live.loc[res_wall, "oich"]) if res_wall in ce_live.index else 0
+        pe_wall_oich_val = int(pe_live.loc[sup_wall, "oich"]) if sup_wall in pe_live.index else 0
+        ce_wall_ltp = float(ce_live.loc[res_wall, "ltp"]) if res_wall in ce_live.index else 0.0
+        pe_wall_ltp = float(pe_live.loc[sup_wall, "ltp"]) if sup_wall in pe_live.index else 0.0
+        ce_wall_eod_cls = ce_wall_ltp
+        pe_wall_eod_cls = pe_wall_ltp
+
+        if eod_master is not None:
+            _ldt = eod_master["TradDt"].max()
+            _exps = get_active_expiries(eod_master, _ldt, skip_expired, is_backtest=False)
+            if _exps:
+                _edf = compute_eod_surge_df(eod_master[(eod_master["TradDt"] == _ldt) & (eod_master["XpryDt"] == _exps[0])])
+                _walls = _edf[(_edf["Surge_x"] >= 3.0) & (_edf["ClsPric"] >= 10.0) & (_edf["ChngInOpnIntrst"] > 0)]
+                _ce_w = _walls[(_walls["OptnTp"] == "CE") & (_walls["StrkPric"] >= live_price)].sort_values("StrkPric")
+                _pe_w = _walls[(_walls["OptnTp"] == "PE") & (_walls["StrkPric"] <= live_price)].sort_values("StrkPric", ascending=False)
+                if not _ce_w.empty:
+                    ce_wall_lvl = int(_ce_w["StrkPric"].iloc[0])
+                    ce_wall_eod_cls = float(_ce_w["ClsPric"].iloc[0])
+                    if ce_wall_lvl in ce_live.index:
+                        ce_wall_oich_val = int(ce_live.loc[ce_wall_lvl, "oich"])
+                        ce_wall_ltp = float(ce_live.loc[ce_wall_lvl, "ltp"])
+                if not _pe_w.empty:
+                    pe_wall_lvl = int(_pe_w["StrkPric"].iloc[0])
+                    pe_wall_eod_cls = float(_pe_w["ClsPric"].iloc[0])
+                    if pe_wall_lvl in pe_live.index:
+                        pe_wall_oich_val = int(pe_live.loc[pe_wall_lvl, "oich"])
+                        pe_wall_ltp = float(pe_live.loc[pe_wall_lvl, "ltp"])
+
+        ce_break_trigger = int(ce_wall_lvl + round(step * 0.3))
+        pe_break_trigger = int(pe_wall_lvl - round(step * 0.1))
+
+        ce_confirmed = (live_price > ce_wall_lvl) and (ce_wall_oich_val < 0 or ce_wall_ltp > ce_wall_eod_cls)
+        pe_confirmed = (live_price < pe_wall_lvl) and (pe_wall_oich_val < 0 or pe_wall_ltp > pe_wall_eod_cls)
+
+        with one_line_verdict_slot.container():
+            if ce_confirmed:
+                st.success(
+                    f"📢 **VERDICT: BUY CALL ({atm_ce} CE @ ₹{atm_ce_ltp})** — "
+                    f"Spot ({live_price}) broke **{ce_wall_lvl} CE** wall with active Call unwinding / LTP expansion | Target: **{ce_wall_lvl + 2 * step}**"
+                )
+            elif pe_confirmed:
+                st.error(
+                    f"📢 **VERDICT: BUY PUT ({atm_pe} PE @ ₹{atm_pe_ltp})** — "
+                    f"Spot ({live_price}) broke **{pe_wall_lvl} PE** floor with active Put unwinding / LTP expansion | Target: **{pe_wall_lvl - 2 * step}**"
+                )
+            else:
+                st.warning(
+                    f"📢 **VERDICT: NO TRADE (RANGE-BOUND {pe_wall_lvl}–{ce_wall_lvl})** | "
+                    f"**BUY CE ONLY ABOVE {ce_break_trigger}** | **BUY PE ONLY BELOW {pe_break_trigger}**"
+                )
+
     if not live_chain:
         st.info("Enter your Fyers App ID and Access Token in the sidebar to view live intraday & institutional analysis.")
 
@@ -1022,3 +1091,4 @@ with tab_both:
         call_sq,
         put_sq,
     )
+       
