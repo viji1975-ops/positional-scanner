@@ -338,8 +338,8 @@ def render_multi_index_radar(index_config, client_id, token):
 
     if "radar_snapshots" not in st.session_state:
         st.session_state["radar_snapshots"] = {}
-    if "radar_event_tracker" not in st.session_state:
-        st.session_state["radar_event_tracker"] = {}
+    if "radar_event_tracker_v2" not in st.session_state:
+        st.session_state["radar_event_tracker_v2"] = {}
 
     def _get_true_squeeze_time(fyers_client, fyers_sym, direction, trapped_strikes, fallback_time):
         try:
@@ -358,12 +358,12 @@ def render_multi_index_radar(index_config, client_id, token):
                 hdf["dt"] = pd.to_datetime(hdf["ts"], unit="s", utc=True).dt.tz_convert(IST)
                 if direction == "CALL":
                     lvl = min(trapped_strikes)
-                    hit = hdf[hdf["c"] > lvl]
+                    hit = hdf[(hdf["c"] > lvl) | (hdf["h"] > lvl)]
                     if not hit.empty:
                         return hit.iloc[0]["dt"].strftime("%I:%M %p IST")
                 elif direction == "PUT":
                     lvl = max(trapped_strikes)
-                    hit = hdf[hdf["c"] < lvl]
+                    hit = hdf[(hdf["c"] < lvl) | (hdf["l"] < lvl)]
                     if not hit.empty:
                         return hit.iloc[0]["dt"].strftime("%I:%M %p IST")
         except Exception:
@@ -422,37 +422,29 @@ def render_multi_index_radar(index_config, client_id, token):
 
                     atm = round(spot / cfg["step"]) * cfg["step"]
                     ev_key = f"{today_str}_{name}"
-                    prev_ev = st.session_state["radar_event_tracker"].get(ev_key, {"dir": "NONE", "first_time": "—", "count": 0})
+                    prev_ev = st.session_state["radar_event_tracker_v2"].get(ev_key, {"dir": "NONE", "count": 0})
 
                     if not trap_ce.empty:
                         trapped_list = [float(s) for s in trap_ce.index.tolist()]
                         sig = f"🚀 CALL SQUEEZE ({[int(s) for s in trapped_list[:2]]})"
                         strike = f"{int(atm - cfg['step'])} CE"
                         squeeze_count += 1
-                        if prev_ev["dir"] == "CALL":
-                            cnt = prev_ev["count"] + 1
-                            f_time = prev_ev["first_time"]
-                        else:
-                            cnt = 1
-                            f_time = _get_true_squeeze_time(fyers, cfg["fyers"], "CALL", trapped_list, now_time_str)
-                        st.session_state["radar_event_tracker"][ev_key] = {"dir": "CALL", "first_time": f_time, "count": cnt}
+                        cnt = (prev_ev["count"] + 1) if prev_ev["dir"] == "CALL" else 1
+                        f_time = _get_true_squeeze_time(fyers, cfg["fyers"], "CALL", trapped_list, now_time_str)
+                        st.session_state["radar_event_tracker_v2"][ev_key] = {"dir": "CALL", "count": cnt}
                         occurrence_txt = f"🕒 {f_time} (Hit #{cnt})"
                     elif not trap_pe.empty and pcr < 0.85:
                         trapped_list = [float(s) for s in trap_pe.index.tolist()]
                         sig = f"🔻 PUT SQUEEZE ({[int(s) for s in trapped_list[:2]]})"
                         strike = f"{int(atm + cfg['step'])} PE"
                         squeeze_count += 1
-                        if prev_ev["dir"] == "PUT":
-                            cnt = prev_ev["count"] + 1
-                            f_time = prev_ev["first_time"]
-                        else:
-                            cnt = 1
-                            f_time = _get_true_squeeze_time(fyers, cfg["fyers"], "PUT", trapped_list, now_time_str)
-                        st.session_state["radar_event_tracker"][ev_key] = {"dir": "PUT", "first_time": f_time, "count": cnt}
+                        cnt = (prev_ev["count"] + 1) if prev_ev["dir"] == "PUT" else 1
+                        f_time = _get_true_squeeze_time(fyers, cfg["fyers"], "PUT", trapped_list, now_time_str)
+                        st.session_state["radar_event_tracker_v2"][ev_key] = {"dir": "PUT", "count": cnt}
                         occurrence_txt = f"🕒 {f_time} (Hit #{cnt})"
                     else:
                         sig, strike, occurrence_txt = "⚖️ Range-Bound", "—", "—"
-                        st.session_state["radar_event_tracker"][ev_key] = {"dir": "NONE", "first_time": "—", "count": 0}
+                        st.session_state["radar_event_tracker_v2"][ev_key] = {"dir": "NONE", "count": 0}
 
                     rows.append({
                         "Time Slot": chosen_slot,
