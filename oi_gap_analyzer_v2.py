@@ -1082,15 +1082,31 @@ with tab_live:
         )
 
         with one_line_verdict_slot.container():
-            if ce_confirmed:
+            is_late_session = (ist_now.hour > 15) or (ist_now.hour == 15 and ist_now.minute >= 15)
+            if is_late_session:
+                st.warning(
+                    f"⛔ **VERDICT: NO NEW NAKED BUYS (AFTER 3:15 PM IST)** | "
+                    f"Range: **{pe_wall_lvl}–{ce_wall_lvl}** | Manage/exit open intraday trades before 3:30 PM close."
+                )
+            elif ce_confirmed:
+                ce_reason = (
+                    f"EOD Close Reclaim active (`{reclaim_alerts[0].split(' (')[0].replace('**', '')}`)"
+                    if ce_reclaim_hit and live_price <= ce_wall_lvl
+                    else f"Spot ({live_price}) broke **{ce_wall_lvl} CE** wall with active unwinding"
+                )
                 st.success(
                     f"📢 **VERDICT: BUY CALL ({atm_ce} CE @ ₹{atm_ce_ltp})** — "
-                    f"Spot ({live_price}) broke **{ce_wall_lvl} CE** wall with active Call unwinding / LTP expansion | Target: **{ce_wall_lvl + 2 * step}**"
+                    f"{ce_reason} | Target: **{ce_wall_lvl + 2 * step}**"
                 )
             elif pe_confirmed:
+                pe_reason = (
+                    f"EOD Close Reclaim active (`{reclaim_alerts[0].split(' (')[0].replace('**', '')}`)"
+                    if pe_reclaim_hit and live_price >= pe_wall_lvl
+                    else f"Spot ({live_price}) broke **{pe_wall_lvl} PE** floor with active unwinding"
+                )
                 st.error(
                     f"📢 **VERDICT: BUY PUT ({atm_pe} PE @ ₹{atm_pe_ltp})** — "
-                    f"Spot ({live_price}) broke **{pe_wall_lvl} PE** floor with active Put unwinding / LTP expansion | Target: **{pe_wall_lvl - 2 * step}**"
+                    f"{pe_reason} | Target: **{pe_wall_lvl - 2 * step}**"
                 )
             else:
                 st.warning(
