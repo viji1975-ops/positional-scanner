@@ -356,16 +356,34 @@ def render_multi_index_radar(index_config, client_id, token):
             if candles and trapped_strikes:
                 hdf = pd.DataFrame(candles, columns=["ts", "o", "h", "l", "c", "v"])
                 hdf["dt"] = pd.to_datetime(hdf["ts"], unit="s", utc=True).dt.tz_convert(IST)
+                hdf["prev_c"] = hdf["c"].shift(1)
+
                 if direction == "CALL":
                     lvl = min(trapped_strikes)
-                    hit = hdf[(hdf["c"] > lvl) | (hdf["h"] > lvl)]
-                    if not hit.empty:
-                        return hit.iloc[0]["dt"].strftime("%I:%M %p IST")
+                    # 1. Look for an actual upward cross from below/at strike to above strike
+                    cross = hdf[(hdf["prev_c"] <= lvl) & (hdf["c"] > lvl)]
+                    if not cross.empty:
+                        return cross.iloc[-1]["dt"].strftime("%I:%M %p IST")
+                    # 2. If spot stayed above strike all day, find the reversal candle after the morning low
+                    low_idx = hdf["l"].idxmin()
+                    post_low = hdf.loc[low_idx:]
+                    if len(post_low) > 1:
+                        rev = post_low[post_low["c"] > post_low["o"]]
+                        if not rev.empty:
+                            return rev.iloc[0]["dt"].strftime("%I:%M %p IST")
                 elif direction == "PUT":
                     lvl = max(trapped_strikes)
-                    hit = hdf[(hdf["c"] < lvl) | (hdf["l"] < lvl)]
-                    if not hit.empty:
-                        return hit.iloc[0]["dt"].strftime("%I:%M %p IST")
+                    # 1. Look for an actual downward cross from above/at strike to below strike
+                    cross = hdf[(hdf["prev_c"] >= lvl) & (hdf["c"] < lvl)]
+                    if not cross.empty:
+                        return cross.iloc[-1]["dt"].strftime("%I:%M %p IST")
+                    # 2. If spot stayed below strike all day, find the reversal candle after the morning high
+                    high_idx = hdf["h"].idxmax()
+                    post_high = hdf.loc[high_idx:]
+                    if len(post_high) > 1:
+                        rev = post_high[post_high["c"] < post_high["o"]]
+                        if not rev.empty:
+                            return rev.iloc[0]["dt"].strftime("%I:%M %p IST")
         except Exception:
             pass
         return fallback_time
