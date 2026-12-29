@@ -600,8 +600,12 @@ def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
                 else:
                     df_l["Norm_TradeDt"] = "Latest"
 
-                df_l["Norm_Expiry"] = pd.to_datetime(df_l["Expiry Date"], errors="coerce").dt.strftime("%Y-%m-%d").fillna(df_l["Expiry Date"].astype(str))
-
+                df_l["Norm_Expiry"] = (
+                    pd.to_datetime(df_l["Expiry Date"], format="mixed", errors="coerce")
+                    .dt.strftime("%Y-%m-%d")
+                    .fillna(df_l["Expiry Date"].astype(str))
+                )
+                
                 # Map Futures closing prices (FUTCOM) to Options (OPTFUT)
                 fut_rows = df_l[df_l["Instrument Name"] == "FUTCOM"].copy()
                 fut_price_map = {}
