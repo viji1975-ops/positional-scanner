@@ -536,17 +536,16 @@ with log_col2:
         st.session_state.trade_log = []
         st.rerun()
 
-if st.session_state.trade_log:
-    log_df = pd.DataFrame(st.session_state.trade_log)
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Total Signals", len(log_df))
-    m2.metric("⏳ Open", int((log_df["Status"] == "⏳ OPEN").sum()))
-    m3.metric("🎯 Target Hit", int((log_df["Status"] == "🎯 TGT HIT").sum()))
-    m4.metric("🛑 SL Hit", int((log_df["Status"] == "🛑 SL HIT").sum()))
+log_cols = ["Signal Time", "Strike", "Freshness", "Setup", "Entry", "SL", "Target (T1)", "Live LTP", "Status", "Outcome Detail", "Hit Time"]
+log_df = pd.DataFrame(st.session_state.trade_log) if st.session_state.trade_log else pd.DataFrame(columns=log_cols)
 
-    st.dataframe(log_df, use_container_width=True, hide_index=True)
-else:
-    st.caption("No OFA setups triggered yet in this session. New signals will log automatically here with timestamps.")
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Total Signals", len(log_df))
+m2.metric("⏳ Open", int((log_df["Status"] == "⏳ OPEN").sum()) if not log_df.empty else 0)
+m3.metric("🎯 Target Hit", int((log_df["Status"] == "🎯 TGT HIT").sum()) if not log_df.empty else 0)
+m4.metric("🛑 SL Hit", int((log_df["Status"] == "🛑 SL HIT").sum()) if not log_df.empty else 0)
+
+st.dataframe(log_df, use_container_width=True, hide_index=True)
 
 st.divider()
 st.subheader("Live Strike-by-Strike OFA Matrix")
