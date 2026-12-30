@@ -6,6 +6,8 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 import pandas as pd
 import numpy as np
+import json
+import os
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -1573,52 +1575,78 @@ def render_stock_options_action_plan(df_all: pd.DataFrame, client_id: str = "", 
         )
         active_set_label = "Custom_Stocks"
     else:
-        col_set_pick, col_set_edit = st.columns([1.2, 2.8])
-        with col_set_pick:
-            wl_set = st.radio(
-                "Choose Preferred Watchlist Set:",
-                options=["Set 1 (8–10 Stocks)", "Set 2 (8–10 Stocks)"],
-                horizontal=True,
-                key="stk_pref_set_choice",
+        wl_file = "preferred_watchlists.json"
+        fallback_set1 = [
+            "DIVISLAB", "RELIANCE", "HAL", "BOSCHLTD", "HDFCBANK",
+            "ICICIBANK", "SBIN", "BSE", "INFY", "MARUTI",
+        ]
+        fallback_set2 = [
+            "BAJFINANCE", "M&M", "SUNPHARMA", "TATASTEEL", "HINDUNILVR",
+            "KOTAKBANK", "NTPC", "ADANIENT", "PERSISTENT", "OFSS",
+        ]
+
+        # Load saved sets once into session_state
+        if "saved_wl_sets" not in st.session_state:
+            loaded_sets = {"set1": fallback_set1, "set2": fallback_set2}
+            if os.path.exists(wl_file):
+                try:
+                    with open(wl_file, "r", encoding="utf-8") as f:
+                        disk_data = json.load(f)
+                        if isinstance(disk_data.get("set1"), list) and disk_data["set1"]:
+                            loaded_sets["set1"] = disk_data["set1"]
+                        if isinstance(disk_data.get("set2"), list) and disk_data["set2"]:
+                            loaded_sets["set2"] = disk_data["set2"]
+                except Exception:
+                    pass
+            st.session_state["saved_wl_sets"] = loaded_sets
+
+        def _persist_watchlists():
+            try:
+                with open(wl_file, "w", encoding="utf-8") as f:
+                    json.dump(st.session_state["saved_wl_sets"], f, indent=2)
+            except Exception:
+                pass
+
+        wl_set = st.radio(
+            "Choose Preferred Watchlist Set:",
+            options=["Set 1 (8–10 Stocks)", "Set 2 (8–10 Stocks)"],
+            horizontal=True,
+            key="stk_pref_set_choice",
+        )
+
+        avail_set = set(all_stocks_sorted)
+        if wl_set.startswith("Set 1"):
+            valid_default_1 = [s for s in st.session_state["saved_wl_sets"]["set1"] if s in avail_set][:10]
+            if not valid_default_1:
+                valid_default_1 = all_stocks_sorted[:10]
+
+            selected_stocks = st.multiselect(
+                "Preferred Watchlist — Set 1 (Pick 8 to 10 F&O Stocks — Auto-Saved):",
+                options=sorted(all_stocks_sorted),
+                default=valid_default_1,
+                max_selections=10,
+                key="stk_pref_set1_multi",
             )
+            if selected_stocks and selected_stocks != st.session_state["saved_wl_sets"]["set1"]:
+                st.session_state["saved_wl_sets"]["set1"] = list(selected_stocks)
+                _persist_watchlists()
+            active_set_label = "Watchlist_Set_1"
+        else:
+            valid_default_2 = [s for s in st.session_state["saved_wl_sets"]["set2"] if s in avail_set][:10]
+            if not valid_default_2:
+                valid_default_2 = all_stocks_sorted[10:20] or all_stocks_sorted[:10]
 
-        default_set1 = [
-            s for s in [
-                "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "TCS",
-                "SBIN", "BHARTIARTL", "LT", "AXISBANK", "MARUTI",
-            ] if s in all_stocks_sorted
-        ][:10]
-        if len(default_set1) < 8:
-            default_set1 = all_stocks_sorted[:10]
-
-        default_set2 = [
-            s for s in [
-                "BAJFINANCE", "M&M", "SUNPHARMA", "TATASTEEL", "HINDUNILVR",
-                "KOTAKBANK", "NTPC", "ADANIENT", "PERSISTENT", "OFSS",
-            ] if s in all_stocks_sorted
-        ][:10]
-        if len(default_set2) < 8:
-            default_set2 = all_stocks_sorted[10:20] or all_stocks_sorted[:10]
-
-        with col_set_edit:
-            if wl_set.startswith("Set 1"):
-                selected_stocks = st.multiselect(
-                    "Preferred Watchlist — Set 1 (Select 8 to 10 Stocks):",
-                    options=sorted(all_stocks_sorted),
-                    default=default_set1,
-                    max_selections=10,
-                    key="stk_pref_set1_multi",
-                )
-                active_set_label = "Watchlist_Set_1"
-            else:
-                selected_stocks = st.multiselect(
-                    "Preferred Watchlist — Set 2 (Select 8 to 10 Stocks):",
-                    options=sorted(all_stocks_sorted),
-                    default=default_set2,
-                    max_selections=10,
-                    key="stk_pref_set2_multi",
-                )
-                active_set_label = "Watchlist_Set_2"
+            selected_stocks = st.multiselect(
+                "Preferred Watchlist — Set 2 (Pick 8 to 10 F&O Stocks — Auto-Saved):",
+                options=sorted(all_stocks_sorted),
+                default=valid_default_2,
+                max_selections=10,
+                key="stk_pref_set2_multi",
+            )
+            if selected_stocks and selected_stocks != st.session_state["saved_wl_sets"]["set2"]:
+                st.session_state["saved_wl_sets"]["set2"] = list(selected_stocks)
+                _persist_watchlists()
+            active_set_label = "Watchlist_Set_2"
 
     if not selected_stocks:
         st.info("Select at least one F&O stock above to view its Action Plan & Live Watch.")
