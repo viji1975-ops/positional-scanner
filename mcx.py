@@ -1997,6 +1997,153 @@ def _build_mcx_excel_bytes(mcx_plans: list[dict], mcx_date: str) -> bytes:
             p["cheat_sheet_df"].to_excel(writer, sheet_name=p["index"][:31], index=False)
 
     return output.getvalue()
+
+def fetch_fyers_mcx_all_live(
+    client_id: str,
+    access_token: str,
+    mcx_plans: list[dict],
+) -> dict:
+    """Fetches live Futures + ATM CE/PE quotes & exact intraday crossing times for all 7 MCX commodities."""
+    if not FYERS_AVAILABLE or not client_id or not access_token:
+        return {"error": "Fyers SDK not installed or credentials missing."}
+    if not mcx_plans:
+        return {"error": "No MCX plans available."}
+
+    symbols = []
+    sym_map = {}
+
+    for p in mcx_plans:
+        symbol = p["index"]
+        dt = datetime.strptime(p["expiry"].strip(), "%Y-%m-%d")
+        yy_mmm = f"{dt.strftime('%y')}{dt.strftime('%b').upper()}"
+        k_val = p["atm_strike"]
+        k_str = str(int(k_val)) if float(k_val).is_integer() else f"{k_val:g}"
+
+        fut_candidates = []
+        for offset in (0, 1, 2, 3):
+            m_tot = dt.month - 1 + offset
+            y_off = dt.year + (m_tot // 12)
+            m_off = (m_tot % 12) + 1
+            cand_dt = dt.replace(year=y_off, month=m_off, day=1)
+            cand_sym = f"MCX:{symbol}{cand_dt.strftime('%y')}{cand_dt.strftime('%b').upper()}FUT"
+            if cand_sym not in fut_candidates:
+                fut_candidates.append(cand_sym)
+
+        ce_sym = f"MCX:{symbol}{yy_mmm}{k_str}CE"
+        pe_sym = f"MCX:{symbol}{yy_mmm}{k_str}PE"
+
+        symbols.extend(fut_candidates + [ce_sym, pe_sym])
+        sym_map[symbol] = {
+            "futs": fut_candidates,
+            "ce": ce_sym,
+            "pe": pe_sym,
+            "plan": p,
+        }
+
+    unique_symbols = list(dict.fromkeys(symbols))
+
+    try:
+        fyers = fyersModel.FyersModel(
+            client_id=client_id.strip(),
+            token=access_token.strip(),
+            is_async=False,
+            log_path="",
+        )
+        resp = fyers.quotes(data={"symbols": ",".join(unique_symbols)})
+        if resp.get("s") != "ok":
+            return {"error": f"Fyers MCX API Error: {resp.get('message', resp)}"}
+
+        parsed = {}
+        for item in resp.get("d", []):
+            n = item.get("n", "")
+            v = item.get("v", {})
+            parsed[n] = {
+                "ltp": float(v.get("lp", 0.0)),
+                "oi": float(v.get("oi", 0.0)),
+                "vol": float(v.get("volume", 0.0)),
+            }
+
+        now_ist = datetime.now(IST)
+        fetch_time_ist = now_ist.strftime("%d-%b-%Y %I:%M:%S %p IST")
+        today_str = now_ist.strftime("%Y-%m-%d")
+
+        is_weekend = now_ist.weekday() >= 5
+        mins = now_ist.hour * 60 + now_ist.minute
+        outside_mcx = mins < (9 * 60) or mins > (23 * 60 + 30)
+
+        quotes_out = {}
+        any_live_spot = False
+        for symbol, info in sym_map.items():
+            p = info["plan"]
+            l_spot = 0.0
+            active_fut_sym = ""
+            for f_sym in info["futs"]:
+                val = parsed.get(f_sym, {}).get("ltp", 0.0)
+                if val > 0:
+                    l_spot = val
+                    active_fut_sym = f_sym
+                    break
+            if l_spot > 0:
+                any_live_spot = True
+
+            q_ce = parsed.get(info["ce"], {})
+            q_pe = parsed.get(info["pe"], {})
+            l_ce = q_ce.get("ltp", 0.0)
+            l_pe = q_pe.get("ltp", 0.0)
+
+            fut_buy = round(p["naked_ce_be"], 2)
+            fut_sell = round(p["naked_pe_be"], 2)
+            ce_buy = round(p["atm_ce_close"], 2)
+            pe_buy = round(p["atm_pe_close"], 2)
+
+            is_crossed_now = (
+                (l_spot > fut_buy)
+                or (0 < l_spot < fut_sell)
+                or (l_ce > ce_buy and l_ce > 0)
+                or (l_pe > pe_buy and l_pe > 0)
+            )
+
+            exact_time = ""
+            if is_crossed_now and not is_weekend:
+                exact_time = _find_exact_crossing_time(
+                    fyers=fyers,
+                    fut_sym=active_fut_sym,
+                    ce_sym=info["ce"],
+                    pe_sym=info["pe"],
+                    fut_buy=fut_buy,
+                    fut_sell=fut_sell,
+                    ce_buy=ce_buy,
+                    pe_buy=pe_buy,
+                    today_str=today_str,
+                )
+
+            quotes_out[symbol] = {
+                "live_spot": l_spot,
+                "live_ce_ltp": l_ce,
+                "live_pe_ltp": l_pe,
+                "ce_oi_diff": q_ce.get("oi", p["atm_ce_oi"]) - p["atm_ce_oi"],
+                "pe_oi_diff": q_pe.get("oi", p["atm_pe_oi"]) - p["atm_pe_oi"],
+                "ce_ltp_diff": l_ce - p["atm_ce_close"],
+                "pe_ltp_diff": l_pe - p["atm_pe_close"],
+                "exact_crossed_time": exact_time,
+            }
+
+        if is_weekend or outside_mcx or not any_live_spot:
+            is_closed = True
+            exch_time_str = "Last Session EOD Close"
+        else:
+            is_closed = False
+            exch_time_str = fetch_time_ist
+
+        return {
+            "quotes": quotes_out,
+            "fetch_time_ist": fetch_time_ist,
+            "exch_time_ist": exch_time_str,
+            "is_market_closed": is_closed,
+        }
+    except Exception as e:
+        return {"error": str(e)}
+
 # =====================================================================
 # MCX COMMODITIES ACTION PLAN + LIVE WATCH (ALL 7)
 # =====================================================================
