@@ -160,6 +160,7 @@ def start_fyers_ws(client_id: str, access_token: str, symbols: list, tick_store:
             bar["delta"] = bar["buy_vol"] - bar["sell_vol"]
 
             # Track aggressive stacked buy ticks (imbalance bursts)
+            bar["buy_imbalance_ticks"] = bar.get("buy_imbalance_ticks", 0)
             if buy_v > 0 and sell_v == 0 and ltp > prev["ltp"]:
                 bar["buy_imbalance_ticks"] += 1
 
@@ -345,13 +346,14 @@ def analyze_strike_pair(strike: int):
         for idx, row in df.iterrows():
             b_time = row["dt"]
             if b_time in live_bars:
-                df.at[idx, "buy_vol"] = live_bars[b_time]["buy_vol"]
-                df.at[idx, "sell_vol"] = live_bars[b_time]["sell_vol"]
-                df.at[idx, "delta"] = live_bars[b_time]["delta"]
-                df.at[idx, "imb_ticks"] = live_bars[b_time]["buy_imbalance_ticks"]
-                df.at[idx, "high"] = max(row["high"], live_bars[b_time]["high"])
-                df.at[idx, "low"] = min(row["low"], live_bars[b_time]["low"])
-                df.at[idx, "close"] = live_bars[b_time]["close"]
+                bar_data = live_bars[b_time]
+                df.at[idx, "buy_vol"] = bar_data.get("buy_vol", df.at[idx, "buy_vol"])
+                df.at[idx, "sell_vol"] = bar_data.get("sell_vol", df.at[idx, "sell_vol"])
+                df.at[idx, "delta"] = bar_data.get("delta", df.at[idx, "delta"])
+                df.at[idx, "imb_ticks"] = bar_data.get("buy_imbalance_ticks", 0)
+                df.at[idx, "high"] = max(row["high"], bar_data.get("high", row["high"]))
+                df.at[idx, "low"] = min(row["low"], bar_data.get("low", row["low"]))
+                df.at[idx, "close"] = bar_data.get("close", row["close"])
 
         # Calculate Intraday Cumulative Delta (resets at start of today)
         today_mask = df["date_only"] == today_str
