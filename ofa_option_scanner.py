@@ -404,10 +404,17 @@ for s in strikes:
         )
         freshness = "🔥 FRESH" if is_first_reversal else "⚡ CONTINUATION"
 
-        # SETUP 1: ABSORPTION BASE
-        if is_green and curr["delta"] < 0 and curr["low"] >= prior_3_low and opp_red:
+        # SETUP 1: ABSORPTION BASE (Only fires when price breaks prior bar high + Cum Delta > 0 or ST Bullish)
+        if (
+            is_green
+            and curr["delta"] < 0
+            and curr["low"] >= prior_3_low
+            and curr["close"] > prev["high"]
+            and (curr["st_dir"] == 1 or curr["cum_delta"] > 0)
+            and opp_red
+        ):
             setup_tag = "1. ABSORPTION BASE"
-            entry_val = round(curr["high"], 1)
+            entry_val = round(curr["close"], 1)
             sl_val = round(prior_3_low, 1)
             t1_val = round(entry_val + (entry_val - sl_val) * 1.5, 1)
 
