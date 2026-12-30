@@ -127,7 +127,7 @@ def render_fyers_sidebar() -> tuple[str, str]:
                 key="fyers_redirected_url_input",
             )
 
-            if st.button("Generate Access Token", use_container_width=True):
+            if st.button("Generate Access Token", width="stretch"):
                 if not client_id.strip() or not secret_id.strip():
                     st.error("Please enter both Fyers App ID and Fyers Secret ID.")
                 else:
@@ -291,6 +291,7 @@ def fetch_fyers_live_status(
     except Exception as e:
         return {"error": str(e)}
 
+
 def fetch_fyers_stock_watchlist_live(
     client_id: str,
     access_token: str,
@@ -309,7 +310,6 @@ def fetch_fyers_stock_watchlist_live(
         sym = p["index"]
         dt = datetime.strptime(p["expiry"].strip(), "%Y-%m-%d")
         yy_mmm = f"{dt.strftime('%y')}{dt.strftime('%b').upper()}"
-        # Format strike cleanly (handles both integer strikes like 13400 and decimal strikes like 92.5)
         k_val = p["atm_strike"]
         k_str = str(int(k_val)) if float(k_val).is_integer() else f"{k_val:g}"
 
@@ -391,6 +391,7 @@ def fetch_fyers_stock_watchlist_live(
     except Exception as e:
         return {"error": str(e)}
 
+
 # =====================================================================
 # CORE EOD ANALYTICS ENGINE
 # =====================================================================
@@ -442,13 +443,15 @@ def read_csv_or_zip(uploaded_file) -> list[pd.DataFrame]:
 
     return dfs
 
+
 @st.cache_data(show_spinner="Parsing NSE/BSE Bhavcopy...")
 def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
     frames = []
 
     for up_file in uploaded_files:
-        up_file.seek(0)  # <--- Add this line
+        up_file.seek(0)
         raw_list = read_csv_or_zip(up_file)
+        for raw in raw_list:
             if "FinInstrmTp" not in raw.columns or "OptnTp" not in raw.columns:
                 continue
 
@@ -505,8 +508,11 @@ def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
     )
     return combined
 
+
 MCX_TARGET_SYMBOLS = ["CRUDEOIL", "CRUDEOILM", "NATURALGAS", "GOLD", "GOLDM", "SILVER", "SILVERM"]
 
+
+@st.cache_data(show_spinner="Parsing MCX Bhavcopy...")
 def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
     """
     Universal parser for MCX Bhavcopy (.csv or .zip):
@@ -516,6 +522,7 @@ def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
     frames = []
 
     for up_file in uploaded_files:
+        up_file.seek(0)
         raw_list = read_csv_or_zip(up_file)
         for raw in raw_list:
             cols = set(raw.columns)
@@ -534,13 +541,12 @@ def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
                 df_u["XpryDt"] = df_u["XpryDt"].astype(str).str.strip()
                 df_u["TradDt"] = df_u["TradDt"].astype(str).str.strip() if "TradDt" in cols else "Latest"
 
-                # Extract Futures prices (FUTCOM / FU / IDF) as fallback underlying spot
                 fut_rows = df_u[df_u["FinInstrmTp"].isin(["FUTCOM", "FU", "IDF", "STF"])].copy()
                 fut_price_map = {}
                 if not fut_rows.empty:
                     fut_rows["ClsPric_num"] = pd.to_numeric(fut_rows["ClsPric"], errors="coerce").fillna(0.0)
                     for _, fr in fut_rows.iterrows():
-                        key = (fr["TradDt"], fr["TckrSymb"], fr["XpryDt"][:7])  # Match YYYY-MM
+                        key = (fr["TradDt"], fr["TckrSymb"], fr["XpryDt"][:7])
                         if fr["ClsPric_num"] > 0:
                             fut_price_map[key] = fr["ClsPric_num"]
 
@@ -594,7 +600,6 @@ def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
                     continue
 
                 df_l["Instrument Name"] = df_l["Instrument Name"].astype(str).str.strip().str.upper()
-                # Normalize date strings to YYYY-MM-DD
                 trade_dt_col = "Date" if "Date" in cols else ("Trade Date" if "Trade Date" in cols else None)
                 if trade_dt_col:
                     df_l["Norm_TradeDt"] = pd.to_datetime(df_l[trade_dt_col], errors="coerce").dt.strftime("%Y-%m-%d").fillna("Latest")
@@ -606,8 +611,7 @@ def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
                     .dt.strftime("%Y-%m-%d")
                     .fillna(df_l["Expiry Date"].astype(str))
                 )
-                
-                # Map Futures closing prices (FUTCOM) to Options (OPTFUT)
+
                 fut_rows = df_l[df_l["Instrument Name"] == "FUTCOM"].copy()
                 fut_price_map = {}
                 if not fut_rows.empty:
@@ -639,7 +643,6 @@ def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
                 oi_chg = pd.to_numeric(opt_rows[oichg_col], errors="coerce").fillna(0) if oichg_col else pd.Series(0, index=opt_rows.index)
 
                 if val_col:
-                    # Convert Value(Lacs) to Crores (/ 100)
                     cr_val = pd.to_numeric(opt_rows[val_col], errors="coerce").fillna(0.0) / 100.0
                 else:
                     cr_val = (close_price * vol) / 1e7
@@ -682,6 +685,7 @@ def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
     )
     return combined
 
+
 def filter_strike_window(sub: pd.DataFrame, strike_window: str) -> tuple[pd.DataFrame, float, float]:
     spot = float(sub["Spot"].iloc[0]) if sub["Spot"].iloc[0] > 0 else float(sub["Strike"].median())
     strikes = sorted(sub["Strike"].unique())
@@ -700,6 +704,7 @@ def filter_strike_window(sub: pd.DataFrame, strike_window: str) -> tuple[pd.Data
     return filtered, spot, atm_strike
 
 
+@st.cache_data
 def analyze_index_action_plan(
     df: pd.DataFrame, index_name: str, selected_expiry: str, strike_window: str
 ) -> dict:
@@ -868,7 +873,7 @@ def render_live_fyers_validator(plan: dict, client_id: str, access_token: str):
 
     col_btn, col_info = st.columns([1, 3])
     with col_btn:
-        refresh_live = st.button("🔄 Fetch Live Fyers Quotes", type="primary", use_container_width=True)
+        refresh_live = st.button("🔄 Fetch Live Fyers Quotes", type="primary", width="stretch")
     with col_info:
         st.caption(
             f"Monitors Live Spot + ATM `{int(plan['atm_strike'])} CE` (EOD: ₹{plan['atm_ce_close']:.2f}) & "
@@ -1077,7 +1082,7 @@ def render_multiday_comparison(
         "OI_Shift_Lakh": "Multi-Day OI Shift (L)",
     })
 
-    st.dataframe(display_df, use_container_width=True, hide_index=True)
+    st.dataframe(display_df, width="stretch", hide_index=True)
 
 
 # =====================================================================
@@ -1115,7 +1120,7 @@ def render_deep_study_sheet(
                 {"Activity Term": "Short Covering", "Price (Chg%)": "Positive (+)", "OI (OI_Chg)": "Negative (-)", "Institutional Action": "Trapped option sellers buying back shorts at a loss, fueling sharp spikes."},
                 {"Activity Term": "Long Unwinding", "Price (Chg%)": "Negative (-)", "OI (OI_Chg)": "Negative (-)", "Institutional Action": "Option buyers booking profits or cutting losses, reducing open contracts."},
             ])
-            st.dataframe(ref_terms, use_container_width=True, hide_index=True)
+            st.dataframe(ref_terms, width="stretch", hide_index=True)
 
         with c_act2:
             st.markdown("#### High-Probability CE & PE Combinations")
@@ -1164,7 +1169,7 @@ def render_deep_study_sheet(
 
         if bg_rows:
             st.markdown(f"**1. Immediate 3-Strike Battleground Around Spot (`{spot:,.2f}`)**")
-            st.dataframe(pd.DataFrame(bg_rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(bg_rows), width="stretch", hide_index=True)
 
         st.markdown(f"**2. Exact Writer Breakeven & Trap Zones for `{int(atm)}` Strike (`Straddle: {plan['straddle_prem']:.2f} pts`)**")
         trap_matrix = pd.DataFrame([
@@ -1199,7 +1204,7 @@ def render_deep_study_sheet(
                 "Market Significance Next Session": "Straddle writers hit max loss; triggers Put writer panic unwinding.",
             },
         ])
-        st.dataframe(trap_matrix, use_container_width=True, hide_index=True)
+        st.dataframe(trap_matrix, width="stretch", hide_index=True)
 
     # MODULE 3
     with st.expander(f"💰 Module 3: Top-10 {idx_name} Contracts by Institutional Turnover (`Cr`)", expanded=True):
@@ -1241,7 +1246,7 @@ def render_deep_study_sheet(
                 "Activity": top10_turn["Activity"],
                 "Institutional Role": top10_turn.apply(assign_turn_role, axis=1),
             })
-            st.dataframe(top10_display, use_container_width=True, hide_index=True)
+            st.dataframe(top10_display, width="stretch", hide_index=True)
 
             ce_squeeze_strikes = top10_turn[top10_turn["Option_Type"] == "CE"]
             pe_break_strikes = top10_turn[top10_turn["Option_Type"] == "PE"]
@@ -1279,7 +1284,7 @@ def render_deep_study_sheet(
             {"Metric": "Strongest Put Floor", "Value": f"{s_pe_txt} | Net PE Chg: {plan['net_pe_oi_chg']/1e5:+.2f}L", "Institutional Interpretation": "Primary downside support defense across the selected window."},
             {"Metric": "Strongest Call Wall", "Value": f"{s_ce_txt} | Net CE Chg: {plan['net_ce_oi_chg']/1e5:+.2f}L", "Institutional Interpretation": "Primary positional resistance ceiling across the selected window."},
         ])
-        st.dataframe(macro_tbl, use_container_width=True, hide_index=True)
+        st.dataframe(macro_tbl, width="stretch", hide_index=True)
 
         if not drill_add.empty:
             def classify_oi_action(pct):
@@ -1312,7 +1317,7 @@ def render_deep_study_sheet(
                 "OI_ACTION": drill_add["OI_CHG_%"].apply(classify_oi_action),
                 "Strategic Purpose": drill_add.apply(assign_strategic_purpose, axis=1),
             })
-            st.dataframe(drill_display, use_container_width=True, hide_index=True)
+            st.dataframe(drill_display, width="stretch", hide_index=True)
 
     # MODULE 5
     with st.expander(f"📝 Module 5: Post-EOD Outcome Review — How `{selected_date}` Levels Played Out", expanded=True):
@@ -1351,8 +1356,9 @@ def render_deep_study_sheet(
             )
             st.info(msg_latest)
 
+
 # =====================================================================
-# F&O STOCKS 3-CARD ACTION PLAN (IMAGE 2 LAYOUT ONLY)
+# F&O STOCKS 3-CARD ACTION PLAN
 # =====================================================================
 def render_stock_options_action_plan(df_all: pd.DataFrame, client_id: str = "", access_token: str = ""):
     """Renders ONLY the 3-card Action Plan (Chop Zone, Buy CE, Buy PE) for F&O Stocks."""
@@ -1438,7 +1444,6 @@ def render_stock_options_action_plan(df_all: pd.DataFrame, client_id: str = "", 
         st.info("Select at least one F&O stock above to view its 3-card Action Plan.")
         return
 
-    # Pre-compute plans for selected stocks
     computed_plans = []
     for sym in selected_stocks:
         sym_expiries = sorted(df_stk_dt[df_stk_dt["Index"] == sym]["Expiry"].unique())
@@ -1453,7 +1458,6 @@ def render_stock_options_action_plan(df_all: pd.DataFrame, client_id: str = "", 
                 continue
         computed_plans.append(plan)
 
-    # Fyers Live Validator Bar specifically for Mode 4: Preferred Watchlist (2 to 5)
     live_watchlist_data = None
     if filter_mode.startswith("4)") and computed_plans:
         col_lbtn, col_ltxt = st.columns([1.3, 2.7])
@@ -1461,7 +1465,7 @@ def render_stock_options_action_plan(df_all: pd.DataFrame, client_id: str = "", 
             run_stk_live = st.button(
                 "⚡ Fetch Live Fyers Quotes (Watchlist)",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 key="btn_stk_watchlist_live",
             )
         with col_ltxt:
@@ -1502,7 +1506,6 @@ def render_stock_options_action_plan(df_all: pd.DataFrame, client_id: str = "", 
             f"ATM: `{plan['atm_strike']:g}` | Regime: **{plan['regime']}** (`{plan['primary_bias']}`)"
         )
 
-        # Render Live Fyers Verdict Strip for this stock if live data is loaded in Mode 4
         if filter_mode.startswith("4)") and live_watchlist_data and sym in live_watchlist_data.get("stocks", {}):
             sq = live_watchlist_data["stocks"][sym]
             l_spot = sq["live_spot"]
@@ -1566,6 +1569,8 @@ def render_stock_options_action_plan(df_all: pd.DataFrame, client_id: str = "", 
                 f"- **Target 1:** `{plan['lower_straddle_trap']:,.2f}` (Full Straddle Trap)\n"
                 f"- **Target 2:** `{plan['ultimate_pe_wall']:,.2f}` (Major Put Floor)"
             )
+
+
 # =====================================================================
 # MCX COMMODITIES ACTION PLAN + LIVE FYERS VALIDATOR
 # =====================================================================
@@ -1588,7 +1593,14 @@ def fetch_fyers_mcx_live(
     yy_mmm = f"{dt.strftime('%y')}{dt.strftime('%b').upper()}"
     k_str = str(int(atm_strike)) if float(atm_strike).is_integer() else f"{atm_strike:g}"
 
+    # Also build next-month YYMMM in case Futures contract expires in the following month
+    next_month = 1 if dt.month == 12 else dt.month + 1
+    next_year = dt.year + 1 if dt.month == 12 else dt.year
+    next_dt = dt.replace(year=next_year, month=next_month, day=1)
+    next_yy_mmm = f"{next_dt.strftime('%y')}{next_dt.strftime('%b').upper()}"
+
     fut_sym = f"MCX:{symbol}{yy_mmm}FUT"
+    alt_fut_sym = f"MCX:{symbol}{next_yy_mmm}FUT"
     ce_sym = f"MCX:{symbol}{yy_mmm}{k_str}CE"
     pe_sym = f"MCX:{symbol}{yy_mmm}{k_str}PE"
 
@@ -1599,17 +1611,17 @@ def fetch_fyers_mcx_live(
             is_async=False,
             log_path="",
         )
-        resp = fyers.quotes(data={"symbols": f"{fut_sym},{ce_sym},{pe_sym}"})
+        resp = fyers.quotes(data={"symbols": f"{fut_sym},{alt_fut_sym},{ce_sym},{pe_sym}"})
         if resp.get("s") != "ok":
             return {"error": f"Fyers MCX API Error: {resp.get('message', resp)}"}
 
         parsed = {}
-        opt_ts = 0
+        latest_ts = 0
         for item in resp.get("d", []):
             n = item.get("n", "")
             v = item.get("v", {})
-            if n != fut_sym and v.get("tt"):
-                opt_ts = max(opt_ts, int(v.get("tt", 0)))
+            if v.get("tt"):
+                latest_ts = max(latest_ts, int(v.get("tt", 0)))
             parsed[n] = {
                 "ltp": float(v.get("lp", 0.0)),
                 "oi": float(v.get("oi", 0.0)),
@@ -1619,30 +1631,31 @@ def fetch_fyers_mcx_live(
         now_ist = datetime.now(IST)
         fetch_time_ist = now_ist.strftime("%d-%b-%Y %I:%M:%S %p IST")
 
-        live_spot = parsed.get(fut_sym, {}).get("ltp", 0.0)
+        live_spot = parsed.get(fut_sym, {}).get("ltp", 0.0) or parsed.get(alt_fut_sym, {}).get("ltp", 0.0)
+        fut_vol = parsed.get(fut_sym, {}).get("vol", 0.0) + parsed.get(alt_fut_sym, {}).get("vol", 0.0)
         live_ce_ltp = parsed.get(ce_sym, {}).get("ltp", 0.0)
         live_pe_ltp = parsed.get(pe_sym, {}).get("ltp", 0.0)
         live_ce_oi = parsed.get(ce_sym, {}).get("oi", eod_ce_oi)
         live_pe_oi = parsed.get(pe_sym, {}).get("oi", eod_pe_oi)
-        live_vol = parsed.get(ce_sym, {}).get("vol", 0.0) + parsed.get(pe_sym, {}).get("vol", 0.0)
+        opt_vol = parsed.get(ce_sym, {}).get("vol", 0.0) + parsed.get(pe_sym, {}).get("vol", 0.0)
 
         # MCX hours: Mon–Fri 09:00 AM to 11:30 PM IST
         is_weekend = now_ist.weekday() >= 5
         mins = now_ist.hour * 60 + now_ist.minute
         outside_mcx = mins < (9 * 60) or mins > (23 * 60 + 30)
-        no_vol = live_vol == 0
+        no_activity = (fut_vol + opt_vol) == 0
 
-        if opt_ts > 0:
-            exch_dt = datetime.fromtimestamp(opt_ts, tz=IST)
+        if latest_ts > 0:
+            exch_dt = datetime.fromtimestamp(latest_ts, tz=IST)
             if exch_dt.hour == 5 and exch_dt.minute == 30 and exch_dt.second == 0:
                 exch_time_str = "Last Session EOD Close"
                 is_closed = True
             else:
                 exch_time_str = exch_dt.strftime("%d-%b-%Y %I:%M:%S %p IST")
-                is_closed = (exch_dt.date() < now_ist.date()) or no_vol
+                is_closed = (exch_dt.date() < now_ist.date()) or no_activity
         else:
-            exch_time_str = fetch_time_ist if not (is_weekend or outside_mcx or no_vol) else "Last Session EOD Close"
-            is_closed = is_weekend or outside_mcx or no_vol
+            exch_time_str = fetch_time_ist if not (is_weekend or outside_mcx or no_activity) else "Last Session EOD Close"
+            is_closed = is_weekend or outside_mcx or no_activity
 
         return {
             "live_spot": live_spot,
@@ -1658,6 +1671,7 @@ def fetch_fyers_mcx_live(
         }
     except Exception as e:
         return {"error": str(e)}
+
 
 def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_token: str = ""):
     if df_mcx.empty:
@@ -1708,11 +1722,10 @@ def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_tok
     if not plan:
         return
 
-    # Live Fyers MCX Validator
     if client_id and access_token:
         c_b, c_t = st.columns([1.2, 2.8])
         with c_b:
-            run_mcx_live = st.button(f"🔄 Fetch Live MCX {selected_mcx}", type="primary", use_container_width=True)
+            run_mcx_live = st.button(f"🔄 Fetch Live MCX {selected_mcx}", type="primary", width="stretch")
         with c_t:
             st.caption(f"Monitors `MCX:{selected_mcx}` Futures + ATM `{plan['atm_strike']:g} CE/PE` (MCX Hours: 09:00 AM – 11:30 PM IST).")
 
@@ -1755,7 +1768,6 @@ def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_tok
                     m4.metric("Verdict", "WAIT / CHOP", occ)
                     st.info(f"⛔ **STAY OUT / WAIT FOR CONFIRMATION ({occ}):** Futures (`{l_spot:,.2f}`) vs Breakevens (`{plan['naked_pe_be']:,.2f}` – `{plan['naked_ce_be']:,.2f}`).")
 
-    # Summary Metrics + 3 Action Cards + Charts + Cheat-Sheet
     c1, c2, c3, c4 = st.columns(4)
     c1.metric(f"{selected_mcx} Futures Close", f"{plan['spot']:,.2f}", f"Max Pain: {plan['max_pain']:g}")
     c2.metric(f"ATM {plan['atm_strike']:g} Straddle", f"{plan['straddle_prem']:.2f} pts", f"PCR: {plan['pcr']}")
@@ -1786,10 +1798,11 @@ def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_tok
         )
 
     render_oi_charts(plan["filtered_sub"], plan["atm_strike"], selected_mcx, mcx_window)
-    st.dataframe(plan["cheat_sheet_df"], use_container_width=True, hide_index=True)
+    st.dataframe(plan["cheat_sheet_df"], width="stretch", hide_index=True)
+
 
 # =====================================================================
-# MAIN RENDERER (WITH SEPARATE TABS — EXISTING LAYOUT PRESERVED)
+# MAIN RENDERER
 # =====================================================================
 def render_combined_action_plan(df: pd.DataFrame, client_id: str = "", access_token: str = ""):
     st.markdown("---")
@@ -1961,12 +1974,13 @@ def render_combined_action_plan(df: pd.DataFrame, client_id: str = "", access_to
 
             st.dataframe(
                 plan["cheat_sheet_df"],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
     with tab_study:
         render_deep_study_sheet(df, df_date, plan, selected_date, strike_window)
+
 
 # =====================================================================
 # STANDALONE RUNNER
