@@ -330,10 +330,18 @@ def analyze_strike_pair(strike: int):
 
     return results
 
+# ---------------------------------------------------------
+# 7. EVALUATE SETUPS, LOCK LEVELS & TRACK TGT / SL HITS
+# ---------------------------------------------------------
+if "tracked_trades" not in st.session_state:
+    st.session_state.tracked_trades = {}
 
-# ---------------------------------------------------------
-# 7. EVALUATE SETUPS, TARGETS & RANK TOP STRIKE PICK
-# ---------------------------------------------------------
+# Reset tracked trades if index or expiry changes
+current_context = f"{index_choice}_{expiry_prefix}"
+if st.session_state.get("trade_context") != current_context:
+    st.session_state.tracked_trades = {}
+    st.session_state.trade_context = current_context
+
 scanner_rows = []
 
 for s in strikes:
@@ -353,71 +361,134 @@ for s in strikes:
         opp_curr = df_opp.iloc[-1]
         opp_prev = df_opp.iloc[-2]
 
+        contract_key = f"{s} {active_leg}"
         is_green = curr["close"] > curr["open"]
         opp_red = opp_curr["close"] < opp_curr["open"]
         prior_3_high = df_act.iloc[-4:-1]["high"].max()
         prior_3_low = df_act.iloc[-4:-1]["low"].min()
 
         setup_tag = "WAIT"
-        action_note = "-"
-        freshness = "-"
-        efficiency_score = round(curr["delta"] / max(curr["close"], 1), 0)
+        entry_val, sl_val, t1_val = None, None, None
+        efficiency_score = int(round(curr["delta"] / max(curr["close"], 1), 0))
 
-        # Check if breakout just started on current bar vs continuing
-        just_flipped = (prev["st_dir"] == -1 and curr["st_dir"] == 1) or (prev["close"] <= prior_3_high < curr["close"])
-        freshness = "🔥 FRESH" if just_flipped else "⚡ ACTIVE"
+        # Strict First-Bar Reversal Check
+        is_first_reversal = (
+            (prev["st_dir"] == -1 and curr["st_dir"] == 1) or
+            (prev["cum_delta"] <= 0 and curr["cum_delta"] > 0)
+        )
+        freshness = "🔥 FRESH" if is_first_reversal else "⚡ CONTINUATION"
 
         # SETUP 1: ABSORPTION BASE
         if is_green and curr["delta"] < 0 and curr["low"] >= prior_3_low and opp_red:
             setup_tag = "1. ABSORPTION BASE"
-            entry = curr["high"]
-            sl = prior_3_low
-            t1 = entry + (entry - sl) * 1.5
-            action_note = f"Buy > {entry:.1f} | SL {sl:.1f} | T1 {t1:.1f}"
+            entry_val = round(curr["high"], 1)
+            sl_val = round(prior_3_low, 1)
+            t1_val = round(entry_val + (entry_val - sl_val) * 1.5, 1)
 
         # SETUP 2: INITIATION BREAKOUT + SUPERTREND FLIP
         if curr["close"] > prior_3_high and curr["st_dir"] == 1 and opp_curr["close"] < opp_prev["low"]:
             setup_tag = "2. BREAKOUT + ST FLIP"
-            entry = curr["close"]
-            sl = prev["low"]
-            t1 = entry + (entry - sl) * 1.5
-            action_note = f"Enter {entry:.1f} | SL {sl:.1f} | T1 {t1:.1f}"
+            entry_val = round(curr["close"], 1)
+            sl_val = round(prev["low"], 1)
+            t1_val = round(entry_val + (entry_val - sl_val) * 1.5, 1)
 
         # SETUP 3: DELTA SURGE MOMENTUM
         if is_green and curr["st_dir"] == 1 and curr["delta"] > 0 and curr["delta"] > abs(prev["delta"]) * 1.5 and opp_red:
             setup_tag = "3. DELTA SURGE"
-            entry = curr["close"]
-            sl = prev["low"]
-            t1 = entry + (entry - sl) * 1.5
-            action_note = f"Mom {entry:.1f} | SL {sl:.1f} | T1 {t1:.1f}"
+            entry_val = round(curr["close"], 1)
+            sl_val = round(prev["low"], 1)
+            t1_val = round(entry_val + (entry_val - sl_val) * 1.5, 1)
+
+        # Lock new signal into session_state if not already tracked (or if previous trade closed)
+        existing = st.session_state.tracked_trades.get(contract_key)
+        if setup_tag != "WAIT" and (existing is None or existing["outcome"] in ["🎯 TGT HIT", "🛑 SL HIT"]):
+            st.session_state.tracked_trades[contract_key] = {
+                "setup": setup_tag,
+                "entry": entry_val,
+                "sl": sl_val,
+                "t1": t1_val,
+                "trigger_time": curr["dt"].strftime("%H:%M"),
+                "outcome": "⏳ IN TRADE"
+            }
+
+        # Evaluate Live Outcome against Locked Entry / SL / T1
+        trade_rec = st.session_state.tracked_trades.get(contract_key)
+        outcome_badge = "-"
+        action_note = "-"
+        display_setup = setup_tag
+
+        if trade_rec:
+            e_px, sl_px, t1_px = trade_rec["entry"], trade_rec["sl"], trade_rec["t1"]
+            ltp = curr["close"]
+            bar_hi = curr["high"]
+            bar_lo = curr["low"]
+
+            if trade_rec["outcome"] == "⏳ IN TRADE":
+                if bar_hi >= t1_px or ltp >= t1_px:
+                    pts = round(t1_px - e_px, 1)
+                    trade_rec["outcome"] = f"🎯 TGT HIT (+{pts} pts)"
+                elif bar_lo <= sl_px or ltp <= sl_px:
+                    pts = round(e_px - sl_px, 1)
+                    trade_rec["outcome"] = f"🛑 SL HIT (-{pts} pts)"
+
+            outcome_badge = trade_rec["outcome"]
+            display_setup = f"{trade_rec['setup']} ({trade_rec['trigger_time']})"
+            action_note = f"Entry {e_px:.1f} | SL {sl_px:.1f} | T1 {t1_px:.1f}"
 
         scanner_rows.append({
-            "Strike": f"{s} {active_leg}",
+            "Strike": contract_key,
             "LTP": round(curr["close"], 2),
             "5m Bar Delta": int(curr["delta"]),
             "Cum Delta (CΔ)": int(curr["cum_delta"]),
-            "Flow Score": int(efficiency_score),
+            "Flow Score": efficiency_score,
             "Supertrend": "BULLISH" if curr["st_dir"] == 1 else "BEARISH",
             "Opp Leg": f"{opp_leg} {opp_curr['close']:.1f} ({'RED' if opp_red else 'GREEN'})",
-            "Status": freshness if setup_tag != "WAIT" else "-",
-            "OFA Setup Signal": setup_tag,
-            "Trade Plan (Entry / SL / T1)": action_note
+            "Freshness": freshness if (setup_tag != "WAIT" or trade_rec) else "-",
+            "OFA Setup Signal": display_setup,
+            "Trade Plan (Entry / SL / T1)": action_note,
+            "Trade Outcome": outcome_badge
         })
 
 scan_df = pd.DataFrame(scanner_rows)
 
 if not scan_df.empty:
-    active_signals = scan_df[scan_df["OFA Setup Signal"] != "WAIT"].sort_values(by="Flow Score", ascending=False)
+    # Add a Clear Completed Trades button
+    hdr_col1, hdr_col2 = st.columns([4, 1])
+    with hdr_col2:
+        if st.button("Reset Closed Trades", use_container_width=True):
+            st.session_state.tracked_trades = {
+                k: v for k, v in st.session_state.tracked_trades.items() if v["outcome"] == "⏳ IN TRADE"
+            }
+            st.rerun()
+
+    active_signals = scan_df[scan_df["OFA Setup Signal"] != "WAIT"].copy()
+
     if not active_signals.empty:
-        top_pick = active_signals.iloc[0]
-        st.success(
-            f"Found {len(active_signals)} Active Setup(s) | 🏆 Top Institutional Pick: "
-            f"**{top_pick['Strike']}** @ **{top_pick['LTP']}** (5m Delta: {top_pick['5m Bar Delta']:+,} | {top_pick['Trade Plan (Entry / SL / T1)']})"
-        )
+        # Prioritize OPEN trades first, then 🔥 FRESH reversals, then highest Flow Score
+        active_signals["is_open"] = active_signals["Trade Outcome"].str.contains("IN TRADE", na=False)
+        active_signals["is_fresh"] = active_signals["Freshness"].str.contains("FRESH", na=False)
+        active_signals = active_signals.sort_values(
+            by=["is_open", "is_fresh", "Flow Score"],
+            ascending=[False, False, False]
+        ).drop(columns=["is_open", "is_fresh"])
+
+        open_trades = active_signals[active_signals["Trade Outcome"].str.contains("IN TRADE", na=False)]
+        if not open_trades.empty:
+            top_pick = open_trades.iloc[0]
+            st.success(
+                f"Active Signals: {len(active_signals)} | 🏆 Top Open Pick ({top_pick['Freshness']}): "
+                f"**{top_pick['Strike']}** @ **{top_pick['LTP']}** "
+                f"(5m Delta: {top_pick['5m Bar Delta']:+,} | {top_pick['Trade Plan (Entry / SL / T1)']})"
+            )
+        else:
+            st.info("All triggered trades have hit Target or SL. Waiting for next fresh setup...")
+
         st.dataframe(active_signals, use_container_width=True, hide_index=True)
 
     st.subheader("Live Strike-by-Strike OFA Matrix")
     st.dataframe(scan_df, use_container_width=True, hide_index=True)
+
+
 
 
 
