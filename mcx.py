@@ -1664,20 +1664,23 @@ def fetch_fyers_mcx_all_live(
         k_val = p["atm_strike"]
         k_str = str(int(k_val)) if float(k_val).is_integer() else f"{k_val:g}"
 
-        next_month = 1 if dt.month == 12 else dt.month + 1
-        next_year = dt.year + 1 if dt.month == 12 else dt.year
-        next_dt = dt.replace(year=next_year, month=next_month, day=1)
-        next_yy_mmm = f"{next_dt.strftime('%y')}{next_dt.strftime('%b').upper()}"
+        # Build +1 month and +2 months YYMMM fallbacks (needed for bi-monthly GOLD/SILVER futures)
+        fut_candidates = []
+        for offset in (0, 1, 2):
+            m_tot = dt.month - 1 + offset
+            y_off = dt.year + (m_tot // 12)
+            m_off = (m_tot % 12) + 1
+            cand_dt = dt.replace(year=y_off, month=m_off, day=1)
+            cand_sym = f"MCX:{symbol}{cand_dt.strftime('%y')}{cand_dt.strftime('%b').upper()}FUT"
+            if cand_sym not in fut_candidates:
+                fut_candidates.append(cand_sym)
 
-        fut_sym = f"MCX:{symbol}{yy_mmm}FUT"
-        alt_fut_sym = f"MCX:{symbol}{next_yy_mmm}FUT"
         ce_sym = f"MCX:{symbol}{yy_mmm}{k_str}CE"
         pe_sym = f"MCX:{symbol}{yy_mmm}{k_str}PE"
 
-        symbols.extend([fut_sym, alt_fut_sym, ce_sym, pe_sym])
+        symbols.extend(fut_candidates + [ce_sym, pe_sym])
         sym_map[symbol] = {
-            "fut": fut_sym,
-            "alt_fut": alt_fut_sym,
+            "futs": fut_candidates,
             "ce": ce_sym,
             "pe": pe_sym,
             "plan": p,
@@ -1720,9 +1723,15 @@ def fetch_fyers_mcx_all_live(
         any_live_spot = False
         for symbol, info in sym_map.items():
             p = info["plan"]
-            l_spot = parsed.get(info["fut"], {}).get("ltp", 0.0) or parsed.get(info["alt_fut"], {}).get("ltp", 0.0)
+            l_spot = 0.0
+            for f_sym in info["futs"]:
+                val = parsed.get(f_sym, {}).get("ltp", 0.0)
+                if val > 0:
+                    l_spot = val
+                    break
             if l_spot > 0:
                 any_live_spot = True
+
             q_ce = parsed.get(info["ce"], {})
             q_pe = parsed.get(info["pe"], {})
 
@@ -1758,7 +1767,6 @@ def fetch_fyers_mcx_all_live(
         }
     except Exception as e:
         return {"error": str(e)}
-
 
 def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_token: str = ""):
     if df_mcx.empty:
@@ -1868,6 +1876,9 @@ def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_tok
     # -----------------------------------------------------------------
     # TAB 2: LIVE WATCH TABLE FOR ALL 7 COMMODITIES
     # -----------------------------------------------------------------
+        # -----------------------------------------------------------------
+    # TAB 2: LIVE WATCH TABLE FOR ALL 7 COMMODITIES (WITH CROSSED TIME)
+    # -----------------------------------------------------------------
     with tab_live_watch:
         c_lbtn, c_linfo = st.columns([1.3, 2.7])
         with c_lbtn:
@@ -1881,7 +1892,7 @@ def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_tok
             if not client_id or not access_token:
                 st.caption("🔑 Enter/Generate your **Fyers Access Token** in the left sidebar to check live breakout status across all 7 commodities.")
             else:
-                st.caption("Checks Live Futures + ATM CE & ATM PE across all 7 MCX commodities against EOD Buy Above / Sell Below levels.")
+                st.caption("Checks Live Futures + ATM CE & ATM PE across all 7 MCX commodities and logs exact IST crossing times.")
 
         if run_all_mcx:
             if not client_id or not access_token:
@@ -1902,8 +1913,14 @@ def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_tok
             else:
                 st.caption(f"🟢 **Live MCX Feed:** `{live_all['exch_time_ist']}` | **Checked:** `{live_all['fetch_time_ist']}`")
 
+        # Persistent crossing time log per commodity & EOD date
+        cross_log_key = f"mcx_cross_times_{mcx_date}"
+        if cross_log_key not in st.session_state:
+            st.session_state[cross_log_key] = {}
+
         watch_rows = []
         quotes_dict = live_all.get("quotes", {}) if live_all else {}
+        tick_time = live_all.get("exch_time_ist", "") if live_all else ""
 
         for p in mcx_plans:
             sym = p["index"]
@@ -1927,19 +1944,37 @@ def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_tok
                 pe_crossed = l_pe > pe_buy and l_pe > 0
 
                 if fut_crossed_up and ce_crossed:
+                    sig_code = "BUY_CE_CONFIRMED"
                     status = "🟢 BUY CE CROSSED (CONFIRMED)"
                 elif fut_crossed_dn and pe_crossed:
+                    sig_code = "BUY_PE_CONFIRMED"
                     status = "🔴 BUY PE CROSSED (CONFIRMED)"
                 elif fut_crossed_up:
+                    sig_code = "FUT_BUY_CROSSED"
                     status = "⚠️ FUT BUY CROSSED (Wait CE)"
                 elif fut_crossed_dn:
+                    sig_code = "FUT_SELL_CROSSED"
                     status = "⚠️ FUT SELL CROSSED (Wait PE)"
                 elif ce_crossed:
+                    sig_code = "CE_LEVEL_CROSSED"
                     status = "🟡 CE LEVEL CROSSED (Fut Inside)"
                 elif pe_crossed:
+                    sig_code = "PE_LEVEL_CROSSED"
                     status = "🟡 PE LEVEL CROSSED (Fut Inside)"
                 else:
+                    sig_code = "NONE"
                     status = "⛔ NOT CROSSED (Inside Chop)"
+
+                # Log first timestamp when a level crosses; clear if back inside chop
+                if sig_code != "NONE":
+                    prev_entry = st.session_state[cross_log_key].get(sym)
+                    if not prev_entry or prev_entry.get("sig") != sig_code:
+                        short_t = tick_time.split(" ", 1)[1] if " " in tick_time else tick_time
+                        st.session_state[cross_log_key][sym] = {"sig": sig_code, "time": short_t}
+                    crossed_time_str = st.session_state[cross_log_key][sym]["time"]
+                else:
+                    st.session_state[cross_log_key].pop(sym, None)
+                    crossed_time_str = "—"
 
                 live_fut_str = f"{l_fut:,.2f} ({l_fut - p['spot']:+,.2f})"
                 live_ce_str = f"₹{l_ce:,.2f} ({'✅' if ce_crossed else '❌'})"
@@ -1951,6 +1986,7 @@ def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_tok
                 live_pe_str = "—"
                 oi_flow_str = "—"
                 status = "⏳ Awaiting Live Check"
+                crossed_time_str = "—"
 
             watch_rows.append({
                 "Commodity": sym,
@@ -1966,12 +2002,12 @@ def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_tok
                 "Live PE": live_pe_str,
                 "Live OI Chg": oi_flow_str,
                 "Live Crossed Status": status,
+                "Crossed Time": crossed_time_str,
             })
 
         watch_df = pd.DataFrame(watch_rows)
         st.dataframe(watch_df, width="stretch", hide_index=True)
 
-        # Allow downloading the Live Watch snapshot in Excel too
         live_excel_buf = io.BytesIO()
         with pd.ExcelWriter(live_excel_buf, engine="openpyxl") as writer:
             watch_df.to_excel(writer, sheet_name="MCX_Live_Watch", index=False)
