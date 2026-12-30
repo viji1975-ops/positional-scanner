@@ -281,8 +281,25 @@ if not st.session_state.ws_running:
     st.toast("Live OFA WebSocket Feed Started!")
 
 # ---------------------------------------------------------
-# 6. SEED HISTORICAL 5-MIN BARS + MERGE LIVE DELTA
+# 6. CACHED HISTORICAL WARMUP + LIVE WEBSOCKET MERGE
 # ---------------------------------------------------------
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_today_history(sym: str, today_str: str):
+    hist = fyers.history({
+        "symbol": sym,
+        "resolution": "5",
+        "date_format": "1",
+        "range_from": today_str,
+        "range_to": today_str,
+        "cont_flag": "1"
+    })
+    if hist.get("s") != "ok" or not hist.get("candles"):
+        return pd.DataFrame()
+    df = pd.DataFrame(hist["candles"], columns=["ts", "open", "high", "low", "close", "volume"])
+    df["dt"] = pd.to_datetime(df["ts"], unit="s", utc=True).dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
+    return df
+
+
 def analyze_strike_pair(strike: int):
     ce_sym = f"{expiry_prefix}{strike}CE"
     pe_sym = f"{expiry_prefix}{strike}PE"
@@ -290,21 +307,10 @@ def analyze_strike_pair(strike: int):
 
     results = {}
     for leg, sym in [("CE", ce_sym), ("PE", pe_sym)]:
-        hist = fyers.history({
-            "symbol": sym,
-            "resolution": "5",
-            "date_format": "1",
-            "range_from": today_str,
-            "range_to": today_str,
-            "cont_flag": "1"
-        })
-        if hist.get("s") != "ok" or not hist.get("candles"):
+        df = fetch_today_history(sym, today_str).copy()
+        if df.empty:
             return None
 
-        df = pd.DataFrame(hist["candles"], columns=["ts", "open", "high", "low", "close", "volume"])
-        df["dt"] = pd.to_datetime(df["ts"], unit="s", utc=True).dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
-
-        # Estimate historical delta via bar close position, then override with exact live tick delta
         bar_range = (df["high"] - df["low"]).replace(0, np.nan)
         buy_ratio = ((df["close"] - df["low"]) / bar_range).fillna(0.5)
         df["delta"] = df["volume"] * (2 * buy_ratio - 1)
@@ -314,6 +320,8 @@ def analyze_strike_pair(strike: int):
             b_time = row["dt"]
             if b_time in live_bars:
                 df.at[idx, "delta"] = live_bars[b_time]["delta"]
+                df.at[idx, "high"] = max(row["high"], live_bars[b_time]["high"])
+                df.at[idx, "low"] = min(row["low"], live_bars[b_time]["low"])
                 df.at[idx, "close"] = live_bars[b_time]["close"]
 
         df["cum_delta"] = df["delta"].cumsum()
@@ -324,7 +332,7 @@ def analyze_strike_pair(strike: int):
 
 
 # ---------------------------------------------------------
-# 7. EVALUATE THE 3 OFA BUYING SETUPS ACROSS ALL STRIKES
+# 7. EVALUATE SETUPS, TARGETS & RANK TOP STRIKE PICK
 # ---------------------------------------------------------
 scanner_rows = []
 
@@ -342,7 +350,6 @@ for s in strikes:
 
         curr = df_act.iloc[-1]
         prev = df_act.iloc[-2]
-        prev2 = df_act.iloc[-3]
         opp_curr = df_opp.iloc[-1]
         opp_prev = df_opp.iloc[-2]
 
@@ -353,44 +360,64 @@ for s in strikes:
 
         setup_tag = "WAIT"
         action_note = "-"
+        freshness = "-"
+        efficiency_score = round(curr["delta"] / max(curr["close"], 1), 0)
 
-        # SETUP 1: ABSORPTION BASE (Green candle + Negative Delta while holding low, opposite leg weak)
+        # Check if breakout just started on current bar vs continuing
+        just_flipped = (prev["st_dir"] == -1 and curr["st_dir"] == 1) or (prev["close"] <= prior_3_high < curr["close"])
+        freshness = "🔥 FRESH" if just_flipped else "⚡ ACTIVE"
+
+        # SETUP 1: ABSORPTION BASE
         if is_green and curr["delta"] < 0 and curr["low"] >= prior_3_low and opp_red:
             setup_tag = "1. ABSORPTION BASE"
-            action_note = f"Buy {active_leg} above {curr['high']:.1f} | SL {prior_3_low:.1f}"
+            entry = curr["high"]
+            sl = prior_3_low
+            t1 = entry + (entry - sl) * 1.5
+            action_note = f"Buy > {entry:.1f} | SL {sl:.1f} | T1 {t1:.1f}"
 
-        # SETUP 2: INITIATION BREAKOUT + SUPERTREND FLIP (Breaks 15-min high + Opposite leg breaks low)
+        # SETUP 2: INITIATION BREAKOUT + SUPERTREND FLIP
         if curr["close"] > prior_3_high and curr["st_dir"] == 1 and opp_curr["close"] < opp_prev["low"]:
             setup_tag = "2. BREAKOUT + ST FLIP"
-            action_note = f"Enter {active_leg} @ {curr['close']:.1f} | SL {prev['low']:.1f}"
+            entry = curr["close"]
+            sl = prev["low"]
+            t1 = entry + (entry - sl) * 1.5
+            action_note = f"Enter {entry:.1f} | SL {sl:.1f} | T1 {t1:.1f}"
 
-        # SETUP 3: DELTA SURGE MOMENTUM (Bar delta > 1.5x previous bar + Cum Delta rising + ST Bullish)
+        # SETUP 3: DELTA SURGE MOMENTUM
         if is_green and curr["st_dir"] == 1 and curr["delta"] > 0 and curr["delta"] > abs(prev["delta"]) * 1.5 and opp_red:
             setup_tag = "3. DELTA SURGE"
-            action_note = f"Momentum {active_leg} @ {curr['close']:.1f} | Trail SL {prev['low']:.1f}"
+            entry = curr["close"]
+            sl = prev["low"]
+            t1 = entry + (entry - sl) * 1.5
+            action_note = f"Mom {entry:.1f} | SL {sl:.1f} | T1 {t1:.1f}"
 
         scanner_rows.append({
             "Strike": f"{s} {active_leg}",
             "LTP": round(curr["close"], 2),
-            "5m Bar Delta": f"{curr['delta']:+,.0f}",
-            "Cum Delta (CΔ)": f"{curr['cum_delta']:+,.0f}",
+            "5m Bar Delta": int(curr["delta"]),
+            "Cum Delta (CΔ)": int(curr["cum_delta"]),
+            "Flow Score": int(efficiency_score),
             "Supertrend": "BULLISH" if curr["st_dir"] == 1 else "BEARISH",
-            f"Opp ({opp_leg})": f"{opp_curr['close']:.1f} ({'RED' if opp_red else 'GREEN'})",
+            "Opp Leg": f"{opp_leg} {opp_curr['close']:.1f} ({'RED' if opp_red else 'GREEN'})",
+            "Status": freshness if setup_tag != "WAIT" else "-",
             "OFA Setup Signal": setup_tag,
-            "Trade Plan": action_note
+            "Trade Plan (Entry / SL / T1)": action_note
         })
 
 scan_df = pd.DataFrame(scanner_rows)
 
 if not scan_df.empty:
-    active_signals = scan_df[scan_df["OFA Setup Signal"] != "WAIT"]
+    active_signals = scan_df[scan_df["OFA Setup Signal"] != "WAIT"].sort_values(by="Flow Score", ascending=False)
     if not active_signals.empty:
-        st.success(f"Found {len(active_signals)} Active OFA Setup(s)!")
+        top_pick = active_signals.iloc[0]
+        st.success(
+            f"Found {len(active_signals)} Active Setup(s) | 🏆 Top Institutional Pick: "
+            f"**{top_pick['Strike']}** @ **{top_pick['LTP']}** (5m Delta: {top_pick['5m Bar Delta']:+,} | {top_pick['Trade Plan (Entry / SL / T1)']})"
+        )
         st.dataframe(active_signals, use_container_width=True, hide_index=True)
 
     st.subheader("Live Strike-by-Strike OFA Matrix")
     st.dataframe(scan_df, use_container_width=True, hide_index=True)
 
-if auto_refresh:
-    time.sleep(5)
-    st.rerun()
+
+
