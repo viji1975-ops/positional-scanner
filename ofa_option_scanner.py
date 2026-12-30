@@ -1,6 +1,6 @@
 import time
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse, parse_qs
 
 import numpy as np
@@ -10,6 +10,13 @@ from fyers_apiv3 import fyersModel
 from fyers_apiv3.FyersWebsocket import data_ws
 
 st.set_page_config(page_title="Fyers OFA Option Scanner", layout="wide")
+
+st.set_page_config(page_title="Fyers OFA Option Scanner", layout="wide")
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+def now_ist_dt() -> datetime:
+    return datetime.now(IST).replace(tzinfo=None)
 
 # ---------------------------------------------------------
 # 1. SESSION STATE INITIALIZATION
@@ -31,7 +38,7 @@ def get_next_expiry_prefix(index_name: str) -> str:
     SENSEX -> Weekly Thursday (YYMDD)
     BANKNIFTY -> Monthly Last Tuesday (YYMMM)
     """
-    today = datetime.now()
+    today = now_ist_dt()
     month_map = {
         1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6",
         7: "7", 8: "8", 9: "9", 10: "O", 11: "N", 12: "D"
@@ -120,7 +127,7 @@ def start_fyers_ws(client_id: str, access_token: str, symbols: list, tick_store:
         vol_traded = float(msg.get("vol_traded_today", 0))
         bid = float(msg.get("bid_price", 0))
         ask = float(msg.get("ask_price", 0))
-        now = datetime.now()
+        now = now_ist_dt()
 
         prev = last_state.get(sym, {"ltp": ltp, "vol": vol_traded})
         tick_vol = max(0.0, vol_traded - prev["vol"]) if prev["vol"] > 0 else 0.0
@@ -257,7 +264,7 @@ if scan_now:
     st.cache_data.clear()
 
 # Live Scanner Status Banner (Running vs Idle + Last Scan Timestamp)
-last_scan_time = datetime.now().strftime("%H:%M:%S IST")
+last_scan_time = now_ist_dt().strftime("%H:%M:%S IST")
 ws_badge = "🟢 WebSocket Connected" if st.session_state.ws_running else "🟡 Initializing Feed..."
 
 if auto_refresh:
@@ -320,7 +327,7 @@ def fetch_today_history(sym: str, today_str: str):
 def analyze_strike_pair(strike: int):
     ce_sym = f"{expiry_prefix}{strike}CE"
     pe_sym = f"{expiry_prefix}{strike}PE"
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = now_ist_dt().strftime("%Y-%m-%d")
 
     results = {}
     for leg, sym in [("CE", ce_sym), ("PE", pe_sym)]:
@@ -360,7 +367,7 @@ if st.session_state.get("trade_context") != current_context:
     st.session_state.trade_context = current_context
 
 scanner_rows = []
-now_ist = datetime.now().strftime("%H:%M:%S")
+now_ist = now_ist_dt().strftime("%H:%M:%S")
 
 for s in strikes:
     pair_data = analyze_strike_pair(s)
