@@ -1626,7 +1626,6 @@ def fetch_fyers_mcx_live(
     yy_mmm = f"{dt.strftime('%y')}{dt.strftime('%b').upper()}"
     k_str = str(int(atm_strike)) if float(atm_strike).is_integer() else f"{atm_strike:g}"
 
-    # Also build next-month YYMMM in case Futures contract expires in the following month
     next_month = 1 if dt.month == 12 else dt.month + 1
     next_year = dt.year + 1 if dt.month == 12 else dt.year
     next_dt = dt.replace(year=next_year, month=next_month, day=1)
@@ -1665,30 +1664,29 @@ def fetch_fyers_mcx_live(
         fetch_time_ist = now_ist.strftime("%d-%b-%Y %I:%M:%S %p IST")
 
         live_spot = parsed.get(fut_sym, {}).get("ltp", 0.0) or parsed.get(alt_fut_sym, {}).get("ltp", 0.0)
-        fut_vol = parsed.get(fut_sym, {}).get("vol", 0.0) + parsed.get(alt_fut_sym, {}).get("vol", 0.0)
         live_ce_ltp = parsed.get(ce_sym, {}).get("ltp", 0.0)
         live_pe_ltp = parsed.get(pe_sym, {}).get("ltp", 0.0)
         live_ce_oi = parsed.get(ce_sym, {}).get("oi", eod_ce_oi)
         live_pe_oi = parsed.get(pe_sym, {}).get("oi", eod_pe_oi)
-        opt_vol = parsed.get(ce_sym, {}).get("vol", 0.0) + parsed.get(pe_sym, {}).get("vol", 0.0)
 
         # MCX hours: Mon–Fri 09:00 AM to 11:30 PM IST
         is_weekend = now_ist.weekday() >= 5
         mins = now_ist.hour * 60 + now_ist.minute
         outside_mcx = mins < (9 * 60) or mins > (23 * 60 + 30)
-        no_activity = (fut_vol + opt_vol) == 0
 
-        if latest_ts > 0:
-            exch_dt = datetime.fromtimestamp(latest_ts, tz=IST)
-            if exch_dt.hour == 5 and exch_dt.minute == 30 and exch_dt.second == 0:
-                exch_time_str = "Last Session EOD Close"
-                is_closed = True
-            else:
-                exch_time_str = exch_dt.strftime("%d-%b-%Y %I:%M:%S %p IST")
-                is_closed = (exch_dt.date() < now_ist.date()) or no_activity
+        if is_weekend or outside_mcx or live_spot == 0.0:
+            is_closed = True
+            exch_time_str = "Last Session EOD Close"
         else:
-            exch_time_str = fetch_time_ist if not (is_weekend or outside_mcx or no_activity) else "Last Session EOD Close"
-            is_closed = is_weekend or outside_mcx or no_activity
+            is_closed = False
+            if latest_ts > 0:
+                exch_dt = datetime.fromtimestamp(latest_ts, tz=IST)
+                if exch_dt.hour == 5 and exch_dt.minute == 30 and exch_dt.second == 0:
+                    exch_time_str = fetch_time_ist
+                else:
+                    exch_time_str = exch_dt.strftime("%d-%b-%Y %I:%M:%S %p IST")
+            else:
+                exch_time_str = fetch_time_ist
 
         return {
             "live_spot": live_spot,
@@ -1704,7 +1702,6 @@ def fetch_fyers_mcx_live(
         }
     except Exception as e:
         return {"error": str(e)}
-
 
 def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_token: str = ""):
     if df_mcx.empty:
