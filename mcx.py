@@ -334,13 +334,14 @@ def fetch_fyers_stock_watchlist_live(
     access_token: str,
     stock_plans: list[dict],
 ) -> dict:
-    """Fetches live Equity Spot + ATM CE + ATM PE quotes & exact intraday crossing times for up to 10 stocks."""
+    """Fetches live/latest Equity Spot + ATM CE + ATM PE quotes & exact intraday crossing times for up to 10 stocks."""
     if not FYERS_AVAILABLE or not client_id or not access_token:
         return {"error": "Fyers SDK not installed or credentials missing."}
     if not stock_plans:
         return {"error": "No stocks selected in watchlist."}
 
-    symbols = []
+    spot_symbols = []
+    opt_symbols = []
     sym_map = {}
 
     for p in stock_plans:
@@ -354,7 +355,8 @@ def fetch_fyers_stock_watchlist_live(
         ce_sym = f"NSE:{sym}{yy_mmm}{k_str}CE"
         pe_sym = f"NSE:{sym}{yy_mmm}{k_str}PE"
 
-        symbols.extend([spot_sym, ce_sym, pe_sym])
+        spot_symbols.append(spot_sym)
+        opt_symbols.extend([ce_sym, pe_sym])
         sym_map[sym] = {"spot": spot_sym, "ce": ce_sym, "pe": pe_sym, "plan": p}
 
     try:
@@ -364,22 +366,37 @@ def fetch_fyers_stock_watchlist_live(
             is_async=False,
             log_path="",
         )
-        resp = fyers.quotes(data={"symbols": ",".join(symbols)})
-        if resp.get("s") != "ok":
-            return {"error": f"Fyers API Error: {resp.get('message', resp)}"}
 
+        # Fetch Equity Spots cleanly first so expired option symbols never block stock prices
         raw_quotes = {}
-        opt_exchange_ts = 0
-        for item in resp.get("d", []):
+        resp_eq = fyers.quotes(data={"symbols": ",".join(dict.fromkeys(spot_symbols))})
+        if resp_eq.get("s") != "ok":
+            return {"error": f"Fyers API Error: {resp_eq.get('message', resp_eq)}"}
+
+        for item in resp_eq.get("d", []):
             n = item.get("n", "")
             v = item.get("v", {})
-            if not n.endswith("-EQ") and v.get("tt"):
-                opt_exchange_ts = max(opt_exchange_ts, int(v.get("tt", 0)))
             raw_quotes[n] = {
                 "ltp": float(v.get("lp", 0.0)),
                 "oi": float(v.get("oi", 0.0)),
                 "vol": float(v.get("volume", 0.0)),
             }
+
+        # Fetch Option quotes separately (best-effort if expiry is still active)
+        opt_exchange_ts = 0
+        if opt_symbols:
+            resp_opt = fyers.quotes(data={"symbols": ",".join(dict.fromkeys(opt_symbols))})
+            if resp_opt.get("s") == "ok":
+                for item in resp_opt.get("d", []):
+                    n = item.get("n", "")
+                    v = item.get("v", {})
+                    if v.get("tt"):
+                        opt_exchange_ts = max(opt_exchange_ts, int(v.get("tt", 0)))
+                    raw_quotes[n] = {
+                        "ltp": float(v.get("lp", 0.0)),
+                        "oi": float(v.get("oi", 0.0)),
+                        "vol": float(v.get("volume", 0.0)),
+                    }
 
         now_ist = datetime.now(IST)
         fetch_time_ist = now_ist.strftime("%d-%b-%Y %I:%M:%S %p IST")
@@ -413,8 +430,9 @@ def fetch_fyers_stock_watchlist_live(
                 or (l_pe > pe_buy and l_pe > 0)
             )
 
+            # Always scan today's 1-min intraday candles on weekdays (even after 3:30 PM close)
             exact_time = ""
-            if is_crossed_now and not (is_weekend or outside_hours):
+            if is_crossed_now and not is_weekend:
                 exact_time = _find_exact_crossing_time(
                     fyers=fyers,
                     fut_sym=info["spot"],
@@ -459,7 +477,6 @@ def fetch_fyers_stock_watchlist_live(
         }
     except Exception as e:
         return {"error": str(e)}
-
 
 # =====================================================================
 # CORE EOD ANALYTICS ENGINE
