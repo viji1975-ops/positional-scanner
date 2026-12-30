@@ -442,12 +442,13 @@ def read_csv_or_zip(uploaded_file) -> list[pd.DataFrame]:
 
     return dfs
 
+@st.cache_data(show_spinner="Parsing NSE/BSE Bhavcopy...")
 def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
     frames = []
 
     for up_file in uploaded_files:
+        up_file.seek(0)  # <--- Add this line
         raw_list = read_csv_or_zip(up_file)
-        for raw in raw_list:
             if "FinInstrmTp" not in raw.columns or "OptnTp" not in raw.columns:
                 continue
 
