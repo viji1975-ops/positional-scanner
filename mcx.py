@@ -1862,6 +1862,40 @@ def render_stock_options_action_plan(df_all: pd.DataFrame, client_id: str = "", 
             file_name=f"FnO_Stocks_Live_Watch_{active_set_label}_{stk_date}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
+def _build_mcx_excel_bytes(mcx_plans: list[dict], mcx_date: str) -> bytes:
+    """Builds a multi-sheet Excel workbook (.xlsx) for all 7 MCX commodities."""
+    output = io.BytesIO()
+    summary_rows = []
+    for p in mcx_plans:
+        summary_rows.append({
+            "Commodity": p["index"],
+            "EOD_Date": mcx_date,
+            "Nearest_Expiry": p["expiry"],
+            "EOD_Futures_Close": round(p["spot"], 2),
+            "ATM_Strike": p["atm_strike"],
+            "ATM_Straddle_Pts": round(p["straddle_prem"], 2),
+            "PCR": p["pcr"],
+            "Max_Pain": p["max_pain"],
+            "Regime": p["regime"],
+            "Primary_Bias": p["primary_bias"],
+            "Chop_Zone_Low": round(p["naked_pe_be"], 2),
+            "Chop_Zone_High": round(p["naked_ce_be"], 2),
+            "Fut_Buy_Above": round(p["naked_ce_be"], 2),
+            "Buy_CE_Above": round(p["atm_ce_close"], 2),
+            "CE_Target_1_Trap": round(p["upper_straddle_trap"], 2),
+            "CE_Target_2_Wall": round(p["ultimate_ce_wall"], 2),
+            "Fut_Sell_Below": round(p["naked_pe_be"], 2),
+            "Buy_PE_Above": round(p["atm_pe_close"], 2),
+            "PE_Target_1_Trap": round(p["lower_straddle_trap"], 2),
+            "PE_Target_2_Floor": round(p["ultimate_pe_wall"], 2),
+        })
+
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        pd.DataFrame(summary_rows).to_excel(writer, sheet_name="All_7_Summary", index=False)
+        for p in mcx_plans:
+            p["cheat_sheet_df"].to_excel(writer, sheet_name=p["index"][:31], index=False)
+
+    return output.getvalue()
 # =====================================================================
 # MCX COMMODITIES ACTION PLAN + LIVE WATCH (ALL 7)
 # =====================================================================
