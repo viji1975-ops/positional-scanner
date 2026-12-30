@@ -1669,12 +1669,18 @@ def render_stock_options_action_plan(df_all: pd.DataFrame, client_id: str = "", 
         st.info("Select at least one F&O stock above to view its Action Plan & Live Watch.")
         return
 
+    today_ist_str = datetime.now(IST).strftime("%Y-%m-%d")
+
     computed_plans = []
     for sym in selected_stocks:
         sym_expiries = sorted(df_stk_dt[df_stk_dt["Index"] == sym]["Expiry"].unique())
         if not sym_expiries:
             continue
-        nearest_exp = sym_expiries[0]
+
+        # Automatically pick nearest active expiry (>= today IST); fallback to latest if all expired
+        active_expiries = [e for e in sym_expiries if str(e).strip() >= today_ist_str]
+        nearest_exp = active_expiries[0] if active_expiries else sym_expiries[-1]
+
         plan = analyze_index_action_plan(df_stk_dt, sym, nearest_exp, stk_window)
         if not plan:
             continue
