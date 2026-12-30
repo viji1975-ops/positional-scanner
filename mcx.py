@@ -292,12 +292,47 @@ def fetch_fyers_live_status(
         return {"error": str(e)}
 
 
+def _build_stock_excel_bytes(stock_plans: list[dict], stk_date: str, set_label: str) -> bytes:
+    """Builds a multi-sheet Excel workbook (.xlsx) for F&O Stock Action Plans."""
+    output = io.BytesIO()
+    summary_rows = []
+    for p in stock_plans:
+        summary_rows.append({
+            "Stock": p["index"],
+            "EOD_Date": stk_date,
+            "Expiry": p["expiry"],
+            "EOD_Spot": round(p["spot"], 2),
+            "ATM_Strike": p["atm_strike"],
+            "ATM_Straddle_Pts": round(p["straddle_prem"], 2),
+            "PCR": p["pcr"],
+            "Max_Pain": p["max_pain"],
+            "Regime": p["regime"],
+            "Primary_Bias": p["primary_bias"],
+            "Chop_Zone_Low": round(p["naked_pe_be"], 2),
+            "Chop_Zone_High": round(p["naked_ce_be"], 2),
+            "Spot_Buy_Above": round(p["naked_ce_be"], 2),
+            "Buy_CE_Above": round(p["atm_ce_close"], 2),
+            "CE_Target_1_Trap": round(p["upper_straddle_trap"], 2),
+            "CE_Target_2_Wall": round(p["ultimate_ce_wall"], 2),
+            "Spot_Sell_Below": round(p["naked_pe_be"], 2),
+            "Buy_PE_Above": round(p["atm_pe_close"], 2),
+            "PE_Target_1_Trap": round(p["lower_straddle_trap"], 2),
+            "PE_Target_2_Floor": round(p["ultimate_pe_wall"], 2),
+        })
+
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        pd.DataFrame(summary_rows).to_excel(writer, sheet_name=f"{set_label[:20]}_Summary", index=False)
+        for p in stock_plans:
+            p["cheat_sheet_df"].to_excel(writer, sheet_name=p["index"][:31], index=False)
+
+    return output.getvalue()
+
 def fetch_fyers_stock_watchlist_live(
     client_id: str,
     access_token: str,
     stock_plans: list[dict],
 ) -> dict:
-    """Fetches live Equity Spot + ATM CE + ATM PE quotes for 2 to 5 preferred F&O stocks in one API call."""
+    """Fetches live Equity Spot + ATM CE + ATM PE quotes & exact intraday crossing times for up to 10 stocks."""
     if not FYERS_AVAILABLE or not client_id or not access_token:
         return {"error": "Fyers SDK not installed or credentials missing."}
     if not stock_plans:
@@ -346,6 +381,7 @@ def fetch_fyers_stock_watchlist_live(
 
         now_ist = datetime.now(IST)
         fetch_time_ist = now_ist.strftime("%d-%b-%Y %I:%M:%S %p IST")
+        today_str = now_ist.strftime("%Y-%m-%d")
         is_weekend = now_ist.weekday() >= 5
         mins_since_midnight = now_ist.hour * 60 + now_ist.minute
         outside_hours = mins_since_midnight < (9 * 60 + 15) or mins_since_midnight > (15 * 60 + 30)
@@ -358,15 +394,46 @@ def fetch_fyers_stock_watchlist_live(
             q_ce = raw_quotes.get(info["ce"], {})
             q_pe = raw_quotes.get(info["pe"], {})
 
+            l_spot = q_spot.get("ltp", 0.0)
+            l_ce = q_ce.get("ltp", 0.0)
+            l_pe = q_pe.get("ltp", 0.0)
             total_opt_vol += q_ce.get("vol", 0.0) + q_pe.get("vol", 0.0)
+
+            spot_buy = round(p["naked_ce_be"], 2)
+            spot_sell = round(p["naked_pe_be"], 2)
+            ce_buy = round(p["atm_ce_close"], 2)
+            pe_buy = round(p["atm_pe_close"], 2)
+
+            is_crossed_now = (
+                (l_spot > spot_buy)
+                or (0 < l_spot < spot_sell)
+                or (l_ce > ce_buy and l_ce > 0)
+                or (l_pe > pe_buy and l_pe > 0)
+            )
+
+            exact_time = ""
+            if is_crossed_now and not (is_weekend or outside_hours):
+                exact_time = _find_exact_crossing_time(
+                    fyers=fyers,
+                    fut_sym=info["spot"],
+                    ce_sym=info["ce"],
+                    pe_sym=info["pe"],
+                    fut_buy=spot_buy,
+                    fut_sell=spot_sell,
+                    ce_buy=ce_buy,
+                    pe_buy=pe_buy,
+                    today_str=today_str,
+                )
+
             results[sym] = {
-                "live_spot": q_spot.get("ltp", 0.0),
-                "live_ce_ltp": q_ce.get("ltp", 0.0),
-                "live_pe_ltp": q_pe.get("ltp", 0.0),
+                "live_spot": l_spot,
+                "live_ce_ltp": l_ce,
+                "live_pe_ltp": l_pe,
                 "ce_oi_diff": q_ce.get("oi", p["atm_ce_oi"]) - p["atm_ce_oi"],
                 "pe_oi_diff": q_pe.get("oi", p["atm_pe_oi"]) - p["atm_pe_oi"],
-                "ce_ltp_diff": q_ce.get("ltp", 0.0) - p["atm_ce_close"],
-                "pe_ltp_diff": q_pe.get("ltp", 0.0) - p["atm_pe_close"],
+                "ce_ltp_diff": l_ce - p["atm_ce_close"],
+                "pe_ltp_diff": l_pe - p["atm_pe_close"],
+                "exact_crossed_time": exact_time,
             }
 
         no_vol = total_opt_vol == 0
@@ -1433,24 +1500,24 @@ def render_deep_study_sheet(
 # F&O STOCKS 3-CARD ACTION PLAN
 # =====================================================================
 def render_stock_options_action_plan(df_all: pd.DataFrame, client_id: str = "", access_token: str = ""):
-    """Renders ONLY the 3-card Action Plan (Chop Zone, Buy CE, Buy PE) for F&O Stocks."""
+    """Renders 3-Card Action Plan + Live Watch Crossed Status for F&O Stocks."""
     df_sto = df_all[df_all["Instrument"] == "STO"].copy()
     if df_sto.empty:
         return
 
     st.markdown("---")
     show_stocks = st.toggle(
-        "📈 Toggle F&O Stocks 3-Card Action Plan (Chop Zone | Buy CE | Buy PE)",
+        "📈 Toggle F&O Stocks Action Plan & Live Watch (Preferred Watchlists + Basket)",
         value=False,
         key="toggle_stock_action_plan",
     )
     if not show_stocks:
         return
 
-    st.subheader("📈 F&O Stocks — Pure 3-Card Option Buying Action Plan")
+    st.subheader("📈 F&O Stocks — Institutional Option Buying Action Plan & Live Watch")
 
     trade_dates = sorted(df_sto["Trade_Date"].unique(), reverse=True)
-    c_dt, c_mode, c_win = st.columns([1, 2, 1])
+    c_dt, c_mode, c_win = st.columns([1, 2.2, 1])
 
     with c_dt:
         stk_date = st.selectbox("Select Stock EOD Date:", options=trade_dates, index=0, key="stk_eod_date")
@@ -1467,7 +1534,7 @@ def render_stock_options_action_plan(df_all: pd.DataFrame, client_id: str = "", 
                 "1) Most Liquid Stocks (Top 15)",
                 "2) Entire F&O Basket",
                 "3) Custom Stocks (5 to 10)",
-                "4) Preferred Watchlist (2 to 5)",
+                "4) Preferred Watchlist (Set 1 & Set 2: 8–10)",
             ],
             horizontal=True,
             key="stk_filter_mode",
@@ -1482,8 +1549,11 @@ def render_stock_options_action_plan(df_all: pd.DataFrame, client_id: str = "", 
         )
 
     only_actionable = False
+    active_set_label = "Basket"
+
     if filter_mode.startswith("1)"):
         selected_stocks = all_stocks_sorted[:15]
+        active_set_label = "Top_15_Liquid"
     elif filter_mode.startswith("2)"):
         only_actionable = st.checkbox(
             "Show only stocks with active CE/PE Momentum Setup (hide pure traps)",
@@ -1491,8 +1561,9 @@ def render_stock_options_action_plan(df_all: pd.DataFrame, client_id: str = "", 
             key="stk_entire_filter",
         )
         selected_stocks = all_stocks_sorted
+        active_set_label = "Entire_FnO"
     elif filter_mode.startswith("3)"):
-        default_custom = all_stocks_sorted[:5]
+        default_custom = all_stocks_sorted[:8]
         selected_stocks = st.multiselect(
             "Pick 5 to 10 F&O Stocks:",
             options=sorted(all_stocks_sorted),
@@ -1500,20 +1571,57 @@ def render_stock_options_action_plan(df_all: pd.DataFrame, client_id: str = "", 
             max_selections=10,
             key="stk_custom_multi",
         )
+        active_set_label = "Custom_Stocks"
     else:
-        default_pref = [s for s in ["OFSS", "MARUTI", "PERSISTENT", "RELIANCE", "HDFCBANK"] if s in all_stocks_sorted][:5]
-        if not default_pref:
-            default_pref = all_stocks_sorted[:3]
-        selected_stocks = st.multiselect(
-            "Pick Your 2 to 5 Preferred Stocks:",
-            options=sorted(all_stocks_sorted),
-            default=default_pref,
-            max_selections=5,
-            key="stk_pref_multi",
-        )
+        col_set_pick, col_set_edit = st.columns([1.2, 2.8])
+        with col_set_pick:
+            wl_set = st.radio(
+                "Choose Preferred Watchlist Set:",
+                options=["Set 1 (8–10 Stocks)", "Set 2 (8–10 Stocks)"],
+                horizontal=True,
+                key="stk_pref_set_choice",
+            )
+
+        default_set1 = [
+            s for s in [
+                "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "TCS",
+                "SBIN", "BHARTIARTL", "LT", "AXISBANK", "MARUTI",
+            ] if s in all_stocks_sorted
+        ][:10]
+        if len(default_set1) < 8:
+            default_set1 = all_stocks_sorted[:10]
+
+        default_set2 = [
+            s for s in [
+                "BAJFINANCE", "M&M", "SUNPHARMA", "TATASTEEL", "HINDUNILVR",
+                "KOTAKBANK", "NTPC", "ADANIENT", "PERSISTENT", "OFSS",
+            ] if s in all_stocks_sorted
+        ][:10]
+        if len(default_set2) < 8:
+            default_set2 = all_stocks_sorted[10:20] or all_stocks_sorted[:10]
+
+        with col_set_edit:
+            if wl_set.startswith("Set 1"):
+                selected_stocks = st.multiselect(
+                    "Preferred Watchlist — Set 1 (Select 8 to 10 Stocks):",
+                    options=sorted(all_stocks_sorted),
+                    default=default_set1,
+                    max_selections=10,
+                    key="stk_pref_set1_multi",
+                )
+                active_set_label = "Watchlist_Set_1"
+            else:
+                selected_stocks = st.multiselect(
+                    "Preferred Watchlist — Set 2 (Select 8 to 10 Stocks):",
+                    options=sorted(all_stocks_sorted),
+                    default=default_set2,
+                    max_selections=10,
+                    key="stk_pref_set2_multi",
+                )
+                active_set_label = "Watchlist_Set_2"
 
     if not selected_stocks:
-        st.info("Select at least one F&O stock above to view its 3-card Action Plan.")
+        st.info("Select at least one F&O stock above to view its Action Plan & Live Watch.")
         return
 
     computed_plans = []
@@ -1530,435 +1638,43 @@ def render_stock_options_action_plan(df_all: pd.DataFrame, client_id: str = "", 
                 continue
         computed_plans.append(plan)
 
-    live_watchlist_data = None
-    if filter_mode.startswith("4)") and computed_plans:
-        col_lbtn, col_ltxt = st.columns([1.3, 2.7])
-        with col_lbtn:
-            run_stk_live = st.button(
-                "⚡ Fetch Live Fyers Quotes (Watchlist)",
-                type="primary",
-                width="stretch",
-                key="btn_stk_watchlist_live",
-            )
-        with col_ltxt:
-            if not client_id or not access_token:
-                st.caption("🔑 Enter/Generate your **Fyers Access Token** in the left sidebar to validate these watchlist stocks live.")
-            else:
-                st.caption("Validates live Spot + ATM CE/PE LTP & OI changes for all selected watchlist stocks in one click.")
-
-        if run_stk_live:
-            st.session_state["stk_live_cache"] = fetch_fyers_stock_watchlist_live(
-                client_id, access_token, computed_plans
-            )
-
-        live_watchlist_data = st.session_state.get("stk_live_cache")
-        if live_watchlist_data:
-            if "error" in live_watchlist_data:
-                st.error(live_watchlist_data["error"])
-                live_watchlist_data = None
-            elif live_watchlist_data.get("is_market_closed"):
-                st.warning(
-                    f"⏸️ **Market Closed / Holiday ({live_watchlist_data['fetch_time_ist']}):** "
-                    f"Showing **{live_watchlist_data['exch_time_ist']}** values."
-                )
-            else:
-                st.caption(
-                    f"🟢 **Live Watchlist Feed:** `{live_watchlist_data['exch_time_ist']}` | "
-                    f"**Checked:** `{live_watchlist_data['fetch_time_ist']}`"
-                )
-
-    st.caption(f"Showing **{len(computed_plans)}** stock(s) for EOD **`{stk_date}`** (Nearest Active Expiry).")
-
-    for plan in computed_plans:
-        sym = plan["index"]
-        nearest_exp = plan["expiry"]
-
-        st.markdown(
-            f"#### 🔹 `{sym}` | EOD Spot: **`{plan['spot']:,.2f}`** | Exp: `{nearest_exp}` | "
-            f"ATM: `{plan['atm_strike']:g}` | Regime: **{plan['regime']}** (`{plan['primary_bias']}`)"
-        )
-
-        if filter_mode.startswith("4)") and live_watchlist_data and sym in live_watchlist_data.get("stocks", {}):
-            sq = live_watchlist_data["stocks"][sym]
-            l_spot = sq["live_spot"]
-            l_ce = sq["live_ce_ltp"]
-            l_pe = sq["live_pe_ltp"]
-            ce_oi_d = sq["ce_oi_diff"]
-            pe_oi_d = sq["pe_oi_diff"]
-            occ_time = live_watchlist_data["exch_time_ist"]
-
-            sm1, sm2, sm3, sm4 = st.columns(4)
-            sm1.metric(f"{sym} Live Spot", f"{l_spot:,.2f}", f"{l_spot - plan['spot']:+,.2f} vs EOD")
-            sm2.metric(f"{plan['atm_strike']:g} CE", f"₹{l_ce:,.2f}", f"{sq['ce_ltp_diff']:+.2f} | OI: {ce_oi_d/1e5:+.2f}L")
-            sm3.metric(f"{plan['atm_strike']:g} PE", f"₹{l_pe:,.2f}", f"{sq['pe_ltp_diff']:+.2f} | OI: {pe_oi_d/1e5:+.2f}L")
-
-            if l_spot > plan["naked_ce_be"]:
-                if l_ce > plan["atm_ce_close"] and ce_oi_d < 0:
-                    sm4.metric("Live Action", "BUY CE", occ_time)
-                    st.success(f"🟢 **ACTION: BUY {sym} CE NOW** (Occurred: `{occ_time}`) — Spot (`{l_spot:,.2f}`) broke `{plan['naked_ce_be']:,.2f}` with Call short-covering (`{ce_oi_d/1e5:+.2f}L`).")
-                else:
-                    sm4.metric("Live Action", "WAIT CE", "OI Not Dropping")
-                    st.warning(f"⚠️ **WAIT ({occ_time}):** Spot (`{l_spot:,.2f}`) is above CE breakeven (`{plan['naked_ce_be']:,.2f}`), waiting for CE OI (`{ce_oi_d/1e5:+.2f}L`) to drop.")
-            elif l_spot < plan["naked_pe_be"]:
-                if l_pe > plan["atm_pe_close"] and pe_oi_d < 0:
-                    sm4.metric("Live Action", "BUY PE", occ_time)
-                    st.error(f"🔴 **ACTION: BUY {sym} PE NOW** (Occurred: `{occ_time}`) — Spot (`{l_spot:,.2f}`) broke `{plan['naked_pe_be']:,.2f}` with Put unwinding (`{pe_oi_d/1e5:+.2f}L`).")
-                else:
-                    sm4.metric("Live Action", "WAIT PE", "OI Not Dropping")
-                    st.warning(f"⚠️ **WAIT ({occ_time}):** Spot (`{l_spot:,.2f}`) is below PE breakeven (`{plan['naked_pe_be']:,.2f}`), waiting for PE OI (`{pe_oi_d/1e5:+.2f}L`) to drop.")
-            else:
-                sm4.metric("Live Action", "NO TRADE", "Chop Zone")
-                st.info(f"⛔ **STAY OUT ({occ_time}):** `{sym}` Live Spot (`{l_spot:,.2f}`) is inside the EOD Chop Zone (`{plan['naked_pe_be']:,.2f}` – `{plan['naked_ce_be']:,.2f}`).")
-
-        col_chop, col_ce, col_pe = st.columns(3)
-
-        with col_chop:
-            st.markdown("##### ⛔ 1. No-Trade Chop Zone")
-            st.info(
-                f"**Zone:** `{plan['naked_pe_be']:,.2f}` to `{plan['naked_ce_be']:,.2f}`\n\n"
-                f"- Spot is pinned near **Max Pain (`{plan['max_pain']:,.2f}`)**.\n"
-                f"- ATM `{plan['atm_strike']:g} CE` (`{plan['atm_ce_close']:.2f}`) & "
-                f"`PE` (`{plan['atm_pe_close']:.2f}`) decay rapidly inside this band.\n"
-                f"- **Rule:** Do NOT buy options at 09:15 AM inside this corridor."
-            )
-
-        with col_ce:
-            st.markdown("##### 🟢 2. When to Buy CE (Upside)")
-            st.success(
-                f"**Entry Trigger:** Spot sustains above **`{plan['naked_ce_be']:,.2f}`**\n\n"
-                f"- **Confirmation:** `{plan['atm_strike']:g} CE` breaks above **`{plan['atm_ce_close']:.2f}`** "
-                f"and OI (`{plan['atm_ce_oi']/1e5:.2f}L`) drops (**Short Covering**).\n"
-                f"- **Target 1:** `{plan['upper_straddle_trap']:,.2f}` (Full Straddle Trap)\n"
-                f"- **Target 2:** `{plan['ultimate_ce_wall']:,.2f}` (Major Call Wall)"
-            )
-
-        with col_pe:
-            st.markdown("##### 🔴 3. When to Buy PE (Downside)")
-            st.error(
-                f"**Entry Trigger:** Spot breaks below **`{plan['naked_pe_be']:,.2f}`**\n\n"
-                f"- **Confirmation:** `{plan['atm_strike']:g} PE` breaks above **`{plan['atm_pe_close']:.2f}`** "
-                f"and OI (`{plan['atm_pe_oi']/1e5:.2f}L`) unwinds.\n"
-                f"- **Target 1:** `{plan['lower_straddle_trap']:,.2f}` (Full Straddle Trap)\n"
-                f"- **Target 2:** `{plan['ultimate_pe_wall']:,.2f}` (Major Put Floor)"
-            )
-
-
-# =====================================================================
-# MCX COMMODITIES ACTION PLAN + LIVE FYERS VALIDATOR
-# =====================================================================
-def _build_mcx_excel_bytes(mcx_plans: list[dict], mcx_date: str) -> bytes:
-    """Builds a multi-sheet Excel workbook (.xlsx) for all 7 MCX commodities."""
-    output = io.BytesIO()
-    summary_rows = []
-    for p in mcx_plans:
-        summary_rows.append({
-            "Commodity": p["index"],
-            "EOD_Date": mcx_date,
-            "Nearest_Expiry": p["expiry"],
-            "EOD_Futures_Close": round(p["spot"], 2),
-            "ATM_Strike": p["atm_strike"],
-            "ATM_Straddle_Pts": round(p["straddle_prem"], 2),
-            "PCR": p["pcr"],
-            "Max_Pain": p["max_pain"],
-            "Regime": p["regime"],
-            "Primary_Bias": p["primary_bias"],
-            "Chop_Zone_Low": round(p["naked_pe_be"], 2),
-            "Chop_Zone_High": round(p["naked_ce_be"], 2),
-            "Fut_Buy_Above": round(p["naked_ce_be"], 2),
-            "Buy_CE_Above": round(p["atm_ce_close"], 2),
-            "CE_Target_1_Trap": round(p["upper_straddle_trap"], 2),
-            "CE_Target_2_Wall": round(p["ultimate_ce_wall"], 2),
-            "Fut_Sell_Below": round(p["naked_pe_be"], 2),
-            "Buy_PE_Above": round(p["atm_pe_close"], 2),
-            "PE_Target_1_Trap": round(p["lower_straddle_trap"], 2),
-            "PE_Target_2_Floor": round(p["ultimate_pe_wall"], 2),
-        })
-
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        pd.DataFrame(summary_rows).to_excel(writer, sheet_name="All_7_Summary", index=False)
-        for p in mcx_plans:
-            p["cheat_sheet_df"].to_excel(writer, sheet_name=p["index"][:31], index=False)
-
-    return output.getvalue()
-
-
-def _find_exact_crossing_time(
-    fyers,
-    fut_sym: str,
-    ce_sym: str,
-    pe_sym: str,
-    fut_buy: float,
-    fut_sell: float,
-    ce_buy: float,
-    pe_buy: float,
-    today_str: str,
-) -> str:
-    """Scans today's 1-minute candles from Fyers History API to find the exact first crossing time."""
-    if not fut_sym:
-        return ""
-    try:
-        hist_resp = fyers.history(data={
-            "symbol": fut_sym,
-            "resolution": "1",
-            "date_format": "1",
-            "range_from": today_str,
-            "range_to": today_str,
-            "cont_flag": "1",
-        })
-        candles = hist_resp.get("candles", []) if hist_resp.get("s") == "ok" else []
-        for c in candles:
-            # c = [epoch_ts, open, high, low, close, volume]
-            ts, _, high_p, low_p, _, _ = c[0], c[1], c[2], c[3], c[4], c[5]
-            if high_p > fut_buy or low_p < fut_sell:
-                return datetime.fromtimestamp(ts, tz=IST).strftime("%I:%M %p IST")
-
-        # If Futures hasn't crossed yet, check ATM CE/PE 1-minute candles
-        for opt_sym, trigger_px in [(ce_sym, ce_buy), (pe_sym, pe_buy)]:
-            if not opt_sym or trigger_px <= 0:
-                continue
-            opt_hist = fyers.history(data={
-                "symbol": opt_sym,
-                "resolution": "1",
-                "date_format": "1",
-                "range_from": today_str,
-                "range_to": today_str,
-                "cont_flag": "1",
-            })
-            opt_candles = opt_hist.get("candles", []) if opt_hist.get("s") == "ok" else []
-            for c in opt_candles:
-                ts, _, high_p, _, _, _ = c[0], c[1], c[2], c[3], c[4], c[5]
-                if high_p > trigger_px:
-                    return datetime.fromtimestamp(ts, tz=IST).strftime("%I:%M %p IST")
-    except Exception:
-        pass
-    return ""
-
-
-def fetch_fyers_mcx_all_live(
-    client_id: str,
-    access_token: str,
-    mcx_plans: list[dict],
-) -> dict:
-    """Fetches live Futures + ATM CE/PE quotes & exact intraday crossing times for all 7 MCX commodities."""
-    if not FYERS_AVAILABLE or not client_id or not access_token:
-        return {"error": "Fyers SDK not installed or credentials missing."}
-    if not mcx_plans:
-        return {"error": "No MCX plans available."}
-
-    symbols = []
-    sym_map = {}
-
-    for p in mcx_plans:
-        symbol = p["index"]
-        dt = datetime.strptime(p["expiry"].strip(), "%Y-%m-%d")
-        yy_mmm = f"{dt.strftime('%y')}{dt.strftime('%b').upper()}"
-        k_val = p["atm_strike"]
-        k_str = str(int(k_val)) if float(k_val).is_integer() else f"{k_val:g}"
-
-        # Cover +0, +1, +2, +3 months for bi-monthly GOLD/SILVER futures (e.g. 27FEB, 27MAR)
-        fut_candidates = []
-        for offset in (0, 1, 2, 3):
-            m_tot = dt.month - 1 + offset
-            y_off = dt.year + (m_tot // 12)
-            m_off = (m_tot % 12) + 1
-            cand_dt = dt.replace(year=y_off, month=m_off, day=1)
-            cand_sym = f"MCX:{symbol}{cand_dt.strftime('%y')}{cand_dt.strftime('%b').upper()}FUT"
-            if cand_sym not in fut_candidates:
-                fut_candidates.append(cand_sym)
-
-        ce_sym = f"MCX:{symbol}{yy_mmm}{k_str}CE"
-        pe_sym = f"MCX:{symbol}{yy_mmm}{k_str}PE"
-
-        symbols.extend(fut_candidates + [ce_sym, pe_sym])
-        sym_map[symbol] = {
-            "futs": fut_candidates,
-            "ce": ce_sym,
-            "pe": pe_sym,
-            "plan": p,
-        }
-
-    unique_symbols = list(dict.fromkeys(symbols))
-
-    try:
-        fyers = fyersModel.FyersModel(
-            client_id=client_id.strip(),
-            token=access_token.strip(),
-            is_async=False,
-            log_path="",
-        )
-        resp = fyers.quotes(data={"symbols": ",".join(unique_symbols)})
-        if resp.get("s") != "ok":
-            return {"error": f"Fyers MCX API Error: {resp.get('message', resp)}"}
-
-        parsed = {}
-        latest_ts = 0
-        for item in resp.get("d", []):
-            n = item.get("n", "")
-            v = item.get("v", {})
-            if v.get("tt"):
-                latest_ts = max(latest_ts, int(v.get("tt", 0)))
-            parsed[n] = {
-                "ltp": float(v.get("lp", 0.0)),
-                "oi": float(v.get("oi", 0.0)),
-                "vol": float(v.get("volume", 0.0)),
-            }
-
-        now_ist = datetime.now(IST)
-        fetch_time_ist = now_ist.strftime("%d-%b-%Y %I:%M:%S %p IST")
-        today_str = now_ist.strftime("%Y-%m-%d")
-
-        is_weekend = now_ist.weekday() >= 5
-        mins = now_ist.hour * 60 + now_ist.minute
-        outside_mcx = mins < (9 * 60) or mins > (23 * 60 + 30)
-
-        quotes_out = {}
-        any_live_spot = False
-        for symbol, info in sym_map.items():
-            p = info["plan"]
-            l_spot = 0.0
-            active_fut_sym = ""
-            for f_sym in info["futs"]:
-                val = parsed.get(f_sym, {}).get("ltp", 0.0)
-                if val > 0:
-                    l_spot = val
-                    active_fut_sym = f_sym
-                    break
-            if l_spot > 0:
-                any_live_spot = True
-
-            q_ce = parsed.get(info["ce"], {})
-            q_pe = parsed.get(info["pe"], {})
-            l_ce = q_ce.get("ltp", 0.0)
-            l_pe = q_pe.get("ltp", 0.0)
-
-            fut_buy = round(p["naked_ce_be"], 2)
-            fut_sell = round(p["naked_pe_be"], 2)
-            ce_buy = round(p["atm_ce_close"], 2)
-            pe_buy = round(p["atm_pe_close"], 2)
-
-            is_crossed_now = (
-                (l_spot > fut_buy)
-                or (0 < l_spot < fut_sell)
-                or (l_ce > ce_buy and l_ce > 0)
-                or (l_pe > pe_buy and l_pe > 0)
-            )
-
-            exact_time = ""
-            if is_crossed_now and not (is_weekend or outside_mcx):
-                exact_time = _find_exact_crossing_time(
-                    fyers=fyers,
-                    fut_sym=active_fut_sym,
-                    ce_sym=info["ce"],
-                    pe_sym=info["pe"],
-                    fut_buy=fut_buy,
-                    fut_sell=fut_sell,
-                    ce_buy=ce_buy,
-                    pe_buy=pe_buy,
-                    today_str=today_str,
-                )
-
-            quotes_out[symbol] = {
-                "live_spot": l_spot,
-                "live_ce_ltp": l_ce,
-                "live_pe_ltp": l_pe,
-                "ce_oi_diff": q_ce.get("oi", p["atm_ce_oi"]) - p["atm_ce_oi"],
-                "pe_oi_diff": q_pe.get("oi", p["atm_pe_oi"]) - p["atm_pe_oi"],
-                "ce_ltp_diff": l_ce - p["atm_ce_close"],
-                "pe_ltp_diff": l_pe - p["atm_pe_close"],
-                "exact_crossed_time": exact_time,
-            }
-
-        if is_weekend or outside_mcx or not any_live_spot:
-            is_closed = True
-            exch_time_str = "Last Session EOD Close"
-        else:
-            is_closed = False
-            exch_time_str = fetch_time_ist
-
-        return {
-            "quotes": quotes_out,
-            "fetch_time_ist": fetch_time_ist,
-            "exch_time_ist": exch_time_str,
-            "is_market_closed": is_closed,
-        }
-    except Exception as e:
-        return {"error": str(e)}
-
-def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_token: str = ""):
-    if df_mcx.empty:
+    if not computed_plans:
+        st.info("No matching stock option setups found for the selected filter.")
         return
 
-    st.markdown("---")
-    show_mcx = st.toggle(
-        "🛢️ Toggle MCX Commodities Action Plan (All 7 Commodities + Live Watch)",
-        value=True,
-        key="toggle_mcx_action_plan",
-    )
-    if not show_mcx:
-        return
-
-    st.subheader("🛢️ MCX Commodities — Institutional Option Buying Action Plan (All 7)")
-
-    trade_dates = sorted(df_mcx["Trade_Date"].unique(), reverse=True)
-    col_dt, col_win, col_dl = st.columns([1.2, 1.2, 1.6])
-    with col_dt:
-        mcx_date = st.selectbox("Select MCX EOD Date:", options=trade_dates, index=0, key="mcx_eod_date")
-    with col_win:
-        mcx_window = st.selectbox(
-            "Strike Range Filter:",
-            options=["±5 Strikes", "±10 Strikes", "All Strikes"],
-            index=1,
-            key="mcx_win_sel",
-        )
-
-    df_dt = df_mcx[df_mcx["Trade_Date"] == mcx_date].copy()
-    avail_mcx = [s for s in MCX_TARGET_SYMBOLS if s in df_dt["Index"].unique()]
-    if not avail_mcx:
-        st.info("No rows found for CRUDEOIL, CRUDEOILM, NATURALGAS, GOLD, GOLDM, SILVER, or SILVERM.")
-        return
-
-    # Build Action Plan for ALL 7 MCX Commodities (nearest active expiry each)
-    mcx_plans = []
-    for sym in avail_mcx:
-        sym_expiries = sorted(df_dt[df_dt["Index"] == sym]["Expiry"].unique())
-        if not sym_expiries:
-            continue
-        plan = analyze_index_action_plan(df_dt, sym, sym_expiries[0], mcx_window)
-        if plan:
-            mcx_plans.append(plan)
-
-    if not mcx_plans:
-        return
-
-    with col_dl:
-        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-        excel_bytes = _build_mcx_excel_bytes(mcx_plans, mcx_date)
+    col_hdr_info, col_hdr_dl = st.columns([2.6, 1.4])
+    with col_hdr_info:
+        st.caption(f"Loaded **{len(computed_plans)}** stock(s) for EOD **`{stk_date}`** ({active_set_label.replace('_', ' ')}).")
+    with col_hdr_dl:
+        stk_excel_bytes = _build_stock_excel_bytes(computed_plans, stk_date, active_set_label)
         st.download_button(
-            label="📥 Download All 7 MCX Plan (Excel .xlsx)",
-            data=excel_bytes,
-            file_name=f"MCX_7_Commodities_Action_Plan_{mcx_date}.xlsx",
+            label=f"📥 Download {active_set_label.replace('_', ' ')} Plan (Excel .xlsx)",
+            data=stk_excel_bytes,
+            file_name=f"FnO_Stocks_{active_set_label}_{stk_date}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             width="stretch",
         )
 
-    tab_cards, tab_live_watch, tab_charts = st.tabs([
-        "📋 All 7 Action Plan Cards",
-        "⚡ Live Watch (All 7 Crossed Status)",
-        "📊 OI Charts & Level Cheat-Sheet",
+    tab_stk_cards, tab_stk_live = st.tabs([
+        f"📋 All {len(computed_plans)} Action Plan Cards",
+        f"⚡ Live Watch (All {len(computed_plans)} Crossed Status)",
     ])
 
     # -----------------------------------------------------------------
-    # TAB 1: ALL 7 COMMODITIES IN 3-CARD LAYOUT (MATCHING IMAGE 1)
+    # TAB 1: 3-CARD ACTION PLAN LAYOUT
     # -----------------------------------------------------------------
-    with tab_cards:
-        for plan in mcx_plans:
+    with tab_stk_cards:
+        for plan in computed_plans:
             sym = plan["index"]
+            nearest_exp = plan["expiry"]
+
             st.markdown(
-                f"#### 🔹 `{sym}` | EOD Spot: **`{plan['spot']:,.2f}`** | Exp: `{plan['expiry']}` | "
+                f"#### 🔹 `{sym}` | EOD Spot: **`{plan['spot']:,.2f}`** | Exp: `{nearest_exp}` | "
                 f"ATM: `{plan['atm_strike']:g}` | Regime: **{plan['regime']}** (`{plan['primary_bias']}`)"
             )
 
             col_chop, col_ce, col_pe = st.columns(3)
+
             with col_chop:
                 st.markdown("##### ⛔ 1. No-Trade Chop Zone")
                 st.info(
@@ -1966,15 +1682,15 @@ def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_tok
                     f"- Spot is pinned near **Max Pain (`{plan['max_pain']:,.2f}`)**.\n"
                     f"- ATM `{plan['atm_strike']:g} CE` (`{plan['atm_ce_close']:.2f}`) & "
                     f"`PE` (`{plan['atm_pe_close']:.2f}`) decay rapidly inside this band.\n"
-                    f"- **Rule:** Do NOT buy options inside this corridor."
+                    f"- **Rule:** Do NOT buy options at 09:15 AM inside this corridor."
                 )
 
             with col_ce:
                 st.markdown("##### 🟢 2. When to Buy CE (Upside)")
                 st.success(
-                    f"**Entry Trigger:** Futures sustains above **`{plan['naked_ce_be']:,.2f}`**\n\n"
+                    f"**Entry Trigger:** Spot sustains above **`{plan['naked_ce_be']:,.2f}`**\n\n"
                     f"- **Confirmation:** `{plan['atm_strike']:g} CE` breaks above **`{plan['atm_ce_close']:.2f}`** "
-                    f"and OI (`{plan['atm_ce_oi']:,.0f}`) drops (**Short Covering**).\n"
+                    f"and OI (`{plan['atm_ce_oi']/1e5:.2f}L`) drops (**Short Covering**).\n"
                     f"- **Target 1:** `{plan['upper_straddle_trap']:,.2f}` (Full Straddle Trap)\n"
                     f"- **Target 2:** `{plan['ultimate_ce_wall']:,.2f}` (Major Call Wall)"
                 )
@@ -1982,108 +1698,117 @@ def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_tok
             with col_pe:
                 st.markdown("##### 🔴 3. When to Buy PE (Downside)")
                 st.error(
-                    f"**Entry Trigger:** Futures breaks below **`{plan['naked_pe_be']:,.2f}`**\n\n"
+                    f"**Entry Trigger:** Spot breaks below **`{plan['naked_pe_be']:,.2f}`**\n\n"
                     f"- **Confirmation:** `{plan['atm_strike']:g} PE` breaks above **`{plan['atm_pe_close']:.2f}`** "
-                    f"and OI (`{plan['atm_pe_oi']:,.0f}`) unwinds.\n"
+                    f"and OI (`{plan['atm_pe_oi']/1e5:.2f}L`) unwinds.\n"
                     f"- **Target 1:** `{plan['lower_straddle_trap']:,.2f}` (Full Straddle Trap)\n"
                     f"- **Target 2:** `{plan['ultimate_pe_wall']:,.2f}` (Major Put Floor)"
                 )
 
     # -----------------------------------------------------------------
-    # TAB 2: LIVE WATCH TABLE FOR ALL 7 COMMODITIES
+    # TAB 2: LIVE WATCH TABLE (MATCHING MCX LIVE WATCH TAB)
     # -----------------------------------------------------------------
-        # -----------------------------------------------------------------
-    # TAB 2: LIVE WATCH TABLE FOR ALL 7 COMMODITIES (WITH CROSSED TIME)
-    # -----------------------------------------------------------------
-    with tab_live_watch:
-        c_lbtn, c_linfo = st.columns([1.3, 2.7])
+    with tab_stk_live:
+        if len(computed_plans) > 15:
+            st.info(
+                "Switch to **3) Custom Stocks (5 to 10)** or **4) Preferred Watchlist (Set 1 & Set 2: 8–10)** "
+                "above to fetch live Fyers quotes for up to 10 stocks at once."
+            )
+            return
+
+        cache_key = f"stk_live_cache_{active_set_label}"
+        c_lbtn, c_linfo = st.columns([1.4, 2.6])
         with c_lbtn:
-            run_all_mcx = st.button(
-                "🔄 Fetch Live Quotes (All 7 MCX)",
+            run_stk_live = st.button(
+                f"🔄 Fetch Live Quotes ({active_set_label.replace('_', ' ')})",
                 type="primary",
                 width="stretch",
-                key="btn_mcx_live_watch_all7",
+                key=f"btn_stk_live_{active_set_label}",
             )
         with c_linfo:
             if not client_id or not access_token:
-                st.caption("🔑 Enter/Generate your **Fyers Access Token** in the left sidebar to check live breakout status across all 7 commodities.")
+                st.caption("🔑 Enter/Generate your **Fyers Access Token** in the left sidebar to check live breakout status.")
             else:
-                st.caption("Checks Live Futures + ATM CE & ATM PE across all 7 MCX commodities and logs exact IST crossing times.")
+                st.caption(f"Checks Live Spot + ATM CE & ATM PE across all {len(computed_plans)} stocks and logs exact IST crossing times.")
 
-        if run_all_mcx:
+        if run_stk_live:
             if not client_id or not access_token:
                 st.error("Please generate or paste your Fyers Access Token in the left sidebar first.")
             else:
-                st.session_state["mcx_all7_live_cache"] = fetch_fyers_mcx_all_live(
-                    client_id, access_token, mcx_plans
+                st.session_state[cache_key] = fetch_fyers_stock_watchlist_live(
+                    client_id, access_token, computed_plans
                 )
 
-        live_all = st.session_state.get("mcx_all7_live_cache")
-        if live_all and "error" in live_all:
-            st.error(live_all["error"])
-            live_all = None
+        live_wl = st.session_state.get(cache_key)
+        if live_wl and "error" in live_wl:
+            st.error(live_wl["error"])
+            live_wl = None
 
-        if live_all:
-            if live_all.get("is_market_closed"):
-                st.warning(f"⏸️ **MCX Closed / Holiday ({live_all['fetch_time_ist']}):** Showing **{live_all['exch_time_ist']}** values.")
+        if live_wl:
+            if live_wl.get("is_market_closed"):
+                st.warning(
+                    f"⏸️ **Market Closed / Holiday ({live_wl['fetch_time_ist']}):** "
+                    f"Showing **{live_wl['exch_time_ist']}** values."
+                )
             else:
-                st.caption(f"🟢 **Live MCX Feed:** `{live_all['exch_time_ist']}` | **Checked:** `{live_all['fetch_time_ist']}`")
+                st.caption(
+                    f"🟢 **Live Stock Feed:** `{live_wl['exch_time_ist']}` | "
+                    f"**Checked:** `{live_wl['fetch_time_ist']}`"
+                )
 
-        # Persistent crossing time log per commodity & EOD date
-        cross_log_key = f"mcx_cross_times_{mcx_date}"
+        cross_log_key = f"stk_cross_times_{stk_date}_{active_set_label}"
         if cross_log_key not in st.session_state:
             st.session_state[cross_log_key] = {}
 
+        stocks_dict = live_wl.get("stocks", {}) if live_wl else {}
+        tick_time = live_wl.get("exch_time_ist", "") if live_wl else ""
         watch_rows = []
-        quotes_dict = live_all.get("quotes", {}) if live_all else {}
-        tick_time = live_all.get("exch_time_ist", "") if live_all else ""
 
-        for p in mcx_plans:
+        for p in computed_plans:
             sym = p["index"]
             k_str = f"{p['atm_strike']:g}"
-            fut_buy = round(p["naked_ce_be"], 2)
-            fut_sell = round(p["naked_pe_be"], 2)
+            spot_buy = round(p["naked_ce_be"], 2)
+            spot_sell = round(p["naked_pe_be"], 2)
             ce_buy = round(p["atm_ce_close"], 2)
             pe_buy = round(p["atm_pe_close"], 2)
 
-            q = quotes_dict.get(sym)
-            if q and q["live_spot"] > 0:
-                l_fut = round(q["live_spot"], 2)
-                l_ce = round(q["live_ce_ltp"], 2)
-                l_pe = round(q["live_pe_ltp"], 2)
-                ce_oi_d = q["ce_oi_diff"]
-                pe_oi_d = q["pe_oi_diff"]
+            sq = stocks_dict.get(sym)
+            if sq and sq["live_spot"] > 0:
+                l_spot = round(sq["live_spot"], 2)
+                l_ce = round(sq["live_ce_ltp"], 2)
+                l_pe = round(sq["live_pe_ltp"], 2)
+                ce_oi_d = sq["ce_oi_diff"]
+                pe_oi_d = sq["pe_oi_diff"]
 
-                fut_crossed_up = l_fut > fut_buy
-                fut_crossed_dn = l_fut < fut_sell
+                spot_crossed_up = l_spot > spot_buy
+                spot_crossed_dn = l_spot < spot_sell
                 ce_crossed = l_ce > ce_buy and l_ce > 0
                 pe_crossed = l_pe > pe_buy and l_pe > 0
 
-                if fut_crossed_up and ce_crossed:
+                if spot_crossed_up and ce_crossed:
                     sig_code = "BUY_CE_CONFIRMED"
                     status = "🟢 BUY CE CROSSED (CONFIRMED)"
-                elif fut_crossed_dn and pe_crossed:
+                elif spot_crossed_dn and pe_crossed:
                     sig_code = "BUY_PE_CONFIRMED"
                     status = "🔴 BUY PE CROSSED (CONFIRMED)"
-                elif fut_crossed_up:
-                    sig_code = "FUT_BUY_CROSSED"
-                    status = "⚠️ FUT BUY CROSSED (Wait CE)"
-                elif fut_crossed_dn:
-                    sig_code = "FUT_SELL_CROSSED"
-                    status = "⚠️ FUT SELL CROSSED (Wait PE)"
+                elif spot_crossed_up:
+                    sig_code = "SPOT_BUY_CROSSED"
+                    status = "⚠️ SPOT BUY CROSSED (Wait CE)"
+                elif spot_crossed_dn:
+                    sig_code = "SPOT_SELL_CROSSED"
+                    status = "⚠️ SPOT SELL CROSSED (Wait PE)"
                 elif ce_crossed:
                     sig_code = "CE_LEVEL_CROSSED"
-                    status = "🟡 CE LEVEL CROSSED (Fut Inside)"
+                    status = "🟡 CE LEVEL CROSSED (Spot Inside)"
                 elif pe_crossed:
                     sig_code = "PE_LEVEL_CROSSED"
-                    status = "🟡 PE LEVEL CROSSED (Fut Inside)"
+                    status = "🟡 PE LEVEL CROSSED (Spot Inside)"
                 else:
                     sig_code = "NONE"
                     status = "⛔ NOT CROSSED (Inside Chop)"
 
-                # Log first timestamp when a level crosses; clear if back inside chop
                 if sig_code != "NONE":
-                    exact_t = q.get("exact_crossed_time", "")
+                    exact_t = sq.get("exact_crossed_time", "")
                     if exact_t:
                         crossed_time_str = exact_t
                     else:
@@ -2096,12 +1821,12 @@ def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_tok
                     st.session_state[cross_log_key].pop(sym, None)
                     crossed_time_str = "—"
 
-                live_fut_str = f"{l_fut:,.2f} ({l_fut - p['spot']:+,.2f})"
+                live_spot_str = f"{l_spot:,.2f} ({l_spot - p['spot']:+,.2f})"
                 live_ce_str = f"₹{l_ce:,.2f} ({'✅' if ce_crossed else '❌'})"
                 live_pe_str = f"₹{l_pe:,.2f} ({'✅' if pe_crossed else '❌'})"
-                oi_flow_str = f"CE: {ce_oi_d:+,.0f} | PE: {pe_oi_d:+,.0f}"
+                oi_flow_str = f"CE: {ce_oi_d/1e5:+.2f}L | PE: {pe_oi_d/1e5:+.2f}L"
             else:
-                live_fut_str = "Click Fetch Live"
+                live_spot_str = "Click Fetch Live"
                 live_ce_str = "—"
                 live_pe_str = "—"
                 oi_flow_str = "—"
@@ -2109,13 +1834,13 @@ def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_tok
                 crossed_time_str = "—"
 
             watch_rows.append({
-                "Commodity": sym,
+                "Stock": sym,
                 "Expiry": p["expiry"],
                 "ATM": k_str,
-                "EOD Fut": round(p["spot"], 2),
-                "Fut Buy Above": fut_buy,
-                "Fut Sell Below": fut_sell,
-                "Live Futures": live_fut_str,
+                "EOD Spot": round(p["spot"], 2),
+                "Spot Buy Above": spot_buy,
+                "Spot Sell Below": spot_sell,
+                "Live Spot": live_spot_str,
                 "Buy CE Above": ce_buy,
                 "Live CE": live_ce_str,
                 "Buy PE Above": pe_buy,
@@ -2125,19 +1850,18 @@ def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_tok
                 "Crossed Time": crossed_time_str,
             })
 
-        watch_df = pd.DataFrame(watch_rows)
-        st.dataframe(watch_df, width="stretch", hide_index=True)
+        stk_watch_df = pd.DataFrame(watch_rows)
+        st.dataframe(stk_watch_df, width="stretch", hide_index=True)
 
-        live_excel_buf = io.BytesIO()
-        with pd.ExcelWriter(live_excel_buf, engine="openpyxl") as writer:
-            watch_df.to_excel(writer, sheet_name="MCX_Live_Watch", index=False)
+        stk_live_buf = io.BytesIO()
+        with pd.ExcelWriter(stk_live_buf, engine="openpyxl") as writer:
+            stk_watch_df.to_excel(writer, sheet_name="Stocks_Live_Watch", index=False)
         st.download_button(
-            label="📥 Download Live Watch Table (Excel .xlsx)",
-            data=live_excel_buf.getvalue(),
-            file_name=f"MCX_Live_Watch_{mcx_date}.xlsx",
+            label=f"📥 Download {active_set_label.replace('_', ' ')} Live Watch (Excel .xlsx)",
+            data=stk_live_buf.getvalue(),
+            file_name=f"FnO_Stocks_Live_Watch_{active_set_label}_{stk_date}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-
     # -----------------------------------------------------------------
     # TAB 3: OI CHARTS & INDIVIDUAL LEVEL CHEAT-SHEET
     # -----------------------------------------------------------------
