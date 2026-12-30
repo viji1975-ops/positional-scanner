@@ -428,6 +428,8 @@ def compute_max_pain(df_exp: pd.DataFrame) -> float:
     return float(max_pain_strike)
 
 
+import gc
+
 def read_csv_or_zip(uploaded_file) -> list[pd.DataFrame]:
     dfs = []
     name = uploaded_file.name.lower()
@@ -444,7 +446,22 @@ def read_csv_or_zip(uploaded_file) -> list[pd.DataFrame]:
     return dfs
 
 
-@st.cache_data(show_spinner="Parsing NSE/BSE Bhavcopy...")
+def _optimize_df_memory(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return df
+    for col in ["Instrument", "Trade_Date", "Index", "Expiry", "Option_Type", "Activity"]:
+        if col in df.columns:
+            df[col] = df[col].astype("category")
+    for col in ["Strike", "Close", "Chg%", "Spot", "Cr"]:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce").astype("float32")
+    for col in ["Volume", "OI", "OI_Chg"]:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype("int64")
+    return df
+
+
+@st.cache_data(max_entries=2, show_spinner="Parsing NSE/BSE Bhavcopy...")
 def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
     frames = []
 
@@ -494,25 +511,36 @@ def parse_bhavcopy_files(uploaded_files) -> pd.DataFrame:
             })
 
             mapped = mapped.dropna(subset=["Strike"])
-            mapped["Activity"] = mapped.apply(
-                lambda r: classify_activity(r["Chg%"], r["OI_Chg"]), axis=1
+            mapped["Activity"] = np.where(
+                (mapped["Chg%"] > 0) & (mapped["OI_Chg"] > 0), "Option Buying",
+                np.where(
+                    (mapped["Chg%"] <= 0) & (mapped["OI_Chg"] > 0), "Option Writing",
+                    np.where((mapped["Chg%"] > 0) & (mapped["OI_Chg"] <= 0), "Short Covering", "Long Unwinding")
+                )
             )
-            frames.append(mapped)
+            frames.append(_optimize_df_memory(mapped))
+            del sub, mapped
+
+        del raw_list
+        gc.collect()
 
     if not frames:
         return pd.DataFrame()
 
     combined = pd.concat(frames, ignore_index=True)
+    del frames
     combined = combined.drop_duplicates(
         subset=["Instrument", "Trade_Date", "Index", "Expiry", "Strike", "Option_Type"]
     )
+    combined = _optimize_df_memory(combined)
+    gc.collect()
     return combined
 
 
 MCX_TARGET_SYMBOLS = ["CRUDEOIL", "CRUDEOILM", "NATURALGAS", "GOLD", "GOLDM", "SILVER", "SILVERM"]
 
 
-@st.cache_data(show_spinner="Parsing MCX Bhavcopy...")
+@st.cache_data(max_entries=2, show_spinner="Parsing MCX Bhavcopy...")
 def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
     """
     Universal parser for MCX Bhavcopy (.csv or .zip):
@@ -527,9 +555,7 @@ def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
         for raw in raw_list:
             cols = set(raw.columns)
 
-            # ---------------------------------------------------------
             # CASE A: SEBI UDiFF MCX FORMAT
-            # ---------------------------------------------------------
             if "TckrSymb" in cols and "FinInstrmTp" in cols:
                 df_u = raw.copy()
                 df_u["TckrSymb"] = df_u["TckrSymb"].astype(str).str.strip().str.upper()
@@ -589,9 +615,7 @@ def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
                     "Cr": np.round(cr_val, 2),
                 })
 
-            # ---------------------------------------------------------
             # CASE B: LEGACY MCX BHAVCOPY FORMAT (Symbol, Instrument Name)
-            # ---------------------------------------------------------
             elif "Symbol" in cols and "Instrument Name" in cols:
                 df_l = raw.copy()
                 df_l["Symbol"] = df_l["Symbol"].astype(str).str.strip().str.upper()
@@ -671,18 +695,28 @@ def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
                 continue
 
             mapped = mapped.dropna(subset=["Strike"])
-            mapped["Activity"] = mapped.apply(
-                lambda r: classify_activity(r["Chg%"], r["OI_Chg"]), axis=1
+            mapped["Activity"] = np.where(
+                (mapped["Chg%"] > 0) & (mapped["OI_Chg"] > 0), "Option Buying",
+                np.where(
+                    (mapped["Chg%"] <= 0) & (mapped["OI_Chg"] > 0), "Option Writing",
+                    np.where((mapped["Chg%"] > 0) & (mapped["OI_Chg"] <= 0), "Short Covering", "Long Unwinding")
+                )
             )
-            frames.append(mapped)
+            frames.append(_optimize_df_memory(mapped))
+
+        del raw_list
+        gc.collect()
 
     if not frames:
         return pd.DataFrame()
 
     combined = pd.concat(frames, ignore_index=True)
+    del frames
     combined = combined.drop_duplicates(
         subset=["Instrument", "Trade_Date", "Index", "Expiry", "Strike", "Option_Type"]
     )
+    combined = _optimize_df_memory(combined)
+    gc.collect()
     return combined
 
 
@@ -704,7 +738,6 @@ def filter_strike_window(sub: pd.DataFrame, strike_window: str) -> tuple[pd.Data
     return filtered, spot, atm_strike
 
 
-@st.cache_data
 def analyze_index_action_plan(
     df: pd.DataFrame, index_name: str, selected_expiry: str, strike_window: str
 ) -> dict:
@@ -721,8 +754,8 @@ def analyze_index_action_plan(
 
     atm_ce_close = float(atm_ce_rows["Close"].iloc[0]) if not atm_ce_rows.empty else 0.0
     atm_pe_close = float(atm_pe_rows["Close"].iloc[0]) if not atm_pe_rows.empty else 0.0
-    atm_ce_act = atm_ce_rows["Activity"].iloc[0] if not atm_ce_rows.empty else "N/A"
-    atm_pe_act = atm_pe_rows["Activity"].iloc[0] if not atm_pe_rows.empty else "N/A"
+    atm_ce_act = str(atm_ce_rows["Activity"].iloc[0]) if not atm_ce_rows.empty else "N/A"
+    atm_pe_act = str(atm_pe_rows["Activity"].iloc[0]) if not atm_pe_rows.empty else "N/A"
     atm_ce_oi = float(atm_ce_rows["OI"].iloc[0]) if not atm_ce_rows.empty else 0.0
     atm_pe_oi = float(atm_pe_rows["OI"].iloc[0]) if not atm_pe_rows.empty else 0.0
 
