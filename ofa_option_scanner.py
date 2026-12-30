@@ -401,7 +401,7 @@ for s in strikes:
 
         # Lock new signal into session_state if not already tracked (or if previous trade closed)
         existing = st.session_state.tracked_trades.get(contract_key)
-        if setup_tag != "WAIT" and (existing is None or existing["outcome"] in ["🎯 TGT HIT", "🛑 SL HIT"]):
+        if setup_tag != "WAIT" and (existing is None or existing["outcome"].startswith(("🎯 TGT HIT", "🛑 SL HIT"))):
             st.session_state.tracked_trades[contract_key] = {
                 "setup": setup_tag,
                 "entry": entry_val,
