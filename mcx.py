@@ -1270,7 +1270,7 @@ def render_deep_study_sheet(
                 return "Downside Put Support / Defense Floor"
 
             top10_display = pd.DataFrame({
-                "Strike & Type": top10_turn["Strike"].astype(int).astype(str) + " " + top10_turn["Option_Type"],
+                "Strike & Type": top10_turn["Strike"].astype(int).astype(str) + " " + top10_turn["Option_Type"].astype(str),
                 "Close": top10_turn["Close"].round(2),
                 "Chg%": top10_turn["Chg%"].round(2),
                 "Turnover (Cr)": top10_turn["Cr"].round(2),
@@ -1341,7 +1341,7 @@ def render_deep_study_sheet(
 
             drill_display = pd.DataFrame({
                 "Rank": range(1, len(drill_add) + 1),
-                "Strike & Type": drill_add["Strike"].astype(int).astype(str) + " " + drill_add["Option_Type"],
+                "Strike & Type": drill_add["Strike"].astype(int).astype(str) + " " + drill_add["Option_Type"].astype(str),
                 "Close": drill_add["Close"].round(2),
                 "Prev OI (L)": (drill_add["Prev_OI"] / 1e5).round(2),
                 "Total OI (L)": (drill_add["OI"] / 1e5).round(2),
