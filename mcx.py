@@ -545,7 +545,8 @@ def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
     """
     Universal parser for MCX Bhavcopy (.csv or .zip):
     Supports BOTH SEBI UDiFF format (TckrSymb, FinInstrmTp) AND Legacy MCX format (Symbol, Instrument Name).
-    Automatically maps underlying Futures price onto Option rows if UndrlygPric is missing/zero.
+    Maps exact-month Futures price first, falling back to the nearest active Futures contract
+    (e.g., for bi-monthly GOLD/SILVER contracts where option and futures expiry months differ).
     """
     frames = []
 
@@ -555,7 +556,9 @@ def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
         for raw in raw_list:
             cols = set(raw.columns)
 
+            # ---------------------------------------------------------
             # CASE A: SEBI UDiFF MCX FORMAT
+            # ---------------------------------------------------------
             if "TckrSymb" in cols and "FinInstrmTp" in cols:
                 df_u = raw.copy()
                 df_u["TckrSymb"] = df_u["TckrSymb"].astype(str).str.strip().str.upper()
@@ -568,13 +571,26 @@ def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
                 df_u["TradDt"] = df_u["TradDt"].astype(str).str.strip() if "TradDt" in cols else "Latest"
 
                 fut_rows = df_u[df_u["FinInstrmTp"].isin(["FUTCOM", "FU", "IDF", "STF"])].copy()
-                fut_price_map = {}
+                fut_exact_map = {}
+                fut_nearest_map = {}
+
                 if not fut_rows.empty:
                     fut_rows["ClsPric_num"] = pd.to_numeric(fut_rows["ClsPric"], errors="coerce").fillna(0.0)
-                    for _, fr in fut_rows.iterrows():
-                        key = (fr["TradDt"], fr["TckrSymb"], fr["XpryDt"][:7])
-                        if fr["ClsPric_num"] > 0:
-                            fut_price_map[key] = fr["ClsPric_num"]
+                    fut_valid = fut_rows[fut_rows["ClsPric_num"] > 0].sort_values(by="XpryDt")
+
+                    for _, fr in fut_valid.iterrows():
+                        exact_key = (fr["TradDt"], fr["TckrSymb"], fr["XpryDt"][:7])
+                        fut_exact_map[exact_key] = float(fr["ClsPric_num"])
+
+                        near_key = (fr["TradDt"], fr["TckrSymb"])
+                        if near_key not in fut_nearest_map and fr["XpryDt"] >= fr["TradDt"]:
+                            fut_nearest_map[near_key] = float(fr["ClsPric_num"])
+
+                    # Fallback if all futures rows had XpryDt < TradDt
+                    for _, fr in fut_valid.iterrows():
+                        near_key = (fr["TradDt"], fr["TckrSymb"])
+                        if near_key not in fut_nearest_map:
+                            fut_nearest_map[near_key] = float(fr["ClsPric_num"])
 
                 opt_rows = df_u[df_u["FinInstrmTp"].isin(["OPF", "OPTCOM", "OP", "IDO", "STO"])].copy()
                 if opt_rows.empty:
@@ -591,12 +607,19 @@ def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
                 else:
                     cr_val = (close_price * vol) / 1e7
 
-                raw_spot = pd.to_numeric(opt_rows["UndrlygPric"], errors="coerce").fillna(0.0) if "UndrlygPric" in cols else pd.Series(0.0, index=opt_rows.index)
+                raw_spot = (
+                    pd.to_numeric(opt_rows["UndrlygPric"], errors="coerce").fillna(0.0)
+                    if "UndrlygPric" in cols
+                    else pd.Series(0.0, index=opt_rows.index)
+                )
                 resolved_spots = []
                 for idx_r, row in opt_rows.iterrows():
                     sp = float(raw_spot.loc[idx_r])
                     if sp <= 0:
-                        sp = fut_price_map.get((row["TradDt"], row["TckrSymb"], row["XpryDt"][:7]), 0.0)
+                        sp = fut_exact_map.get(
+                            (row["TradDt"], row["TckrSymb"], row["XpryDt"][:7]),
+                            fut_nearest_map.get((row["TradDt"], row["TckrSymb"]), 0.0),
+                        )
                     resolved_spots.append(sp)
 
                 mapped = pd.DataFrame({
@@ -615,7 +638,9 @@ def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
                     "Cr": np.round(cr_val, 2),
                 })
 
+            # ---------------------------------------------------------
             # CASE B: LEGACY MCX BHAVCOPY FORMAT (Symbol, Instrument Name)
+            # ---------------------------------------------------------
             elif "Symbol" in cols and "Instrument Name" in cols:
                 df_l = raw.copy()
                 df_l["Symbol"] = df_l["Symbol"].astype(str).str.strip().str.upper()
@@ -637,13 +662,25 @@ def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
                 )
 
                 fut_rows = df_l[df_l["Instrument Name"] == "FUTCOM"].copy()
-                fut_price_map = {}
+                fut_exact_map = {}
+                fut_nearest_map = {}
+
                 if not fut_rows.empty:
                     fut_rows["Close_num"] = pd.to_numeric(fut_rows["Close"], errors="coerce").fillna(0.0)
-                    for _, fr in fut_rows.iterrows():
-                        key = (fr["Norm_TradeDt"], fr["Symbol"], fr["Norm_Expiry"][:7])
-                        if fr["Close_num"] > 0:
-                            fut_price_map[key] = fr["Close_num"]
+                    fut_valid = fut_rows[fut_rows["Close_num"] > 0].sort_values(by="Norm_Expiry")
+
+                    for _, fr in fut_valid.iterrows():
+                        exact_key = (fr["Norm_TradeDt"], fr["Symbol"], fr["Norm_Expiry"][:7])
+                        fut_exact_map[exact_key] = float(fr["Close_num"])
+
+                        near_key = (fr["Norm_TradeDt"], fr["Symbol"])
+                        if near_key not in fut_nearest_map and fr["Norm_Expiry"] >= fr["Norm_TradeDt"]:
+                            fut_nearest_map[near_key] = float(fr["Close_num"])
+
+                    for _, fr in fut_valid.iterrows():
+                        near_key = (fr["Norm_TradeDt"], fr["Symbol"])
+                        if near_key not in fut_nearest_map:
+                            fut_nearest_map[near_key] = float(fr["Close_num"])
 
                 opt_rows = df_l[df_l["Instrument Name"].isin(["OPTFUT", "OPTCOM"])].copy()
                 if opt_rows.empty:
@@ -672,7 +709,10 @@ def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
                     cr_val = (close_price * vol) / 1e7
 
                 resolved_spots = [
-                    fut_price_map.get((r["Norm_TradeDt"], r["Symbol"], r["Norm_Expiry"][:7]), 0.0)
+                    fut_exact_map.get(
+                        (r["Norm_TradeDt"], r["Symbol"], r["Norm_Expiry"][:7]),
+                        fut_nearest_map.get((r["Norm_TradeDt"], r["Symbol"]), 0.0),
+                    )
                     for _, r in opt_rows.iterrows()
                 ]
 
@@ -718,7 +758,6 @@ def parse_mcx_bhavcopy_files(uploaded_files) -> pd.DataFrame:
     combined = _optimize_df_memory(combined)
     gc.collect()
     return combined
-
 
 def filter_strike_window(sub: pd.DataFrame, strike_window: str) -> tuple[pd.DataFrame, float, float]:
     spot = float(sub["Spot"].iloc[0]) if sub["Spot"].iloc[0] > 0 else float(sub["Strike"].median())
