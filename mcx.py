@@ -328,6 +328,56 @@ def _build_stock_excel_bytes(stock_plans: list[dict], stk_date: str, set_label: 
             p["cheat_sheet_df"].to_excel(writer, sheet_name=p["index"][:31], index=False)
 
     return output.getvalue()
+def _find_exact_crossing_time(
+    fyers,
+    fut_sym: str,
+    ce_sym: str,
+    pe_sym: str,
+    fut_buy: float,
+    fut_sell: float,
+    ce_buy: float,
+    pe_buy: float,
+    today_str: str,
+) -> str:
+    """Scans today's 1-minute candles from Fyers History API to find the exact first crossing time."""
+    if not fut_sym:
+        return ""
+    try:
+        hist_resp = fyers.history(data={
+            "symbol": fut_sym,
+            "resolution": "1",
+            "date_format": "1",
+            "range_from": today_str,
+            "range_to": today_str,
+            "cont_flag": "1",
+        })
+        candles = hist_resp.get("candles", []) if hist_resp.get("s") == "ok" else []
+        for c in candles:
+            # c = [epoch_ts, open, high, low, close, volume]
+            ts, _, high_p, low_p, _, _ = c[0], c[1], c[2], c[3], c[4], c[5]
+            if high_p > fut_buy or low_p < fut_sell:
+                return datetime.fromtimestamp(ts, tz=IST).strftime("%I:%M %p IST")
+
+        # If Spot/Futures hasn't crossed yet, check ATM CE/PE 1-minute candles
+        for opt_sym, trigger_px in [(ce_sym, ce_buy), (pe_sym, pe_buy)]:
+            if not opt_sym or trigger_px <= 0:
+                continue
+            opt_hist = fyers.history(data={
+                "symbol": opt_sym,
+                "resolution": "1",
+                "date_format": "1",
+                "range_from": today_str,
+                "range_to": today_str,
+                "cont_flag": "1",
+            })
+            opt_candles = opt_hist.get("candles", []) if opt_hist.get("s") == "ok" else []
+            for c in opt_candles:
+                ts, _, high_p, _, _, _ = c[0], c[1], c[2], c[3], c[4], c[5]
+                if high_p > trigger_px:
+                    return datetime.fromtimestamp(ts, tz=IST).strftime("%I:%M %p IST")
+    except Exception:
+        pass
+    return ""
 
 def fetch_fyers_stock_watchlist_live(
     client_id: str,
