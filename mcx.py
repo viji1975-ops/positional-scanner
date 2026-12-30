@@ -1862,19 +1862,6 @@ def render_stock_options_action_plan(df_all: pd.DataFrame, client_id: str = "", 
             file_name=f"FnO_Stocks_Live_Watch_{active_set_label}_{stk_date}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-    # -----------------------------------------------------------------
-    # TAB 3: OI CHARTS & INDIVIDUAL LEVEL CHEAT-SHEET
-    # -----------------------------------------------------------------
-    with tab_charts:
-        chart_sym = st.radio(
-            "Select Commodity for OI Charts & Level Cheat-Sheet:",
-            options=[p["index"] for p in mcx_plans],
-            horizontal=True,
-            key="mcx_chart_sym_radio",
-        )
-        sel_plan = next(p for p in mcx_plans if p["index"] == chart_sym)
-        render_oi_charts(sel_plan["filtered_sub"], sel_plan["atm_strike"], chart_sym, mcx_window)
-        st.dataframe(sel_plan["cheat_sheet_df"], width="stretch", hide_index=True)
 
 # =====================================================================
 # MAIN RENDERER
