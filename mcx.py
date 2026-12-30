@@ -1643,12 +1643,64 @@ def _build_mcx_excel_bytes(mcx_plans: list[dict], mcx_date: str) -> bytes:
     return output.getvalue()
 
 
+def _find_exact_crossing_time(
+    fyers,
+    fut_sym: str,
+    ce_sym: str,
+    pe_sym: str,
+    fut_buy: float,
+    fut_sell: float,
+    ce_buy: float,
+    pe_buy: float,
+    today_str: str,
+) -> str:
+    """Scans today's 1-minute candles from Fyers History API to find the exact first crossing time."""
+    if not fut_sym:
+        return ""
+    try:
+        hist_resp = fyers.history(data={
+            "symbol": fut_sym,
+            "resolution": "1",
+            "date_format": "1",
+            "range_from": today_str,
+            "range_to": today_str,
+            "cont_flag": "1",
+        })
+        candles = hist_resp.get("candles", []) if hist_resp.get("s") == "ok" else []
+        for c in candles:
+            # c = [epoch_ts, open, high, low, close, volume]
+            ts, _, high_p, low_p, _, _ = c[0], c[1], c[2], c[3], c[4], c[5]
+            if high_p > fut_buy or low_p < fut_sell:
+                return datetime.fromtimestamp(ts, tz=IST).strftime("%I:%M %p IST")
+
+        # If Futures hasn't crossed yet, check ATM CE/PE 1-minute candles
+        for opt_sym, trigger_px in [(ce_sym, ce_buy), (pe_sym, pe_buy)]:
+            if not opt_sym or trigger_px <= 0:
+                continue
+            opt_hist = fyers.history(data={
+                "symbol": opt_sym,
+                "resolution": "1",
+                "date_format": "1",
+                "range_from": today_str,
+                "range_to": today_str,
+                "cont_flag": "1",
+            })
+            opt_candles = opt_hist.get("candles", []) if opt_hist.get("s") == "ok" else []
+            for c in opt_candles:
+                ts, _, high_p, _, _, _ = c[0], c[1], c[2], c[3], c[4], c[5]
+                if high_p > trigger_px:
+                    return datetime.fromtimestamp(ts, tz=IST).strftime("%I:%M %p IST")
+    except Exception:
+        pass
+    return ""
+
+
 def fetch_fyers_mcx_all_live(
     client_id: str,
     access_token: str,
     mcx_plans: list[dict],
 ) -> dict:
-    """Fetches live Futures + ATM CE/PE quotes for all 7 MCX commodities in one batch call."""
+    """Fetches live Futures + ATM CE/PE quotes & exact intraday crossing times for all 7 MCX commodities."""
     if not FYERS_AVAILABLE or not client_id or not access_token:
         return {"error": "Fyers SDK not installed or credentials missing."}
     if not mcx_plans:
@@ -1664,9 +1716,9 @@ def fetch_fyers_mcx_all_live(
         k_val = p["atm_strike"]
         k_str = str(int(k_val)) if float(k_val).is_integer() else f"{k_val:g}"
 
-        # Build +1 month and +2 months YYMMM fallbacks (needed for bi-monthly GOLD/SILVER futures)
+        # Cover +0, +1, +2, +3 months for bi-monthly GOLD/SILVER futures (e.g. 27FEB, 27MAR)
         fut_candidates = []
-        for offset in (0, 1, 2):
+        for offset in (0, 1, 2, 3):
             m_tot = dt.month - 1 + offset
             y_off = dt.year + (m_tot // 12)
             m_off = (m_tot % 12) + 1
@@ -1714,6 +1766,7 @@ def fetch_fyers_mcx_all_live(
 
         now_ist = datetime.now(IST)
         fetch_time_ist = now_ist.strftime("%d-%b-%Y %I:%M:%S %p IST")
+        today_str = now_ist.strftime("%Y-%m-%d")
 
         is_weekend = now_ist.weekday() >= 5
         mins = now_ist.hour * 60 + now_ist.minute
@@ -1724,25 +1777,56 @@ def fetch_fyers_mcx_all_live(
         for symbol, info in sym_map.items():
             p = info["plan"]
             l_spot = 0.0
+            active_fut_sym = ""
             for f_sym in info["futs"]:
                 val = parsed.get(f_sym, {}).get("ltp", 0.0)
                 if val > 0:
                     l_spot = val
+                    active_fut_sym = f_sym
                     break
             if l_spot > 0:
                 any_live_spot = True
 
             q_ce = parsed.get(info["ce"], {})
             q_pe = parsed.get(info["pe"], {})
+            l_ce = q_ce.get("ltp", 0.0)
+            l_pe = q_pe.get("ltp", 0.0)
+
+            fut_buy = round(p["naked_ce_be"], 2)
+            fut_sell = round(p["naked_pe_be"], 2)
+            ce_buy = round(p["atm_ce_close"], 2)
+            pe_buy = round(p["atm_pe_close"], 2)
+
+            is_crossed_now = (
+                (l_spot > fut_buy)
+                or (0 < l_spot < fut_sell)
+                or (l_ce > ce_buy and l_ce > 0)
+                or (l_pe > pe_buy and l_pe > 0)
+            )
+
+            exact_time = ""
+            if is_crossed_now and not (is_weekend or outside_mcx):
+                exact_time = _find_exact_crossing_time(
+                    fyers=fyers,
+                    fut_sym=active_fut_sym,
+                    ce_sym=info["ce"],
+                    pe_sym=info["pe"],
+                    fut_buy=fut_buy,
+                    fut_sell=fut_sell,
+                    ce_buy=ce_buy,
+                    pe_buy=pe_buy,
+                    today_str=today_str,
+                )
 
             quotes_out[symbol] = {
                 "live_spot": l_spot,
-                "live_ce_ltp": q_ce.get("ltp", 0.0),
-                "live_pe_ltp": q_pe.get("ltp", 0.0),
+                "live_ce_ltp": l_ce,
+                "live_pe_ltp": l_pe,
                 "ce_oi_diff": q_ce.get("oi", p["atm_ce_oi"]) - p["atm_ce_oi"],
                 "pe_oi_diff": q_pe.get("oi", p["atm_pe_oi"]) - p["atm_pe_oi"],
-                "ce_ltp_diff": q_ce.get("ltp", 0.0) - p["atm_ce_close"],
-                "pe_ltp_diff": q_pe.get("ltp", 0.0) - p["atm_pe_close"],
+                "ce_ltp_diff": l_ce - p["atm_ce_close"],
+                "pe_ltp_diff": l_pe - p["atm_pe_close"],
+                "exact_crossed_time": exact_time,
             }
 
         if is_weekend or outside_mcx or not any_live_spot:
@@ -1750,14 +1834,7 @@ def fetch_fyers_mcx_all_live(
             exch_time_str = "Last Session EOD Close"
         else:
             is_closed = False
-            if latest_ts > 0:
-                exch_dt = datetime.fromtimestamp(latest_ts, tz=IST)
-                if exch_dt.hour == 5 and exch_dt.minute == 30 and exch_dt.second == 0:
-                    exch_time_str = fetch_time_ist
-                else:
-                    exch_time_str = exch_dt.strftime("%d-%b-%Y %I:%M:%S %p IST")
-            else:
-                exch_time_str = fetch_time_ist
+            exch_time_str = fetch_time_ist
 
         return {
             "quotes": quotes_out,
@@ -1967,11 +2044,15 @@ def render_mcx_action_plan(df_mcx: pd.DataFrame, client_id: str = "", access_tok
 
                 # Log first timestamp when a level crosses; clear if back inside chop
                 if sig_code != "NONE":
-                    prev_entry = st.session_state[cross_log_key].get(sym)
-                    if not prev_entry or prev_entry.get("sig") != sig_code:
-                        short_t = tick_time.split(" ", 1)[1] if " " in tick_time else tick_time
-                        st.session_state[cross_log_key][sym] = {"sig": sig_code, "time": short_t}
-                    crossed_time_str = st.session_state[cross_log_key][sym]["time"]
+                    exact_t = q.get("exact_crossed_time", "")
+                    if exact_t:
+                        crossed_time_str = exact_t
+                    else:
+                        prev_entry = st.session_state[cross_log_key].get(sym)
+                        if not prev_entry or prev_entry.get("sig") != sig_code:
+                            short_t = tick_time.split(" ", 1)[1] if " " in tick_time else tick_time
+                            st.session_state[cross_log_key][sym] = {"sig": sig_code, "time": short_t}
+                        crossed_time_str = st.session_state[cross_log_key][sym]["time"]
                 else:
                     st.session_state[cross_log_key].pop(sym, None)
                     crossed_time_str = "—"
