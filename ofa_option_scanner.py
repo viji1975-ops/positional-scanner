@@ -222,7 +222,7 @@ with st.sidebar:
         st.text_area("Active Access Token", value=st.session_state.access_token, height=90)
 
 # ---------------------------------------------------------
-# 5. MAIN DASHBOARD: OFA SETUP SCANNER
+# 5. MAIN DASHBOARD: TOP CONTROL BAR & LIVE STATUS
 # ---------------------------------------------------------
 st.title("OFA Option Buying Scanner (Absorption • Breakout • Delta Surge)")
 
@@ -237,7 +237,7 @@ fyers = fyersModel.FyersModel(
     log_path=""
 )
 
-col1, col2, col3, col4 = st.columns([1.2, 1.5, 1, 1])
+col1, col2, col3, col4, col5 = st.columns([1.1, 1.4, 1.0, 1.0, 1.0])
 with col1:
     index_choice = st.selectbox("Index", ["NIFTY", "SENSEX", "BANKNIFTY"])
 with col2:
@@ -246,7 +246,24 @@ with col2:
 with col3:
     strike_range = st.slider("ATM ± Strikes", 1, 6, 3)
 with col4:
+    st.write("")  # Vertical alignment spacer
+    scan_now = st.button("🔍 Scan Now", type="primary", use_container_width=True)
+with col5:
+    st.write("")  # Vertical alignment spacer
     auto_refresh = st.checkbox("Auto-Refresh (5s)", value=True)
+
+# Clear historical cache on manual "Scan Now" click so fresh candles pull immediately
+if scan_now:
+    st.cache_data.clear()
+
+# Live Scanner Status Banner (Running vs Idle + Last Scan Timestamp)
+last_scan_time = datetime.now().strftime("%H:%M:%S IST")
+ws_badge = "🟢 WebSocket Connected" if st.session_state.ws_running else "🟡 Initializing Feed..."
+
+if auto_refresh:
+    st.success(f"**STATUS: 🟢 RUNNING LIVE (Auto-Scanning every 5s)** | {ws_badge} | **Last Scan:** `{last_scan_time}`")
+else:
+    st.warning(f"**STATUS: ⏸️ IDLE / PAUSED (Manual Mode)** | {ws_badge} | **Last Scan:** `{last_scan_time}` — Click **🔍 Scan Now** or enable **Auto-Refresh (5s)**")
 
 # Fetch Spot Price & Build Strike Pair List
 spot_map = {"NIFTY": "NSE:NIFTY50-INDEX", "SENSEX": "BSE:SENSEX-INDEX", "BANKNIFTY": "NSE:NIFTYBANK-INDEX"}
@@ -331,18 +348,19 @@ def analyze_strike_pair(strike: int):
     return results
 
 # ---------------------------------------------------------
-# 7. EVALUATE SETUPS, LOCK LEVELS & TRACK TGT / SL HITS
+# 7. EVALUATE SETUPS, LOG HISTORY & TRACK TGT / SL HITS
 # ---------------------------------------------------------
-if "tracked_trades" not in st.session_state:
-    st.session_state.tracked_trades = {}
+if "trade_log" not in st.session_state:
+    st.session_state.trade_log = []
 
-# Reset tracked trades if index or expiry changes
+# Reset log only if user switches Index or Expiry Prefix
 current_context = f"{index_choice}_{expiry_prefix}"
 if st.session_state.get("trade_context") != current_context:
-    st.session_state.tracked_trades = {}
+    st.session_state.trade_log = []
     st.session_state.trade_context = current_context
 
 scanner_rows = []
+now_ist = datetime.now().strftime("%H:%M:%S")
 
 for s in strikes:
     pair_data = analyze_strike_pair(s)
@@ -362,6 +380,7 @@ for s in strikes:
         opp_prev = df_opp.iloc[-2]
 
         contract_key = f"{s} {active_leg}"
+        bar_time_str = curr["dt"].strftime("%H:%M")
         is_green = curr["close"] > curr["open"]
         opp_red = opp_curr["close"] < opp_curr["open"]
         prior_3_high = df_act.iloc[-4:-1]["high"].max()
@@ -399,95 +418,125 @@ for s in strikes:
             sl_val = round(prev["low"], 1)
             t1_val = round(entry_val + (entry_val - sl_val) * 1.5, 1)
 
-        # Lock new signal into session_state if not already tracked (or if previous trade closed)
-        existing = st.session_state.tracked_trades.get(contract_key)
-        if setup_tag != "WAIT" and (existing is None or existing["outcome"].startswith(("🎯 TGT HIT", "🛑 SL HIT"))):
-            st.session_state.tracked_trades[contract_key] = {
-                "setup": setup_tag,
-                "entry": entry_val,
-                "sl": sl_val,
-                "t1": t1_val,
-                "trigger_time": curr["dt"].strftime("%H:%M"),
-                "outcome": "⏳ IN TRADE"
-            }
+        # Check if this contract currently has an OPEN trade in the log
+        open_entry = next(
+            (t for t in st.session_state.trade_log if t["Strike"] == contract_key and t["Status"] == "⏳ OPEN"),
+            None
+        )
 
-        # Evaluate Live Outcome against Locked Entry / SL / T1
-        trade_rec = st.session_state.tracked_trades.get(contract_key)
-        outcome_badge = "-"
-        action_note = "-"
-        display_setup = setup_tag
+        # Add a new log entry if setup triggers and no OPEN trade exists for this strike
+        if setup_tag != "WAIT" and open_entry is None:
+            # Avoid duplicate logging on the exact same candle
+            already_logged_bar = any(
+                t["Strike"] == contract_key and t["Signal Time"] == bar_time_str
+                for t in st.session_state.trade_log
+            )
+            if not already_logged_bar:
+                new_rec = {
+                    "Signal Time": bar_time_str,
+                    "Strike": contract_key,
+                    "Freshness": freshness,
+                    "Setup": setup_tag,
+                    "Entry": entry_val,
+                    "SL": sl_val,
+                    "Target (T1)": t1_val,
+                    "Live LTP": round(curr["close"], 2),
+                    "Status": "⏳ OPEN",
+                    "Outcome Detail": "In Progress",
+                    "Hit Time": "-"
+                }
+                st.session_state.trade_log.insert(0, new_rec)
+                open_entry = new_rec
 
-        if trade_rec:
-            e_px, sl_px, t1_px = trade_rec["entry"], trade_rec["sl"], trade_rec["t1"]
-            ltp = curr["close"]
-            bar_hi = curr["high"]
-            bar_lo = curr["low"]
+        # Update ALL OPEN trades for this contract against live LTP / High / Low
+        ltp = round(curr["close"], 2)
+        bar_hi = curr["high"]
+        bar_lo = curr["low"]
 
-            if trade_rec["outcome"] == "⏳ IN TRADE":
-                if bar_hi >= t1_px or ltp >= t1_px:
-                    pts = round(t1_px - e_px, 1)
-                    trade_rec["outcome"] = f"🎯 TGT HIT (+{pts} pts)"
-                elif bar_lo <= sl_px or ltp <= sl_px:
-                    pts = round(e_px - sl_px, 1)
-                    trade_rec["outcome"] = f"🛑 SL HIT (-{pts} pts)"
+        for t in st.session_state.trade_log:
+            if t["Strike"] == contract_key and t["Status"] == "⏳ OPEN":
+                t["Live LTP"] = ltp
+                if bar_hi >= t["Target (T1)"] or ltp >= t["Target (T1)"]:
+                    pts = round(t["Target (T1)"] - t["Entry"], 1)
+                    t["Status"] = "🎯 TGT HIT"
+                    t["Outcome Detail"] = f"🎯 TGT HIT (+{pts} pts)"
+                    t["Hit Time"] = now_ist
+                elif bar_lo <= t["SL"] or ltp <= t["SL"]:
+                    pts = round(t["Entry"] - t["SL"], 1)
+                    t["Status"] = "🛑 SL HIT"
+                    t["Outcome Detail"] = f"🛑 SL HIT (-{pts} pts)"
+                    t["Hit Time"] = now_ist
 
-            outcome_badge = trade_rec["outcome"]
-            display_setup = f"{trade_rec['setup']} ({trade_rec['trigger_time']})"
-            action_note = f"Entry {e_px:.1f} | SL {sl_px:.1f} | T1 {t1_px:.1f}"
-
+        # Prepare row for Live Matrix
+        latest_rec = next((t for t in st.session_state.trade_log if t["Strike"] == contract_key), None)
         scanner_rows.append({
             "Strike": contract_key,
-            "LTP": round(curr["close"], 2),
+            "LTP": ltp,
             "5m Bar Delta": int(curr["delta"]),
             "Cum Delta (CΔ)": int(curr["cum_delta"]),
             "Flow Score": efficiency_score,
             "Supertrend": "BULLISH" if curr["st_dir"] == 1 else "BEARISH",
             "Opp Leg": f"{opp_leg} {opp_curr['close']:.1f} ({'RED' if opp_red else 'GREEN'})",
-            "Freshness": freshness if (setup_tag != "WAIT" or trade_rec) else "-",
-            "OFA Setup Signal": display_setup,
-            "Trade Plan (Entry / SL / T1)": action_note,
-            "Trade Outcome": outcome_badge
+            "Freshness": freshness if (setup_tag != "WAIT" or open_entry) else "-",
+            "OFA Setup Signal": open_entry["Setup"] if open_entry else setup_tag,
+            "Trade Plan (Entry / SL / T1)": (
+                f"Entry {open_entry['Entry']:.1f} | SL {open_entry['SL']:.1f} | T1 {open_entry['Target (T1)']:.1f}"
+                if open_entry else "-"
+            ),
+            "Latest Status": (
+                f"{latest_rec['Outcome Detail']} @ {latest_rec['Hit Time']}"
+                if latest_rec and latest_rec["Status"] != "⏳ OPEN"
+                else ("⏳ OPEN" if open_entry else "-")
+            )
         })
 
 scan_df = pd.DataFrame(scanner_rows)
 
+# ---------------------------------------------------------
+# 8. DISPLAY TOP PICKS, PERSISTENT OUTCOME LOG & FULL MATRIX
+# ---------------------------------------------------------
 if not scan_df.empty:
-    # Add a Clear Completed Trades button
-    hdr_col1, hdr_col2 = st.columns([4, 1])
-    with hdr_col2:
-        if st.button("Reset Closed Trades", use_container_width=True):
-            st.session_state.tracked_trades = {
-                k: v for k, v in st.session_state.tracked_trades.items() if v["outcome"] == "⏳ IN TRADE"
-            }
-            st.rerun()
-
-    active_signals = scan_df[scan_df["OFA Setup Signal"] != "WAIT"].copy()
+    active_signals = scan_df[scan_df["Latest Status"] == "⏳ OPEN"].copy()
 
     if not active_signals.empty:
-        # Prioritize OPEN trades first, then 🔥 FRESH reversals, then highest Flow Score
-        active_signals["is_open"] = active_signals["Trade Outcome"].str.contains("IN TRADE", na=False)
         active_signals["is_fresh"] = active_signals["Freshness"].str.contains("FRESH", na=False)
         active_signals = active_signals.sort_values(
-            by=["is_open", "is_fresh", "Flow Score"],
-            ascending=[False, False, False]
-        ).drop(columns=["is_open", "is_fresh"])
+            by=["is_fresh", "Flow Score"], ascending=[False, False]
+        ).drop(columns=["is_fresh"])
 
-        open_trades = active_signals[active_signals["Trade Outcome"].str.contains("IN TRADE", na=False)]
-        if not open_trades.empty:
-            top_pick = open_trades.iloc[0]
-            st.success(
-                f"Active Signals: {len(active_signals)} | 🏆 Top Open Pick ({top_pick['Freshness']}): "
-                f"**{top_pick['Strike']}** @ **{top_pick['LTP']}** "
-                f"(5m Delta: {top_pick['5m Bar Delta']:+,} | {top_pick['Trade Plan (Entry / SL / T1)']})"
-            )
-        else:
-            st.info("All triggered trades have hit Target or SL. Waiting for next fresh setup...")
-
+        top_pick = active_signals.iloc[0]
+        st.success(
+            f"Open Trades: {len(active_signals)} | 🏆 Top Open Pick ({top_pick['Freshness']}): "
+            f"**{top_pick['Strike']}** @ **{top_pick['LTP']}** "
+            f"(5m Delta: {top_pick['5m Bar Delta']:+,} | {top_pick['Trade Plan (Entry / SL / T1)']})"
+        )
         st.dataframe(active_signals, use_container_width=True, hide_index=True)
 
-    st.subheader("Live Strike-by-Strike OFA Matrix")
-    st.dataframe(scan_df, use_container_width=True, hide_index=True)
+# Persistent Signal & Outcome History Section
+st.divider()
+log_col1, log_col2 = st.columns([4, 1])
+with log_col1:
+    st.subheader("📋 Signal & Outcome Log (Open • Target Hit • SL Hit)")
+with log_col2:
+    if st.button("Clear Log History", use_container_width=True):
+        st.session_state.trade_log = []
+        st.rerun()
 
+if st.session_state.trade_log:
+    log_df = pd.DataFrame(st.session_state.trade_log)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Total Signals", len(log_df))
+    m2.metric("⏳ Open", int((log_df["Status"] == "⏳ OPEN").sum()))
+    m3.metric("🎯 Target Hit", int((log_df["Status"] == "🎯 TGT HIT").sum()))
+    m4.metric("🛑 SL Hit", int((log_df["Status"] == "🛑 SL HIT").sum()))
+
+    st.dataframe(log_df, use_container_width=True, hide_index=True)
+else:
+    st.caption("No OFA setups triggered yet in this session. New signals will log automatically here with timestamps.")
+
+st.divider()
+st.subheader("Live Strike-by-Strike OFA Matrix")
+st.dataframe(scan_df, use_container_width=True, hide_index=True)
 
 
 
