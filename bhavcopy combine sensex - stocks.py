@@ -536,6 +536,259 @@ def render_institutional_radar_section(fo_df, target_dt, is_index=False, key_pre
         mime="text/csv",
         key=f"dl_{key_prefix}_{target_dt}"
     )
+def run_live_intraday_writer_trap_radar(fy_model, fo_df, base_dt, replay_date=None, top_n_scan=35):
+    """
+    Compares 20-22 day EOD Bhavcopy baselines (anchored on `base_dt`, e.g., 2026-12-29)
+    against Fyers Live (or Replay `replay_date`, e.g., 2026-12-30) to detect:
+      1) Exact IST timestamp when option writers got trapped intraday
+      2) Strong Upmove (CE) vs Strong Downmove (PE) direction forecast
+      3) Option Buyer Entry, Stop-Loss & Targets for CE / PE
+    """
+    from datetime import datetime
+    import pytz
+
+    ist_tz = pytz.timezone("Asia/Kolkata")
+    ist_now = datetime.now(ist_tz)
+    session_dt = replay_date if replay_date else ist_now.strftime("%Y-%m-%d")
+    is_replay = bool(replay_date)
+
+    df = fo_df[fo_df["TradDt"] <= base_dt].copy()
+    df["TckrSymb"] = df["TckrSymb"].astype(str).str.strip().str.upper()
+    for c in ("OpnPric", "HghPric", "LwPric", "ClsPric", "PrvsClsgPric", "OpnIntrst", "ChngInOpnIntrst", "TtlTradgVol", "TtlTrfVal", "StrkPric"):
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
+
+    fut_df = df[(df["FinInstrmTp"] == "STF") & (df["XpryDt"] >= df["TradDt"])].copy()
+    if fut_df.empty:
+        return pd.DataFrame()
+    fut_df = fut_df.sort_values(["TckrSymb", "TradDt", "XpryDt"]).drop_duplicates(["TckrSymb", "TradDt"], keep="first")
+
+    opt_base = df[(df["TradDt"] == base_dt) & (df["FinInstrmTp"] == "STO") & (df["XpryDt"] > session_dt) & (df["OptnTp"].isin(["CE", "PE"]))].copy()
+    if opt_base.empty:
+        return pd.DataFrame()
+    near_exp_map = opt_base.groupby("TckrSymb")["XpryDt"].min().to_dict()
+    opt_base = opt_base[opt_base["XpryDt"] == opt_base["TckrSymb"].map(near_exp_map)].copy()
+
+    # Rank Top N most liquid F&O stocks on base_dt by Option + Futures turnover
+    liq_rank = opt_base.groupby("TckrSymb")["TtlTrfVal"].sum().nlargest(top_n_scan).index.tolist()
+    fmt_k = lambda v: int(v) if float(v).is_integer() else round(float(v), 2)
+
+    candidates = {}
+    batch_syms = []
+    for sym in liq_rank:
+        g = fut_df[fut_df["TckrSymb"] == sym].sort_values("TradDt").reset_index(drop=True)
+        if g.empty or g["TradDt"].iloc[-1] != base_dt or len(g) < 3:
+            continue
+
+        last_f = g.iloc[-1]
+        base_spot = float(last_f["ClsPric"])
+        pdh, pdl = float(last_f["HghPric"]), float(last_f["LwPric"])
+        avg_20d_vol = float(g.tail(22)["TtlTradgVol"].mean())
+        oi_3d_ago = float(g.iloc[-4]["OpnIntrst"]) if len(g) >= 4 else float(g.iloc[0]["OpnIntrst"])
+        oi_3d_chg_pct = round(((float(last_f["OpnIntrst"]) - oi_3d_ago) / oi_3d_ago) * 100.0, 1) if oi_3d_ago > 0 else 0.0
+
+        sub_o = opt_base[opt_base["TckrSymb"] == sym].copy()
+        ce_o = sub_o[(sub_o["OptnTp"] == "CE") & (sub_o["StrkPric"] >= base_spot * 0.98) & (sub_o["StrkPric"] <= base_spot * 1.06)]
+        pe_o = sub_o[(sub_o["OptnTp"] == "PE") & (sub_o["StrkPric"] <= base_spot * 1.02) & (sub_o["StrkPric"] >= base_spot * 0.94)]
+        if ce_o.empty or pe_o.empty:
+            continue
+
+        # Pick crowded Call Wall (upside squeeze strike) & crowded Put Wall (downside squeeze strike)
+        top_ce = ce_o.sort_values(["ChngInOpnIntrst", "OpnIntrst"], ascending=False).iloc[0]
+        top_pe = pe_o.sort_values(["ChngInOpnIntrst", "OpnIntrst"], ascending=False).iloc[0]
+
+        exp_str = str(top_ce["XpryDt"])
+        all_exps = sorted(df[df["TckrSymb"] == sym]["XpryDt"].unique())
+        ce_fsym = format_fyers_option_symbol(sym, exp_str, top_ce["StrkPric"], "CE", all_exps)
+        pe_fsym = format_fyers_option_symbol(sym, exp_str, top_pe["StrkPric"], "PE", all_exps)
+        eq_fsym = f"NSE:{sym}-EQ"
+
+        candidates[sym] = {
+            "base_spot": base_spot, "pdh": pdh, "pdl": pdl,
+            "avg_20d_vol": avg_20d_vol, "oi_3d_chg_pct": oi_3d_chg_pct,
+            "ce_strike": fmt_k(top_ce["StrkPric"]), "ce_eod_close": round(float(top_ce["ClsPric"]), 2),
+            "ce_eod_oi": float(top_ce["OpnIntrst"]), "ce_eod_oi_add": int(top_ce["ChngInOpnIntrst"]),
+            "ce_fsym": ce_fsym,
+            "pe_strike": fmt_k(top_pe["StrkPric"]), "pe_eod_close": round(float(top_pe["ClsPric"]), 2),
+            "pe_eod_oi": float(top_pe["OpnIntrst"]), "pe_eod_oi_add": int(top_pe["ChngInOpnIntrst"]),
+            "pe_fsym": pe_fsym, "eq_fsym": eq_fsym
+        }
+        batch_syms.extend([eq_fsym, ce_fsym, pe_fsym])
+
+    if not candidates:
+        return pd.DataFrame()
+
+    # Batch fetch live quotes (or estimate via 5m candles in Replay mode)
+    q_map = {}
+    if not is_replay:
+        unique_q = list(dict.fromkeys(batch_syms))
+        for i in range(0, len(unique_q), 50):
+            resp = fy_model.quotes({"symbols": ",".join(unique_q[i:i+50])})
+            if resp.get("s") == "ok":
+                for item in resp.get("d", []):
+                    q_map[item.get("n")] = item.get("v", {})
+
+    cur_mins = ist_now.hour * 60 + ist_now.minute
+    mins_elapsed = 375 if (is_replay or cur_mins < 555 or cur_mins >= 930) else max(cur_mins - 555, 5)
+    vol_pace_factor = min(max((mins_elapsed / 375.0) * 1.5, 0.05), 1.0)
+
+    def find_exact_trap_time(opt_fsym, eod_opt_line):
+        """Scans 5m candles on `session_dt` to find exact HH:MM IST when option broke EOD Close + 9:30 ORH + VWAP."""
+        try:
+            h_res = fy_model.history({
+                "symbol": opt_fsym, "resolution": "5", "date_format": "1",
+                "range_from": session_dt, "range_to": session_dt, "cont_flag": "1"
+            })
+            candles = h_res.get("candles", [])
+            if len(candles) < 4:
+                return None, 0.0, 0.0, 0.0
+            # First 3 x 5m candles = 09:15 to 09:30 Opening Range
+            orh_930 = max(float(c[2]) for c in candles[:3])
+            cum_pv, cum_v = 0.0, 0.0
+            trig_time, trig_px, last_px, vwap_now = None, 0.0, float(candles[-1][4]), 0.0
+            for idx_c, c in enumerate(candles):
+                ts_str = datetime.fromtimestamp(c[0], ist_tz).strftime("%H:%M")
+                hi, lo, cl, vol = float(c[2]), float(c[3]), float(c[4]), max(float(c[5]), 1.0)
+                typ = (hi + lo + cl) / 3.0
+                cum_pv += typ * vol
+                cum_v += vol
+                vwap_now = cum_pv / cum_v
+                if idx_c >= 3 and trig_time is None:
+                    if cl > eod_opt_line and cl > orh_930 and cl > vwap_now:
+                        trig_time = f"{ts_str} IST"
+                        trig_px = round(cl, 2)
+            return trig_time, trig_px, round(last_px, 2), round(vwap_now, 2)
+        except Exception:
+            return None, 0.0, 0.0, 0.0
+
+    alerts = []
+    for sym, info in candidates.items():
+        if not is_replay:
+            sv = q_map.get(info["eq_fsym"], {})
+            cv = q_map.get(info["ce_fsym"], {})
+            pv = q_map.get(info["pe_fsym"], {})
+            s_ltp, s_vwap = float(sv.get("lp", 0.0)), float(sv.get("atp", 0.0))
+            ce_ltp, ce_live_oi = float(cv.get("lp", 0.0)), float(cv.get("oi", 0.0))
+            pe_ltp, pe_live_oi = float(pv.get("lp", 0.0)), float(pv.get("oi", 0.0))
+        else:
+            # Replay mode: check 5m history for spot & options
+            s_c = fy_model.history({
+                "symbol": info["eq_fsym"], "resolution": "5", "date_format": "1",
+                "range_from": session_dt, "range_to": session_dt, "cont_flag": "1"
+            }).get("candles", [])
+            if not s_c:
+                continue
+            s_ltp = float(s_c[-1][4])
+            s_vwap = sum((float(x[2]) + float(x[3]) + float(x[4])) / 3.0 for x in s_c) / len(s_c)
+            ce_ltp, ce_live_oi = 0.0, info["ce_eod_oi"]
+            pe_ltp, pe_live_oi = 0.0, info["pe_eod_oi"]
+
+        if s_ltp <= 0:
+            continue
+
+        spot_chg_pct = round(((s_ltp - info["base_spot"]) / info["base_spot"]) * 100.0, 2)
+
+        # Check Bullish Call-Writer Squeeze vs Bearish Put-Writer Squeeze
+        bull_trap = (s_ltp > info["pdh"] or spot_chg_pct >= 1.2) and (s_ltp >= s_vwap) and (is_replay or ce_ltp > info["ce_eod_close"])
+        bear_trap = (s_ltp < info["pdl"] or spot_chg_pct <= -1.2) and (s_ltp <= s_vwap) and (is_replay or pe_ltp > info["pe_eod_close"])
+
+        if not bull_trap and not bear_trap:
+            continue
+
+        if bull_trap:
+            t_time, t_px, last_opt_px, opt_vwap = find_exact_trap_time(info["ce_fsym"], info["ce_eod_close"])
+            if not t_time:
+                continue
+            cur_opt = ce_ltp if ce_ltp > 0 else last_opt_px
+            oi_held = (ce_live_oi >= info["ce_eod_oi"] * 0.95)
+            forecast = "🚀 STRONG UPMOVE (Call Writers Trapped)" if oi_held else "🟢 UPMOVE (Short Covering)"
+            buy_strike = f"BUY {info['ce_strike']} CE"
+            eod_line = info["ce_eod_close"]
+            wall_oi_note = f"+{info['ce_eod_oi_add']:,} OI on {base_dt}"
+        else:
+            t_time, t_px, last_opt_px, opt_vwap = find_exact_trap_time(info["pe_fsym"], info["pe_eod_close"])
+            if not t_time:
+                continue
+            cur_opt = pe_ltp if pe_ltp > 0 else last_opt_px
+            oi_held = (pe_live_oi >= info["pe_eod_oi"] * 0.95)
+            forecast = "🔻 STRONG DOWNMOVE (Put Writers Trapped)" if oi_held else "🔴 DOWNMOVE (Long Unwinding)"
+            buy_strike = f"BUY {info['pe_strike']} PE"
+            eod_line = info["pe_eod_close"]
+            wall_oi_note = f"+{info['pe_eod_oi_add']:,} OI on {base_dt}"
+
+        opt_gain_pct = round(((cur_opt - eod_line) / eod_line) * 100.0, 1) if eod_line > 0 else 0.0
+        entry_lvl = round(max(eod_line * 1.03, t_px), 2)
+        hard_sl = round(min(eod_line * 0.95, opt_vwap * 0.92), 2) if opt_vwap > 0 else round(eod_line * 0.92, 2)
+        tgt_1 = round(entry_lvl * 1.30, 2)
+        tgt_2 = round(entry_lvl * 1.60, 2)
+
+        alerts.append({
+            "Symbol": sym,
+            "Time_Of_Move": t_time,
+            "Direction_Forecast": forecast,
+            "Option_To_Buy": buy_strike,
+            "Spot_Move": f"{info['base_spot']:.1f} → {s_ltp:.1f} ({spot_chg_pct:+.2f}%)",
+            "Opt_Jump (EOD → Now)": f"₹{eod_line:.2f} → ₹{cur_opt:.2f} ({opt_gain_pct:+.1f}%)",
+            "Trapped_Wall_OI": f"{wall_oi_note} | 3D Fut OI: {info['oi_3d_chg_pct']:+.1f}%",
+            "Opt_Entry_Trigger": f"Above ₹{entry_lvl:.2f} (Triggered @ ₹{t_px:.2f})",
+            "Opt_Hard_SL": f"₹{hard_sl:.2f}",
+            "Opt_Targets (T1 / T2)": f"₹{tgt_1:.2f} / ₹{tgt_2:.2f}",
+            "_gain": opt_gain_pct
+        })
+
+    out = pd.DataFrame(alerts)
+    if not out.empty:
+        out = out.sort_values(by=["Time_Of_Move", "_gain"], ascending=[True, False]).drop(columns=["_gain"]).reset_index(drop=True)
+    return out
+    
+    if not is_index:
+        st.divider()
+        st.subheader(f"⚡ Live Intraday Writer-Trap Radar (Base EOD: {target_dt} → Catching Moves Early)")
+        st.caption(
+            f"Keep yesterday's EOD selected above (e.g. 2026-12-29 with 20–22 prior days loaded) and scan live intraday—"
+            f"or enable After-Hours Replay (e.g. 2026-12-30) to see the exact IST time PHOENIXLTD / KAYNES trapped writers."
+        )
+        lr1, lr2, lr3, lr4 = st.columns([1.3, 1.4, 1.1, 1.1])
+        run_lr = lr1.button("🚨 Scan Intraday Writer Traps", key=f"lr_btn_{target_dt}")
+        lr_replay = lr2.checkbox("⏪ Replay Next Session (After-Hours)", value=False, key=f"lr_rep_{target_dt}")
+        lr_topn = lr3.number_input("Top Liquid Stocks", min_value=15, max_value=60, value=35, step=5, key=f"lr_topn_{target_dt}")
+        lr_auto = lr4.checkbox("⏱️ Auto-Refresh 30s", value=False, key=f"lr_auto_{target_dt}")
+
+        rep_session_str = None
+        if lr_replay:
+            from datetime import datetime
+            import pytz
+            def_d = datetime.now(pytz.timezone("Asia/Kolkata")).date()
+            rep_d_obj = st.date_input("📅 Select Session Date to Replay (e.g., 2026-12-30)", value=def_d, key=f"lr_rep_dt_{target_dt}")
+            rep_session_str = rep_d_obj.strftime("%Y-%m-%d")
+
+        if run_lr or lr_auto:
+            cid_lr = st.session_state.get("fyers_client_id", "")
+            tok_lr = st.session_state.get("fyers_access_token", "")
+            if not cid_lr or not tok_lr:
+                st.warning("⚠️ Enter your Fyers App ID & Access Token in the left sidebar first.")
+            else:
+                with st.spinner(f"Scanning Top {int(lr_topn)} F&O stocks against {target_dt} EOD baselines..."):
+                    try:
+                        from fyers_apiv3 import fyersModel
+                        import time
+                        fy_lr = fyersModel.FyersModel(client_id=cid_lr.strip(), is_async=False, token=tok_lr.strip(), log_path="")
+                        df_lr = run_live_intraday_writer_trap_radar(
+                            fy_lr, fo_df, target_dt,
+                            replay_date=rep_session_str if lr_replay else None,
+                            top_n_scan=int(lr_topn)
+                        )
+                        if not df_lr.empty:
+                            st.success(f"🔥 Found {len(df_lr)} Intraday Writer-Trap Breakouts (Sorted by Earliest Time of Occurrence)!")
+                            st.dataframe(df_lr, use_container_width=True, hide_index=True)
+                        else:
+                            st.info("No intraday option-writer traps triggered yet for the selected session.")
+                        if lr_auto and not lr_replay:
+                            time.sleep(30)
+                            st.rerun()
+                    except Exception as lr_ex:
+                        st.error(f"Intraday Writer-Trap Radar Error: {lr_ex}")
+    
 def get_strikes(day_fo, sym, spot, opt_tp, high_px=None, low_px=None, trade_dt=None):
     if day_fo.empty:
         return {
