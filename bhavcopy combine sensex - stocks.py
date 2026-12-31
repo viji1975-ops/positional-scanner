@@ -4768,6 +4768,167 @@ if bse_files or nse_files:
                 if stk_adv_rows:
                     stk_adv_df = pd.DataFrame(stk_adv_rows)
                     st.dataframe(stk_adv_df, use_container_width=True, hide_index=True)
+                    # ==========================================================
+                    # STOCKS STRADDLE PLAYBOOK, TRADING LESSON & NEXT-DAY COMPARE
+                    # ==========================================================
+                    st.markdown("#### 🧠 Stock Straddle Playbook, Expected Trading Lesson & Next-Day Reality Check")
+                    sel_strad_stk = st.selectbox(
+                        "Select F&O Stock for Detailed Straddle Breakdown & Next-Day Comparison",
+                        options=stk_adv_df["Symbol"].tolist(),
+                        index=0,
+                        key=f"stk_strad_lesson_sym_{dt}"
+                    )
+                    sr_stk = stk_adv_df[stk_adv_df["Symbol"] == sel_strad_stk].iloc[0]
+                    st_spot = float(sr_stk["Spot"])
+                    st_atm = sr_stk["ATM_Strike"]
+                    st_px = float(sr_stk["Straddle_₹"])
+                    st_mv = sr_stk["Expected_Move%"]
+                    st_rng = str(sr_stk["Expected_Range"])
+                    st_wall = str(sr_stk["OI_Wall_Shift (T-1 → T)"])
+                    st_sq = str(sr_stk["Writer_Squeeze_Trap"])
+                    st_exp = str(sr_stk["Expiry"])
+
+                    st_lo, st_hi = [float(x.strip()) for x in st_rng.split("–")]
+
+                    # Parse Wall Directions & Squeeze Conflict
+                    sr_part, ss_part = [p.strip() for p in st_wall.split("|")] if "|" in st_wall else ("", "")
+                    s_res_up, s_res_dn = "⬆️" in sr_part, "⬇️" in sr_part
+                    s_sup_up, s_sup_dn = "⬆️" in ss_part, "⬇️" in ss_part
+                    s_has_ce_sq = "BULLISH CE Squeeze" in st_sq
+                    s_has_pe_sq = "BEARISH PE Squeeze" in st_sq
+
+                    if (s_has_pe_sq and (s_res_up or s_sup_up)) or (s_has_ce_sq and (s_sup_dn or s_res_dn)):
+                        st_verdict = "⛔ CONFLICTING / REVERSAL TRAP"
+                        st_happen = (
+                            f"**Conflict Rule Triggered:** `{st_wall}` shifted **{'upward' if s_res_up or s_sup_up else 'downward'}**, "
+                            f"directly contradicting `{st_sq}`. Do **not** blindly chase the isolated squeeze."
+                        )
+                        st_lesson = (
+                            f"**Trading Lesson (What May Happen Next Session):** Always trust **`OI_Wall_Shift` (`⬆️` vs `⬇️`)** over a single-strike squeeze when they disagree. "
+                            f"If an early dip holds above the **Lower Straddle Band (`₹{st_lo:,.2f}`)**, expect short-covering back toward the **ATM (`{st_atm}`)** "
+                            f"and **Upper Straddle Band (`₹{st_hi:,.2f}`)**—which acts as a hard profit-booking ceiling."
+                        )
+                    elif s_has_pe_sq or (s_res_dn and not s_sup_up):
+                        st_verdict = "🔴 BEARISH ALIGNMENT (Downside Pressure)"
+                        st_happen = (
+                            f"**Bearish Confluence:** Call resistance shifted lower (`{sr_part}`) alongside `{st_sq if s_has_pe_sq else 'weakening Put support'}`."
+                        )
+                        st_lesson = (
+                            f"**Trading Lesson (What May Happen Next Session):** Rallies toward the new Call resistance (`{sr_part}`) or Upper Straddle Band (`₹{st_hi:,.2f}`) "
+                            f"are likely to be sold into. Watch for a breakdown toward the **Lower Straddle Band (`₹{st_lo:,.2f}`)**; if `₹{st_lo:,.2f}` holds on a morning dip, book PE profits."
+                        )
+                    elif s_has_ce_sq or (s_sup_up and not s_res_dn):
+                        st_verdict = "🟢 BULLISH ALIGNMENT (Upside Squeeze Potential)"
+                        st_happen = (
+                            f"**Bullish Confluence:** Put support shifted higher (`{ss_part}`) alongside `{st_sq if s_has_ce_sq else 'retreating Call resistance'}`."
+                        )
+                        st_lesson = (
+                            f"**Trading Lesson (What May Happen Next Session):** Early dips toward the **Lower Straddle Band (`₹{st_lo:,.2f}`)** or new Put floor (`{ss_part}`) "
+                            f"offer high-probability bounce entries targeting the **Upper Straddle Band (`₹{st_hi:,.2f}`)**."
+                        )
+                    else:
+                        st_verdict = "🟡 RANGE-BOUND / THETA DECAY REGIME"
+                        st_happen = f"**Balanced Walls:** Both Call and Put writers are defending `{st_wall}` inside `{st_rng}`."
+                        st_lesson = (
+                            f"**Trading Lesson (What May Happen Next Session):** Expect mean-reverting chop between **`₹{st_lo:,.2f}`** and **`₹{st_hi:,.2f}`**. "
+                            f"Fade breakouts near the straddle edges instead of chasing momentum."
+                        )
+
+                    with st.container(border=True):
+                        st.markdown(f"### {sel_strad_stk} ({st_exp} Expiry) — `{st_verdict}`")
+                        st.markdown(
+                            f"* **Scanner Baseline (`{dt}`):** Spot Close **`₹{st_spot:,.2f}`** (`{st_atm}` ATM) | "
+                            f"ATM Straddle **`₹{st_px:,.2f}`** (`{st_mv}`) → **Expected Range: `₹{st_lo:,.2f} – ₹{st_hi:,.2f}`**\n"
+                            f"* **OI Wall Shift & Squeeze:** `{st_wall}` | `{st_sq}`\n"
+                            f"* **Setup Diagnosis:** {st_happen}\n"
+                            f"* {st_lesson}"
+                        )
+
+                        # --- NEXT-DAY ACTUAL OHLC COMPARISON ---
+                        st.markdown("##### ⚖️ Next-Day Market Reality Comparison")
+                        stk_nxt_ohlc = None
+                        stk_nxt_lbl = "Next Session"
+
+                        # 1. Auto-check if next trading day's Bhavcopy is already uploaded
+                        future_dates_stk = [d for d in all_dts_sorted if d > dt]
+                        if future_dates_stk and not eq_df.empty:
+                            nxt_dt_s = future_dates_stk[0]
+                            nxt_eq_rows = eq_df[
+                                (eq_df["TradDt"].astype(str) == nxt_dt_s) &
+                                (eq_df["Sym"].astype(str).str.strip() == sel_strad_stk)
+                            ]
+                            if not nxt_eq_rows.empty:
+                                rn_s = nxt_eq_rows.iloc[0]
+                                stk_nxt_ohlc = {
+                                    "o": float(rn_s.get("Open", rn_s["Prev"])),
+                                    "h": float(rn_s["High"]),
+                                    "l": float(rn_s["Low"]),
+                                    "c": float(rn_s["Close"])
+                                }
+                                stk_nxt_lbl = f"{nxt_dt_s} Bhavcopy"
+
+                        # 2. Check Fyers saved state or manual inputs
+                        fy_stk_saved = st.session_state.get(f"fy_stk_ohlc_{sel_strad_stk}_{dt}")
+                        if fy_stk_saved and not stk_nxt_ohlc:
+                            stk_nxt_ohlc = fy_stk_saved
+                            stk_nxt_lbl = "Live / Today Fyers"
+
+                        snc1, snc2, snc3, snc4, snc5 = st.columns([1.1, 1.1, 1.1, 1.1, 1.4])
+                        sin_o = snc1.number_input("Next Open", value=stk_nxt_ohlc["o"] if stk_nxt_ohlc else 0.0, step=1.0, key=f"stk_cmp_o_{sel_strad_stk}_{dt}")
+                        sin_h = snc2.number_input("Next High", value=stk_nxt_ohlc["h"] if stk_nxt_ohlc else 0.0, step=1.0, key=f"stk_cmp_h_{sel_strad_stk}_{dt}")
+                        sin_l = snc3.number_input("Next Low", value=stk_nxt_ohlc["l"] if stk_nxt_ohlc else 0.0, step=1.0, key=f"stk_cmp_l_{sel_strad_stk}_{dt}")
+                        sin_c = snc4.number_input("Next Close", value=stk_nxt_ohlc["c"] if stk_nxt_ohlc else 0.0, step=1.0, key=f"stk_cmp_c_{sel_strad_stk}_{dt}")
+
+                        if snc5.button("📡 Fetch Fyers OHLC", key=f"stk_fy_btn_{sel_strad_stk}_{dt}"):
+                            cid_s = st.session_state.get("fyers_client_id", "")
+                            tok_s = st.session_state.get("fyers_access_token", "")
+                            if cid_s and tok_s:
+                                try:
+                                    from fyers_apiv3 import fyersModel
+                                    fy_s_obj = fyersModel.FyersModel(client_id=cid_s.strip(), is_async=False, token=tok_s.strip(), log_path="")
+                                    q_s = fy_s_obj.quotes({"symbols": f"NSE:{sel_strad_stk}-EQ"})
+                                    if q_s.get("s") == "ok" and q_s.get("d"):
+                                        vds = q_s["d"][0].get("v", {})
+                                        if float(vds.get("lp", 0)) > 0:
+                                            st.session_state[f"fy_stk_ohlc_{sel_strad_stk}_{dt}"] = {
+                                                "o": float(vds.get("open_price", 0)),
+                                                "h": float(vds.get("high_price", 0)),
+                                                "l": float(vds.get("low_price", 0)),
+                                                "c": float(vds.get("lp", 0))
+                                            }
+                                            st.rerun()
+                                except Exception as stk_ex:
+                                    st.warning(f"Fyers Fetch Note: {stk_ex}")
+                            else:
+                                st.warning("⚠️ Enter Fyers credentials in the sidebar first.")
+
+                        if sin_c > 0 and sin_h > 0 and sin_l > 0:
+                            s_pts_chg = sin_c - st_spot
+                            s_pct_chg = (s_pts_chg / st_spot) * 100.0 if st_spot > 0 else 0.0
+                            s_inside = (sin_l >= st_lo) and (sin_h <= st_hi)
+                            s_dist_hi = st_hi - sin_h
+                            s_dist_lo = sin_l - st_lo
+
+                            if s_inside:
+                                s_play_note = (
+                                    f"Contained Inside Straddle Range: Held +{s_dist_lo:.2f} pts above lower band ({st_lo:,.2f}) "
+                                    f"and peaked {s_dist_hi:.2f} pts below upper band ({st_hi:,.2f}), closing at {sin_c:,.2f} ({s_pct_chg:+.2f}%)."
+                                )
+                            elif sin_h > st_hi:
+                                s_play_note = f"Upside Straddle Breakout: Broke above upper band ({st_hi:,.2f}) to {sin_h:,.2f}, closing at {sin_c:,.2f} ({s_pct_chg:+.2f}%)."
+                            else:
+                                s_play_note = f"Downside Straddle Breakdown: Broke below lower band ({st_lo:,.2f}) to {sin_l:,.2f}, closing at {sin_c:,.2f} ({s_pct_chg:+.2f}%)."
+
+                            stk_comp_table = pd.DataFrame([{
+                                "Stock": sel_strad_stk,
+                                f"{dt} Expected Range": f"{st_lo:,.2f} – {st_hi:,.2f}",
+                                f"{dt} OI Wall Shift": st_wall,
+                                f"Actual OHLC ({stk_nxt_lbl})": f"O: {sin_o:,.2f} | H: {sin_h:,.2f} | L: {sin_l:,.2f} | C: {sin_c:,.2f} ({s_pct_chg:+.2f}%)",
+                                "How It Played Out": s_play_note
+                            }])
+                            st.dataframe(stk_comp_table, use_container_width=True, hide_index=True)
+                        else:
+                            st.caption("Upload the next day's Bhavcopy, click 📡 Fetch Fyers OHLC, or enter Next Open/High/Low/Close above to auto-generate the reality comparison.")
 
                     # 1. AUTOMATED CONVICTION & CONFLICT FILTER TABLE
                     st.markdown("#### 🎯 Option Buying Conviction & Conflict Filter (Next-Day Playbook)")
