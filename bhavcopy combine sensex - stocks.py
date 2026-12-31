@@ -3897,6 +3897,161 @@ if bse_files or nse_files:
                         e1, e2 = st.columns(2)
                         e1.download_button("📥 Download Index Straddle & OI Shift (CSV)", data=idx_adv_df.to_csv(index=False).encode("utf-8"), file_name=f"NSE_Indices_Analysis_{dt}.csv", mime="text/csv")
                         e2.download_button("📺 Export Index Watchlist (TradingView .txt)", data=",".join([f"NSE:{s}" for s in idx_adv_df["Symbol"].unique()]).encode("utf-8"), file_name=f"TV_Indices_Watchlist_{dt}.txt", mime="text/plain")
+                        # ======================================================
+                        # AUTOMATED STRADDLE PLAYBOOK, TRADING LESSON & NEXT-DAY COMPARE
+                        # ======================================================
+                        st.markdown("#### 🧠 Straddle Playbook, Expected Trading Lesson & Next-Day Reality Check")
+                        sel_strad_idx = st.selectbox(
+                            "Select Index for Detailed Straddle Breakdown & Next-Day Comparison",
+                            options=idx_adv_df["Symbol"].tolist(),
+                            index=idx_adv_df["Symbol"].tolist().index("SENSEX") if "SENSEX" in idx_adv_df["Symbol"].tolist() else 0,
+                            key=f"strad_lesson_idx_{dt}"
+                        )
+                        sr_row = idx_adv_df[idx_adv_df["Symbol"] == sel_strad_idx].iloc[0]
+                        s_spot = float(sr_row["Spot"])
+                        s_atm = sr_row["ATM_Strike"]
+                        s_px = float(sr_row["Straddle_₹"])
+                        s_mv = sr_row["Expected_Move%"]
+                        s_rng = str(sr_row["Expected_Range"])
+                        s_wall = str(sr_row["OI_Wall_Shift (T-1 → T)"])
+                        s_sq = str(sr_row["Writer_Squeeze_Trap"])
+                        s_exp = str(sr_row["Expiry"])
+
+                        lo_band, hi_band = [float(x.strip()) for x in s_rng.split("–")]
+
+                        # Parse Wall Directions & Squeeze Conflict
+                        r_part, s_part = [p.strip() for p in s_wall.split("|")] if "|" in s_wall else ("", "")
+                        res_up, res_dn = "⬆️" in r_part, "⬇️" in r_part
+                        sup_up, sup_dn = "⬆️" in s_part, "⬇️" in s_part
+                        has_ce_sq = "BULLISH CE Squeeze" in s_sq
+                        has_pe_sq = "BEARISH PE Squeeze" in s_sq
+
+                        if (has_pe_sq and (res_up or sup_up)) or (has_ce_sq and (sup_dn or res_dn)):
+                            verdict_title = "⛔ CONFLICTING / EXPIRY-DAY REVERSAL TRAP"
+                            what_may_happen = (
+                                f"**Conflict Rule Triggered:** `{s_wall}` shifted **{'upward' if res_up or sup_up else 'downward'}**, "
+                                f"directly contradicting `{s_sq}`. Do **not** blindly chase the isolated squeeze."
+                            )
+                            trading_lesson = (
+                                f"**Trading Lesson (What May Happen Next Session):** Always trust **`OI_Wall_Shift` (`⬆️` vs `⬇️`)** over a single-strike squeeze when they disagree. "
+                                f"If an early dip holds above the **Lower Straddle Band (`{lo_band:,.1f}`)**, expect short-covering back toward the **ATM (`{s_atm}`)** "
+                                f"and **Upper Straddle Band (`{hi_band:,.1f}`)**—which acts as a hard profit-booking ceiling."
+                            )
+                        elif has_pe_sq or (res_dn and not sup_up):
+                            verdict_title = "🔴 BEARISH ALIGNMENT (Downside Pressure)"
+                            what_may_happen = (
+                                f"**Bearish Confluence:** Call resistance shifted lower (`{r_part}`) alongside `{s_sq if has_pe_sq else 'weakening Put support'}`."
+                            )
+                            trading_lesson = (
+                                f"**Trading Lesson (What May Happen Next Session):** Rallies toward the new Call resistance (`{r_part}`) or Upper Straddle Band (`{hi_band:,.1f}`) "
+                                f"are likely to be sold into. Watch for a breakdown toward the **Lower Straddle Band (`{lo_band:,.1f}`)**; if `{lo_band:,.1f}` holds on a morning dip, book PE profits."
+                            )
+                        elif has_ce_sq or (sup_up and not res_dn):
+                            verdict_title = "🟢 BULLISH ALIGNMENT (Upside Squeeze Potential)"
+                            what_may_happen = (
+                                f"**Bullish Confluence:** Put support shifted higher (`{s_part}`) alongside `{s_sq if has_ce_sq else 'retreating Call resistance'}`."
+                            )
+                            trading_lesson = (
+                                f"**Trading Lesson (What May Happen Next Session):** Early dips toward the **Lower Straddle Band (`{lo_band:,.1f}`)** or new Put floor (`{s_part}`) "
+                                f"offer high-probability bounce entries targeting the **Upper Straddle Band (`{hi_band:,.1f}`)**."
+                            )
+                        else:
+                            verdict_title = "🟡 RANGE-BOUND / THETA DECAY REGIME"
+                            what_may_happen = f"**Balanced Walls:** Both Call and Put writers are defending `{s_wall}` inside `{s_rng}`."
+                            trading_lesson = (
+                                f"**Trading Lesson (What May Happen Next Session):** Expect mean-reverting chop between **`{lo_band:,.1f}`** and **`{hi_band:,.1f}`**. "
+                                f"Fade breakouts near the straddle edges instead of chasing momentum."
+                            )
+
+                        with st.container(border=True):
+                            st.markdown(f"### {sel_strad_idx} ({s_exp} Expiry) — `{verdict_title}`")
+                            st.markdown(
+                                f"* **Scanner Baseline (`{dt}`):** Spot Close **`{s_spot:,.2f}`** (`{s_atm}` ATM) | "
+                                f"ATM Straddle **`₹{s_px:,.2f}`** (`{s_mv}`) → **Expected Range: `{lo_band:,.1f} – {hi_band:,.1f}`**\n"
+                                f"* **OI Wall Shift & Squeeze:** `{s_wall}` | `{s_sq}`\n"
+                                f"* **Setup Diagnosis:** {what_may_happen}\n"
+                                f"* {trading_lesson}"
+                            )
+
+                            # --- NEXT-DAY ACTUAL OHLC COMPARISON ---
+                            st.markdown("##### ⚖️ Next-Day Market Reality Comparison")
+                            nxt_ohlc = None
+                            nxt_lbl = "Next Session"
+
+                            # 1. Auto-check if next trading day's Bhavcopy is already uploaded
+                            future_dates_idx = [d for d in all_dts_sorted if d > dt]
+                            if future_dates_idx and not fo_df.empty:
+                                nxt_dt_i = future_dates_idx[0]
+                                nxt_f_rows = fo_df[
+                                    (fo_df["TradDt"].astype(str) == nxt_dt_i) &
+                                    (fo_df["TckrSymb"].astype(str).str.strip() == sel_strad_idx) &
+                                    (fo_df["FinInstrmTp"] == "IDF")
+                                ].sort_values("XpryDt")
+                                if not nxt_f_rows.empty:
+                                    r_n = nxt_f_rows.iloc[0]
+                                    nxt_ohlc = {"o": float(r_n["OpnPric"]), "h": float(r_n["HghPric"]), "l": float(r_n["LwPric"]), "c": float(r_n["ClsPric"])}
+                                    nxt_lbl = f"{nxt_dt_i} Bhavcopy"
+
+                            # 2. Optional Fyers Live/Today Fetch or Manual Input
+                            nc1, nc2, nc3, nc4, nc5 = st.columns([1.1, 1.1, 1.1, 1.1, 1.4])
+                            in_o = nc1.number_input("Next Open", value=nxt_ohlc["o"] if nxt_ohlc else 0.0, step=10.0, key=f"st_cmp_o_{sel_strad_idx}_{dt}")
+                            in_h = nc2.number_input("Next High", value=nxt_ohlc["h"] if nxt_ohlc else 0.0, step=10.0, key=f"st_cmp_h_{sel_strad_idx}_{dt}")
+                            in_l = nc3.number_input("Next Low", value=nxt_ohlc["l"] if nxt_ohlc else 0.0, step=10.0, key=f"st_cmp_l_{sel_strad_idx}_{dt}")
+                            in_c = nc4.number_input("Next Close", value=nxt_ohlc["c"] if nxt_ohlc else 0.0, step=10.0, key=f"st_cmp_c_{sel_strad_idx}_{dt}")
+
+                            if nc5.button("📡 Fetch Fyers OHLC", key=f"st_fy_btn_{sel_strad_idx}_{dt}"):
+                                cid_st = st.session_state.get("fyers_client_id", "")
+                                tok_st = st.session_state.get("fyers_access_token", "")
+                                if cid_st and tok_st:
+                                    try:
+                                        from fyers_apiv3 import fyersModel
+                                        fy_st = fyersModel.FyersModel(client_id=cid_st.strip(), is_async=False, token=tok_st.strip(), log_path="")
+                                        q_st = fy_st.quotes({"symbols": INDEX_SPOT_FYERS.get(sel_strad_idx, f"NSE:{sel_strad_idx}-INDEX")})
+                                        if q_st.get("s") == "ok" and q_st.get("d"):
+                                            vd = q_st["d"][0].get("v", {})
+                                            if float(vd.get("lp", 0)) > 0:
+                                                st.session_state[f"fy_st_ohlc_{sel_strad_idx}_{dt}"] = {
+                                                    "o": float(vd.get("open_price", 0)),
+                                                    "h": float(vd.get("high_price", 0)),
+                                                    "l": float(vd.get("low_price", 0)),
+                                                    "c": float(vd.get("lp", 0))
+                                                }
+                                                st.rerun()
+                                    except Exception as st_ex:
+                                        st.warning(f"Fyers Fetch Note: {st_ex}")
+
+                            fy_saved = st.session_state.get(f"fy_st_ohlc_{sel_strad_idx}_{dt}")
+                            if fy_saved and in_c == 0.0:
+                                in_o, in_h, in_l, in_c = fy_saved["o"], fy_saved["h"], fy_saved["l"], fy_saved["c"]
+                                nxt_lbl = "Live / Today Fyers"
+
+                            if in_c > 0 and in_h > 0 and in_l > 0:
+                                pts_chg = in_c - s_spot
+                                pct_chg = (pts_chg / s_spot) * 100.0 if s_spot > 0 else 0.0
+                                inside_rng = (in_l >= lo_band) and (in_h <= hi_band)
+                                dist_hi = hi_band - in_h
+                                dist_lo = in_l - lo_band
+
+                                if inside_rng:
+                                    play_note = (
+                                        f"**Contained Inside Straddle Range:** Held `{dist_lo:+.1f}` pts above lower band (`{lo_band:,.1f}`) "
+                                        f"and peaked `{dist_hi:+.1f}` pts from upper band (`{hi_band:,.1f}`), closing at `{in_c:,.2f}` (`{pct_chg:+.2f}%`)."
+                                    )
+                                elif in_h > hi_band:
+                                    play_note = f"**Upside Straddle Breakout:** Broke above upper band (`{hi_band:,.1f}`) to `{in_h:,.2f}`, closing at `{in_c:,.2f}` (`{pct_chg:+.2f}%`)."
+                                else:
+                                    play_note = f"**Downside Straddle Breakdown:** Broke below lower band (`{lo_band:,.1f}`) to `{in_l:,.2f}`, closing at `{in_c:,.2f}` (`{pct_chg:+.2f}%`)."
+
+                                comp_table = pd.DataFrame([{
+                                    "Index": sel_strad_idx,
+                                    f"{dt} Expected Range": f"{lo_band:,.1f} – {hi_band:,.1f}",
+                                    f"{dt} OI Wall Shift": s_wall,
+                                    f"Actual OHLC ({nxt_lbl})": f"O: {in_o:,.2f} | H: {in_h:,.2f} | L: {in_l:,.2f} | C: {in_c:,.2f} ({pct_chg:+.2f}%)",
+                                    "How It Played Out": play_note
+                                }])
+                                st.dataframe(comp_table, use_container_width=True, hide_index=True)
+                            else:
+                                st.caption("Upload the next day's Bhavcopy, click **📡 Fetch Fyers OHLC**, or enter Next Open/High/Low/Close above to auto-generate the reality comparison.")
 
                     if len(all_dts_sorted) > 1 and not fo_df.empty and "FinInstrmTp" in fo_df.columns:
                         st.divider()
