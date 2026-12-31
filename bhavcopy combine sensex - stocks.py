@@ -540,22 +540,27 @@ def render_institutional_radar_section(fo_df, target_dt, is_index=False, key_pre
         st.divider()
         st.subheader(f"⚡ Live Intraday Writer-Trap Radar (Base EOD: {target_dt} → Catching Moves Early)")
         st.caption(
-            f"Keep yesterday's EOD selected above (e.g. 2026-12-29 with 20–22 prior days loaded) and scan live intraday—"
-            f"or enable After-Hours Replay (e.g. 2026-12-30) to see the exact IST time PHOENIXLTD / KAYNES trapped writers."
+            f"Scans up to Top 100 liquid F&O stocks (including midcaps) against {target_dt} EOD walls. "
+            f"Fires audio + toast alerts on new breakouts and enables 1-click Fyers option buying."
         )
         lr1, lr2, lr3, lr4 = st.columns([1.3, 1.4, 1.1, 1.1])
         run_lr = lr1.button("🚨 Scan Intraday Writer Traps", key=f"lr_btn_{target_dt}")
         lr_replay = lr2.checkbox("⏪ Replay Next Session (After-Hours)", value=False, key=f"lr_rep_{target_dt}")
-        lr_topn = lr3.number_input("Top Liquid Stocks", min_value=15, max_value=60, value=35, step=5, key=f"lr_topn_{target_dt}")
-        lr_auto = lr4.checkbox("⏱️ Auto-Refresh 30s", value=False, key=f"lr_auto_{target_dt}")
+        lr_topn = lr3.number_input("Top Liquid Stocks", min_value=15, max_value=100, value=65, step=5, key=f"lr_topn_{target_dt}")
+        lr_auto = lr4.checkbox("⏱️ Auto-Refresh 30s + Alert", value=False, key=f"lr_auto_{target_dt}")
 
         rep_session_str = None
         if lr_replay:
             from datetime import datetime
             import pytz
             def_d = datetime.now(pytz.timezone("Asia/Kolkata")).date()
-            rep_d_obj = st.date_input("📅 Select Session Date to Replay (e.g., 2026-12-30)", value=def_d, key=f"lr_rep_dt_{target_dt}")
+            rep_d_obj = st.date_input("📅 Select Session Date to Replay", value=def_d, key=f"lr_rep_dt_{target_dt}")
             rep_session_str = rep_d_obj.strftime("%Y-%m-%d")
+
+        lr_state_key = f"lr_df_{target_dt}"
+        seen_key = f"lr_seen_{target_dt}"
+        if seen_key not in st.session_state:
+            st.session_state[seen_key] = set()
 
         if run_lr or lr_auto:
             cid_lr = st.session_state.get("fyers_client_id", "")
@@ -566,31 +571,104 @@ def render_institutional_radar_section(fo_df, target_dt, is_index=False, key_pre
                 with st.spinner(f"Scanning Top {int(lr_topn)} F&O stocks against {target_dt} EOD baselines..."):
                     try:
                         from fyers_apiv3 import fyersModel
-                        import time
                         fy_lr = fyersModel.FyersModel(client_id=cid_lr.strip(), is_async=False, token=tok_lr.strip(), log_path="")
                         df_lr = run_live_intraday_writer_trap_radar(
                             fy_lr, fo_df, target_dt,
                             replay_date=rep_session_str if lr_replay else None,
                             top_n_scan=int(lr_topn)
                         )
-                        if not df_lr.empty:
-                            st.success(f"🔥 Found {len(df_lr)} Intraday Writer-Trap Breakouts (Sorted by Earliest Time of Occurrence)!")
-                            st.dataframe(df_lr, use_container_width=True, hide_index=True)
-                        else:
-                            st.info("No intraday option-writer traps triggered yet for the selected session.")
-                        if lr_auto and not lr_replay:
-                            time.sleep(30)
-                            st.rerun()
+                        st.session_state[lr_state_key] = df_lr
                     except Exception as lr_ex:
                         st.error(f"Intraday Writer-Trap Radar Error: {lr_ex}")
+
+        df_lr_cached = st.session_state.get(lr_state_key, pd.DataFrame())
+        if isinstance(df_lr_cached, pd.DataFrame) and not df_lr_cached.empty:
+            # Check for newly triggered symbols and fire Toast + Audio chime
+            new_hits = []
+            for _, rr in df_lr_cached.iterrows():
+                sig_id = f"{rr['Symbol']}_{rr['Option_To_Buy']}_{rr['Time_Of_Move']}"
+                if sig_id not in st.session_state[seen_key]:
+                    st.session_state[seen_key].add(sig_id)
+                    new_hits.append(f"{rr['Symbol']} ({rr['Option_To_Buy']} @ {rr['Time_Of_Move']})")
+
+            if new_hits:
+                st.toast(f"🚨 NEW WRITER TRAP: {', '.join(new_hits)}", icon="🔥")
+                st.components.v1.html(
+                    """<script>
+                    try {
+                        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+                        const osc = ctx.createOscillator();
+                        osc.type = 'triangle';
+                        osc.frequency.setValueAtTime(880, ctx.currentTime);
+                        osc.connect(ctx.destination);
+                        osc.start();
+                        osc.stop(ctx.currentTime + 0.35);
+                    } catch(e) {}
+                    </script>""",
+                    height=0
+                )
+
+            st.success(f"🔥 Found {len(df_lr_cached)} Intraday Writer-Trap Breakouts (Sorted by Earliest Time of Occurrence)!")
+            disp_cols_lr = [c for c in df_lr_cached.columns if not c.startswith("_")]
+            st.dataframe(df_lr_cached[disp_cols_lr], use_container_width=True, hide_index=True)
+
+            # 1-Click Fyers Option Buy Execution Panel
+            st.markdown("##### ⚡ 1-Click Fyers Option Buy Execution")
+            ex1, ex2, ex3, ex4, ex5 = st.columns([1.8, 0.9, 1.0, 1.0, 1.2])
+            pick_labels = [
+                f"{r['Symbol']} | {r['Option_To_Buy']} (Lot: {r['_lot_size']} | LTP: ₹{r['_cur_opt']})"
+                for _, r in df_lr_cached.iterrows()
+            ]
+            sel_idx = ex1.selectbox("Select Setup", range(len(pick_labels)), format_func=lambda i: pick_labels[i], key=f"lr_ex_sel_{target_dt}")
+            sel_row = df_lr_cached.iloc[sel_idx]
+            lots_to_buy = ex2.number_input("Lots", min_value=1, max_value=50, value=1, step=1, key=f"lr_ex_lots_{target_dt}")
+            ord_type = ex3.selectbox("Order Type", ["MARKET", "LIMIT"], key=f"lr_ex_type_{target_dt}")
+            lim_px = ex4.number_input("Limit Price (₹)", min_value=0.05, value=float(max(sel_row["_cur_opt"], 0.05)), step=0.05, key=f"lr_ex_px_{target_dt}")
+            tot_qty = int(lots_to_buy) * int(sel_row["_lot_size"])
+
+            if ex5.button(f"🟢 BUY {tot_qty} Qty", key=f"lr_ex_btn_{target_dt}", use_container_width=True):
+                cid_ex = st.session_state.get("fyers_client_id", "")
+                tok_ex = st.session_state.get("fyers_access_token", "")
+                if not cid_ex or not tok_ex:
+                    st.error("Fyers credentials missing in sidebar.")
+                else:
+                    try:
+                        from fyers_apiv3 import fyersModel
+                        fy_ex = fyersModel.FyersModel(client_id=cid_ex.strip(), is_async=False, token=tok_ex.strip(), log_path="")
+                        order_payload = {
+                            "symbol": sel_row["_fyers_sym"],
+                            "qty": tot_qty,
+                            "type": 2 if ord_type == "MARKET" else 1,
+                            "side": 1,  # 1 = BUY
+                            "productType": "INTRADAY",
+                            "limitPrice": 0 if ord_type == "MARKET" else float(lim_px),
+                            "stopPrice": 0,
+                            "validity": "DAY",
+                            "disclosedQty": 0,
+                            "offlineOrder": False
+                        }
+                        ord_resp = fy_ex.place_order(data=order_payload)
+                        if ord_resp.get("s") == "ok":
+                            st.success(f"✅ Order Placed! `{sel_row['_fyers_sym']}` | Qty: **{tot_qty}** | ID: `{ord_resp.get('id')}`")
+                        else:
+                            st.error(f"❌ Order Rejected: {ord_resp}")
+                    except Exception as ex_err:
+                        st.error(f"Order Execution Error: {ex_err}")
+        elif (run_lr or lr_auto):
+            st.info("No intraday option-writer traps triggered yet for the selected session.")
+
+        if lr_auto and not lr_replay:
+            import time
+            time.sleep(30)
+            st.rerun()
     
-def run_live_intraday_writer_trap_radar(fy_model, fo_df, base_dt, replay_date=None, top_n_scan=35):
+def run_live_intraday_writer_trap_radar(fy_model, fo_df, base_dt, replay_date=None, top_n_scan=65):
     """
-    Compares 20-22 day EOD Bhavcopy baselines (anchored on `base_dt`, e.g., 2026-12-29)
-    against Fyers Live (or Replay `replay_date`, e.g., 2026-12-30) to detect:
+    Compares 20-22 day EOD Bhavcopy baselines (anchored on `base_dt`, e.g., 2026-12-30)
+    against Fyers Live (or Replay `replay_date`) to detect:
       1) Exact IST timestamp when option writers got trapped intraday
       2) Strong Upmove (CE) vs Strong Downmove (PE) direction forecast
-      3) Option Buyer Entry, Stop-Loss & Targets for CE / PE
+      3) Option Buyer Entry, Stop-Loss, Targets & Fyers Execution metadata
     """
     from datetime import datetime
     import pytz
@@ -602,7 +680,7 @@ def run_live_intraday_writer_trap_radar(fy_model, fo_df, base_dt, replay_date=No
 
     df = fo_df[fo_df["TradDt"] <= base_dt].copy()
     df["TckrSymb"] = df["TckrSymb"].astype(str).str.strip().str.upper()
-    for c in ("OpnPric", "HghPric", "LwPric", "ClsPric", "PrvsClsgPric", "OpnIntrst", "ChngInOpnIntrst", "TtlTradgVol", "TtlTrfVal", "StrkPric"):
+    for c in ("OpnPric", "HghPric", "LwPric", "ClsPric", "PrvsClsgPric", "OpnIntrst", "ChngInOpnIntrst", "TtlTradgVol", "TtlTrfVal", "StrkPric", "NewBrdLotQty"):
         if c in df.columns:
             df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
 
@@ -617,7 +695,7 @@ def run_live_intraday_writer_trap_radar(fy_model, fo_df, base_dt, replay_date=No
     near_exp_map = opt_base.groupby("TckrSymb")["XpryDt"].min().to_dict()
     opt_base = opt_base[opt_base["XpryDt"] == opt_base["TckrSymb"].map(near_exp_map)].copy()
 
-    # Rank Top N most liquid F&O stocks on base_dt by Option + Futures turnover
+    # Rank Top N liquid F&O stocks (includes midcaps when top_n_scan >= 60)
     liq_rank = opt_base.groupby("TckrSymb")["TtlTrfVal"].sum().nlargest(top_n_scan).index.tolist()
     fmt_k = lambda v: int(v) if float(v).is_integer() else round(float(v), 2)
 
@@ -631,7 +709,6 @@ def run_live_intraday_writer_trap_radar(fy_model, fo_df, base_dt, replay_date=No
         last_f = g.iloc[-1]
         base_spot = float(last_f["ClsPric"])
         pdh, pdl = float(last_f["HghPric"]), float(last_f["LwPric"])
-        avg_20d_vol = float(g.tail(22)["TtlTradgVol"].mean())
         oi_3d_ago = float(g.iloc[-4]["OpnIntrst"]) if len(g) >= 4 else float(g.iloc[0]["OpnIntrst"])
         oi_3d_chg_pct = round(((float(last_f["OpnIntrst"]) - oi_3d_ago) / oi_3d_ago) * 100.0, 1) if oi_3d_ago > 0 else 0.0
 
@@ -641,7 +718,6 @@ def run_live_intraday_writer_trap_radar(fy_model, fo_df, base_dt, replay_date=No
         if ce_o.empty or pe_o.empty:
             continue
 
-        # Pick crowded Call Wall (upside squeeze strike) & crowded Put Wall (downside squeeze strike)
         top_ce = ce_o.sort_values(["ChngInOpnIntrst", "OpnIntrst"], ascending=False).iloc[0]
         top_pe = pe_o.sort_values(["ChngInOpnIntrst", "OpnIntrst"], ascending=False).iloc[0]
 
@@ -650,10 +726,11 @@ def run_live_intraday_writer_trap_radar(fy_model, fo_df, base_dt, replay_date=No
         ce_fsym = format_fyers_option_symbol(sym, exp_str, top_ce["StrkPric"], "CE", all_exps)
         pe_fsym = format_fyers_option_symbol(sym, exp_str, top_pe["StrkPric"], "PE", all_exps)
         eq_fsym = f"NSE:{sym}-EQ"
+        lot_sz = int(top_ce["NewBrdLotQty"]) if ("NewBrdLotQty" in top_ce and top_ce["NewBrdLotQty"] > 0) else 1
 
         candidates[sym] = {
             "base_spot": base_spot, "pdh": pdh, "pdl": pdl,
-            "avg_20d_vol": avg_20d_vol, "oi_3d_chg_pct": oi_3d_chg_pct,
+            "oi_3d_chg_pct": oi_3d_chg_pct, "lot_size": lot_sz,
             "ce_strike": fmt_k(top_ce["StrkPric"]), "ce_eod_close": round(float(top_ce["ClsPric"]), 2),
             "ce_eod_oi": float(top_ce["OpnIntrst"]), "ce_eod_oi_add": int(top_ce["ChngInOpnIntrst"]),
             "ce_fsym": ce_fsym,
@@ -666,7 +743,6 @@ def run_live_intraday_writer_trap_radar(fy_model, fo_df, base_dt, replay_date=No
     if not candidates:
         return pd.DataFrame()
 
-    # Batch fetch live quotes (or estimate via 5m candles in Replay mode)
     q_map = {}
     if not is_replay:
         unique_q = list(dict.fromkeys(batch_syms))
@@ -676,12 +752,7 @@ def run_live_intraday_writer_trap_radar(fy_model, fo_df, base_dt, replay_date=No
                 for item in resp.get("d", []):
                     q_map[item.get("n")] = item.get("v", {})
 
-    cur_mins = ist_now.hour * 60 + ist_now.minute
-    mins_elapsed = 375 if (is_replay or cur_mins < 555 or cur_mins >= 930) else max(cur_mins - 555, 5)
-    vol_pace_factor = min(max((mins_elapsed / 375.0) * 1.5, 0.05), 1.0)
-
     def find_exact_trap_time(opt_fsym, eod_opt_line):
-        """Scans 5m candles on `session_dt` to find exact HH:MM IST when option broke EOD Close + 9:30 ORH + VWAP."""
         try:
             h_res = fy_model.history({
                 "symbol": opt_fsym, "resolution": "5", "date_format": "1",
@@ -690,7 +761,6 @@ def run_live_intraday_writer_trap_radar(fy_model, fo_df, base_dt, replay_date=No
             candles = h_res.get("candles", [])
             if len(candles) < 4:
                 return None, 0.0, 0.0, 0.0
-            # First 3 x 5m candles = 09:15 to 09:30 Opening Range
             orh_930 = max(float(c[2]) for c in candles[:3])
             cum_pv, cum_v = 0.0, 0.0
             trig_time, trig_px, last_px, vwap_now = None, 0.0, float(candles[-1][4]), 0.0
@@ -719,7 +789,6 @@ def run_live_intraday_writer_trap_radar(fy_model, fo_df, base_dt, replay_date=No
             ce_ltp, ce_live_oi = float(cv.get("lp", 0.0)), float(cv.get("oi", 0.0))
             pe_ltp, pe_live_oi = float(pv.get("lp", 0.0)), float(pv.get("oi", 0.0))
         else:
-            # Replay mode: check 5m history for spot & options
             s_c = fy_model.history({
                 "symbol": info["eq_fsym"], "resolution": "5", "date_format": "1",
                 "range_from": session_dt, "range_to": session_dt, "cont_flag": "1"
@@ -735,8 +804,6 @@ def run_live_intraday_writer_trap_radar(fy_model, fo_df, base_dt, replay_date=No
             continue
 
         spot_chg_pct = round(((s_ltp - info["base_spot"]) / info["base_spot"]) * 100.0, 2)
-
-        # Check Bullish Call-Writer Squeeze vs Bearish Put-Writer Squeeze
         bull_trap = (s_ltp > info["pdh"] or spot_chg_pct >= 1.2) and (s_ltp >= s_vwap) and (is_replay or ce_ltp > info["ce_eod_close"])
         bear_trap = (s_ltp < info["pdl"] or spot_chg_pct <= -1.2) and (s_ltp <= s_vwap) and (is_replay or pe_ltp > info["pe_eod_close"])
 
@@ -753,6 +820,7 @@ def run_live_intraday_writer_trap_radar(fy_model, fo_df, base_dt, replay_date=No
             buy_strike = f"BUY {info['ce_strike']} CE"
             eod_line = info["ce_eod_close"]
             wall_oi_note = f"+{info['ce_eod_oi_add']:,} OI on {base_dt}"
+            chosen_fsym = info["ce_fsym"]
         else:
             t_time, t_px, last_opt_px, opt_vwap = find_exact_trap_time(info["pe_fsym"], info["pe_eod_close"])
             if not t_time:
@@ -763,6 +831,7 @@ def run_live_intraday_writer_trap_radar(fy_model, fo_df, base_dt, replay_date=No
             buy_strike = f"BUY {info['pe_strike']} PE"
             eod_line = info["pe_eod_close"]
             wall_oi_note = f"+{info['pe_eod_oi_add']:,} OI on {base_dt}"
+            chosen_fsym = info["pe_fsym"]
 
         opt_gain_pct = round(((cur_opt - eod_line) / eod_line) * 100.0, 1) if eod_line > 0 else 0.0
         entry_lvl = round(max(eod_line * 1.03, t_px), 2)
@@ -781,6 +850,9 @@ def run_live_intraday_writer_trap_radar(fy_model, fo_df, base_dt, replay_date=No
             "Opt_Entry_Trigger": f"Above ₹{entry_lvl:.2f} (Triggered @ ₹{t_px:.2f})",
             "Opt_Hard_SL": f"₹{hard_sl:.2f}",
             "Opt_Targets (T1 / T2)": f"₹{tgt_1:.2f} / ₹{tgt_2:.2f}",
+            "_fyers_sym": chosen_fsym,
+            "_lot_size": info["lot_size"],
+            "_cur_opt": round(cur_opt, 2),
             "_gain": opt_gain_pct
         })
 
