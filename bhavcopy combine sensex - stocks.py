@@ -536,6 +536,54 @@ def render_institutional_radar_section(fo_df, target_dt, is_index=False, key_pre
         mime="text/csv",
         key=f"dl_{key_prefix}_{target_dt}"
     )
+    if not is_index:
+        st.divider()
+        st.subheader(f"⚡ Live Intraday Writer-Trap Radar (Base EOD: {target_dt} → Catching Moves Early)")
+        st.caption(
+            f"Keep yesterday's EOD selected above (e.g. 2026-12-29 with 20–22 prior days loaded) and scan live intraday—"
+            f"or enable After-Hours Replay (e.g. 2026-12-30) to see the exact IST time PHOENIXLTD / KAYNES trapped writers."
+        )
+        lr1, lr2, lr3, lr4 = st.columns([1.3, 1.4, 1.1, 1.1])
+        run_lr = lr1.button("🚨 Scan Intraday Writer Traps", key=f"lr_btn_{target_dt}")
+        lr_replay = lr2.checkbox("⏪ Replay Next Session (After-Hours)", value=False, key=f"lr_rep_{target_dt}")
+        lr_topn = lr3.number_input("Top Liquid Stocks", min_value=15, max_value=60, value=35, step=5, key=f"lr_topn_{target_dt}")
+        lr_auto = lr4.checkbox("⏱️ Auto-Refresh 30s", value=False, key=f"lr_auto_{target_dt}")
+
+        rep_session_str = None
+        if lr_replay:
+            from datetime import datetime
+            import pytz
+            def_d = datetime.now(pytz.timezone("Asia/Kolkata")).date()
+            rep_d_obj = st.date_input("📅 Select Session Date to Replay (e.g., 2026-12-30)", value=def_d, key=f"lr_rep_dt_{target_dt}")
+            rep_session_str = rep_d_obj.strftime("%Y-%m-%d")
+
+        if run_lr or lr_auto:
+            cid_lr = st.session_state.get("fyers_client_id", "")
+            tok_lr = st.session_state.get("fyers_access_token", "")
+            if not cid_lr or not tok_lr:
+                st.warning("⚠️ Enter your Fyers App ID & Access Token in the left sidebar first.")
+            else:
+                with st.spinner(f"Scanning Top {int(lr_topn)} F&O stocks against {target_dt} EOD baselines..."):
+                    try:
+                        from fyers_apiv3 import fyersModel
+                        import time
+                        fy_lr = fyersModel.FyersModel(client_id=cid_lr.strip(), is_async=False, token=tok_lr.strip(), log_path="")
+                        df_lr = run_live_intraday_writer_trap_radar(
+                            fy_lr, fo_df, target_dt,
+                            replay_date=rep_session_str if lr_replay else None,
+                            top_n_scan=int(lr_topn)
+                        )
+                        if not df_lr.empty:
+                            st.success(f"🔥 Found {len(df_lr)} Intraday Writer-Trap Breakouts (Sorted by Earliest Time of Occurrence)!")
+                            st.dataframe(df_lr, use_container_width=True, hide_index=True)
+                        else:
+                            st.info("No intraday option-writer traps triggered yet for the selected session.")
+                        if lr_auto and not lr_replay:
+                            time.sleep(30)
+                            st.rerun()
+                    except Exception as lr_ex:
+                        st.error(f"Intraday Writer-Trap Radar Error: {lr_ex}")
+    
 def run_live_intraday_writer_trap_radar(fy_model, fo_df, base_dt, replay_date=None, top_n_scan=35):
     """
     Compares 20-22 day EOD Bhavcopy baselines (anchored on `base_dt`, e.g., 2026-12-29)
