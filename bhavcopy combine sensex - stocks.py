@@ -3450,10 +3450,43 @@ if bse_files or nse_files:
                     piv_base["PE_S1"] = (2 * piv_base["Piv"] - piv_base["HghPric"]).round(2)
                     piv_base["PE_S2"] = (piv_base["Piv"] - (piv_base["HghPric"] - piv_base["LwPric"])).round(2)
 
+                    idx_open_key = f"idx_open_map_{dt}"
+                    if idx_open_key not in st.session_state:
+                        st.session_state[idx_open_key] = {}
+
+                    io_c1, io_c2 = st.columns([1.6, 2.4])
+                    if io_c1.button("📡 Auto-Fetch Today's 9:15 Open from Fyers (Indices)", key=f"btn_fetch_idx_open_{dt}"):
+                        cid_io = st.session_state.get("fyers_client_id", "")
+                        tok_io = st.session_state.get("fyers_access_token", "")
+                        if not cid_io or not tok_io:
+                            st.warning("⚠️ Enter your Fyers App ID & Access Token in the left sidebar first.")
+                        else:
+                            try:
+                                from fyers_apiv3 import fyersModel
+                                fy_io = fyersModel.FyersModel(client_id=cid_io.strip(), is_async=False, token=tok_io.strip(), log_path="")
+                                q_map_io = {s: INDEX_SPOT_FYERS.get(s, f"NSE:{s}-INDEX") for s in piv_base["TckrSymb"]}
+                                resp_io = fy_io.quotes({"symbols": ",".join(q_map_io.values())})
+                                if resp_io.get("s") == "ok":
+                                    rev_io = {v: k for k, v in q_map_io.items()}
+                                    fetched_io = {}
+                                    for item in resp_io.get("d", []):
+                                        sym_k = rev_io.get(item.get("n"))
+                                        v_d = item.get("v", {})
+                                        op_val = float(v_d.get("open_price", 0.0) or v_d.get("lp", 0.0))
+                                        if sym_k and op_val > 0:
+                                            fetched_io[sym_k] = round(op_val, 2)
+                                    st.session_state[idx_open_key].update(fetched_io)
+                                    st.success(f"✅ Fetched 9:15 Open for {len(fetched_io)} indices!")
+                                else:
+                                    st.error(f"Fyers Quotes Error: {resp_io}")
+                            except Exception as ex_io:
+                                st.error(f"Fyers 9:15 Open Fetch Error: {ex_io}")
+
+                    saved_idx_opens = st.session_state.get(idx_open_key, {})
                     open_input_df = pd.DataFrame({
                         "Index": piv_base["TckrSymb"],
                         "Prev_Close": piv_base["ClsPric"].round(2),
-                        "Today_Open_915": [0.0] * len(piv_base),
+                        "Today_Open_915": [float(saved_idx_opens.get(s, 0.0)) for s in piv_base["TckrSymb"]],
                         "EOD_Inst_Bias": [inst_meta[s][0] for s in piv_base["TckrSymb"]],
                         "Nearest_Inst_Wall": [inst_meta[s][1] for s in piv_base["TckrSymb"]],
                         "Pivot": piv_base["Piv"],
@@ -3464,7 +3497,8 @@ if bse_files or nse_files:
                     edited_open = st.data_editor(
                         open_input_df,
                         disabled=["Index", "Prev_Close", "EOD_Inst_Bias", "Nearest_Inst_Wall", "Pivot", "CE_R1", "CE_R2", "PE_S1", "PE_S2"],
-                        use_container_width=True, hide_index=True, key=f"morning_open_editor_{dt}"
+                        use_container_width=True, hide_index=True,
+                        key=f"morning_open_editor_{dt}_{hash(tuple(sorted(saved_idx_opens.items())))}"
                     )
 
                     def build_idx_plan(row):
@@ -4359,8 +4393,46 @@ if bse_files or nse_files:
                         stk_candidates.append({"Stock": rm["Sym"], "Scanner_Setup": opt_lbl, "Prev_Close": round(float(rm["Close"]), 2), "Today_Open_915": 0.0, "Pivot": piv_s, "CE_R1": round(2 * piv_s - rm["Low"], 2), "CE_R2": round(piv_s + (rm["High"] - rm["Low"]), 2), "PE_S1": round(2 * piv_s - rm["High"], 2), "PE_S2": round(piv_s - (rm["High"] - rm["Low"]), 2)})
     
             if stk_candidates:
-                stk_open_df = pd.DataFrame(stk_candidates).drop_duplicates(subset=["Stock"], keep="first")
-                edited_stk_open = st.data_editor(stk_open_df, disabled=["Stock", "Scanner_Setup", "Prev_Close", "Pivot", "CE_R1", "CE_R2", "PE_S1", "PE_S2"], use_container_width=True, hide_index=True, key=f"stk_morning_open_{dt}")
+                stk_open_df = pd.DataFrame(stk_candidates).drop_duplicates(subset=["Stock"], keep="first").reset_index(drop=True)
+                stk_open_key = f"stk_open_map_{dt}"
+                if stk_open_key not in st.session_state:
+                    st.session_state[stk_open_key] = {}
+
+                so_c1, so_c2 = st.columns([1.8, 2.2])
+                if so_c1.button("📡 Auto-Fetch Today's 9:15 Open from Fyers (All Shortlisted)", key=f"btn_fetch_stk_open_{dt}"):
+                    cid_so = st.session_state.get("fyers_client_id", "")
+                    tok_so = st.session_state.get("fyers_access_token", "")
+                    if not cid_so or not tok_so:
+                        st.warning("⚠️ Enter your Fyers App ID & Access Token in the left sidebar first.")
+                    else:
+                        try:
+                            from fyers_apiv3 import fyersModel
+                            fy_so = fyersModel.FyersModel(client_id=cid_so.strip(), is_async=False, token=tok_so.strip(), log_path="")
+                            all_so_syms = [f"NSE:{s}-EQ" for s in stk_open_df["Stock"].tolist()]
+                            fetched_so = {}
+                            for i in range(0, len(all_so_syms), 50):
+                                resp_so = fy_so.quotes({"symbols": ",".join(all_so_syms[i:i+50])})
+                                if resp_so.get("s") == "ok":
+                                    for item in resp_so.get("d", []):
+                                        clean_s = str(item.get("n", "")).replace("NSE:", "").replace("-EQ", "").strip()
+                                        v_d = item.get("v", {})
+                                        op_val = float(v_d.get("open_price", 0.0) or v_d.get("lp", 0.0))
+                                        if clean_s and op_val > 0:
+                                            fetched_so[clean_s] = round(op_val, 2)
+                            st.session_state[stk_open_key].update(fetched_so)
+                            st.success(f"✅ Auto-filled 9:15 AM Open prices for {len(fetched_so)} shortlisted stocks!")
+                        except Exception as ex_so:
+                            st.error(f"Fyers 9:15 Open Fetch Error: {ex_so}")
+
+                saved_stk_opens = st.session_state.get(stk_open_key, {})
+                stk_open_df["Today_Open_915"] = stk_open_df["Stock"].map(saved_stk_opens).fillna(0.0).astype(float)
+
+                edited_stk_open = st.data_editor(
+                    stk_open_df,
+                    disabled=["Stock", "Scanner_Setup", "Prev_Close", "Pivot", "CE_R1", "CE_R2", "PE_S1", "PE_S2"],
+                    use_container_width=True, hide_index=True,
+                    key=f"stk_morning_open_{dt}_{hash(tuple(sorted(saved_stk_opens.items())))}"
+                )
     
                 def build_stk_plan(row):
                     op = float(row["Today_Open_915"])
