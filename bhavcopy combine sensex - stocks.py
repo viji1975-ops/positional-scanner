@@ -814,7 +814,11 @@ def classify_straddle_conviction(strad_row, active_fo_day, eq_day_row, trade_dt)
     pdh = float(eq_day_row["High"]) if eq_day_row is not None else spot
     pdl = float(eq_day_row["Low"]) if eq_day_row is not None else spot
     if direction == "CE":
-        key_lvl = round(max(pdh, res_curr if (res_curr > 0 and spot >= res_curr * 0.98
+        key_lvl = round(max(pdh, res_curr if (res_curr > 0 and spot >= res_curr * 0.98) else pdh), 2)
+        trig_txt = f"Spot > {key_lvl} (PDH/Wall) + Opt > 9:30 ORH & VWAP"
+    else:
+        key_lvl = round(min(pdl, sq_strike if (sq_strike > 0 and sq_strike <= spot) else pdl), 2)
+        trig_txt = f"Spot < {key_lvl} (PDL/Trap) + Opt > 9:30 ORH & VWAP"
 # ==============================================================================
 # AUTOMATED INDEX EOD TRAP & FYERS EXECUTION HELPERS
 # ==============================================================================
@@ -1616,6 +1620,21 @@ def rank_top_fo_stocks(active_fo, top_n=8, eq_ref_df=None):
             "Stock": sym, "Expiry": exp_str, "Spot": spot_v, "Lot_Size": lot_qty,
             "Turnover_Cr": round(tot_val_cr, 1), "Net_ATM_OI_Chg": net_otm_oi_chg,
             "CE_Trap_Strike": f"{fmt_k(top_ce['StrkPric'])} CE @ ₹{round(float(top_ce['ClsPric']), 2)}",
+            "PE_Trap_Strike": f"{fmt_k(top_pe['StrkPric'])} PE @ ₹{round(float(top_pe['ClsPric']), 2)}",
+            "Score": score
+        })
+        trap_map[sym] = {
+            "idx": sym, "expiry": exp_str, "lot_size": lot_qty,
+            "ce_strike": fmt_k(top_ce["StrkPric"]), "ce_eod_close": round(float(top_ce["ClsPric"]), 2),
+            "ce_oi_chg": int(top_ce["ChngInOpnIntrst"]), "ce_fsym": ce_fsym,
+            "pe_strike": fmt_k(top_pe["StrkPric"]), "pe_eod_close": round(float(top_pe["ClsPric"]), 2),
+            "pe_oi_chg": int(top_pe["ChngInOpnIntrst"]), "pe_fsym": pe_fsym,
+        }
+
+    if not rows:
+        return pd.DataFrame(), {}
+    ranked_df = pd.DataFrame(rows).sort_values(["Turnover_Cr", "Score"], ascending=False).head(top_n).reset_index(drop=True)
+    return ranked_df, trap_map
 # ==============================================================================
 # MAIN UI: FILE UPLOADERS & SEGMENT SCANNERS
 # ==============================================================================
