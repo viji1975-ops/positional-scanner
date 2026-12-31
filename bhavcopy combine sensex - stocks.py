@@ -1635,6 +1635,116 @@ def rank_top_fo_stocks(active_fo, top_n=8, eq_ref_df=None):
         return pd.DataFrame(), {}
     ranked_df = pd.DataFrame(rows).sort_values(["Turnover_Cr", "Score"], ascending=False).head(top_n).reset_index(drop=True)
     return ranked_df, trap_map
+def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
+    from datetime import datetime
+    import pytz
+
+    ist = pytz.timezone("Asia/Kolkata")
+    now = datetime.now(ist)
+    cur_mins = now.hour * 60 + now.minute
+    open_mins, close_mins = 9 * 60 + 15, 15 * 60 + 30
+    mins_elapsed = 375 if (cur_mins < open_mins or cur_mins >= close_mins) else max(cur_mins - open_mins, 5)
+    expected_vol_fraction = min(max((mins_elapsed / 375.0) * 1.6, 0.04), 1.0)
+
+    base_eq = eq_df[eq_df["TradDt"].astype(str) == latest_dt].copy()
+    if base_eq.empty or fo_df.empty:
+        return pd.DataFrame()
+
+    is_fo_fallback = (base_eq["Exch"] == "NSE+BSE-FO").any()
+    fut_sub = fo_df[(fo_df["TradDt"].astype(str) == latest_dt) & (fo_df["FinInstrmTp"] == "STF") & (fo_df["XpryDt"].astype(str) > latest_dt)].copy()
+    fut_sub = fut_sub.sort_values("XpryDt").drop_duplicates("TckrSymb")
+    fo_syms = sorted(fut_sub["TckrSymb"].astype(str).unique())
+
+    lot_map, fut_sym_map = {}, {}
+    for _, r in fut_sub.iterrows():
+        s = str(r["TckrSymb"])
+        dt_e = pd.to_datetime(str(r["XpryDt"]))
+        fut_sym_map[s] = f"NSE:{s}{dt_e.strftime('%y%b').upper()}FUT"
+        v_c, p_c, val_c = float(r.get("TtlTradgVol", 0)), float(r.get("ClsPric", 0)), float(r.get("TtlTrfVal", 0))
+        calc_lot = round(val_c / (v_c * p_c)) if (v_c > 0 and p_c > 0 and val_c > 0) else 1.0
+        lot_map[s] = max(int(calc_lot), 1)
+
+    combined_queries = [f"NSE:{s}-EQ" for s in fo_syms] + [fut_sym_map[s] for s in fo_syms]
+    live_data = {}
+    for i in range(0, len(combined_queries), 50):
+        batch = combined_queries[i:i+50]
+        resp = fy_model.quotes({"symbols": ",".join(batch)})
+        if resp.get("s") == "ok":
+            for item in resp.get("d", []):
+                live_data[item.get("n")] = item.get("v", {})
+
+    avg_vol_map = eq_df.groupby("Sym")["Vol"].apply(lambda x: x.tail(5).mean()).to_dict()
+    prev_close_map = dict(zip(base_eq["Sym"], base_eq["Close"]))
+    prev_high_map = dict(zip(base_eq["Sym"], base_eq["High"]))
+    prev_low_map = dict(zip(base_eq["Sym"], base_eq["Low"]))
+    day_opts = fo_df[(fo_df["TradDt"].astype(str) == latest_dt) & (fo_df["FinInstrmTp"] == "STO") & (fo_df["XpryDt"].astype(str) > latest_dt)].copy()
+
+    raw_rows = []
+    for sym in fo_syms:
+        sv = live_data.get(f"NSE:{sym}-EQ", {})
+        fv = live_data.get(fut_sym_map[sym], {})
+        ltp, atp, raw_vol, fut_ltp = float(sv.get("lp", 0.0)), float(sv.get("atp", 0.0)), float(sv.get("volume", 0.0)), float(fv.get("lp", 0.0))
+
+        lot_sz = lot_map.get(sym, 1)
+        live_vol = (raw_vol / float(lot_sz)) if is_fo_fallback else raw_vol
+        p_close = prev_close_map.get(sym, 0.0)
+        avg_5d_vol = avg_vol_map.get(sym, 0.0)
+        if ltp <= 0 or p_close <= 0 or avg_5d_vol <= 0:
+            continue
+
+        chg_pct = ((ltp - p_close) / p_close) * 100.0
+        proj_vol_spike = (live_vol / expected_vol_fraction) / avg_5d_vol
+
+        if fut_ltp > 0:
+            basis_pct = ((fut_ltp - ltp) / ltp) * 100.0
+            if chg_pct > 0 and basis_pct >= 0.15:
+                fut_sig, fut_pts = f"🟢 Aggressive Fut Buy (+{basis_pct:.2f}%)", 15
+            elif chg_pct < 0 and basis_pct <= 0.0:
+                fut_sig, fut_pts = f"🔴 Aggressive Fut Short ({basis_pct:.2f}%)", 15
+            else:
+                fut_sig, fut_pts = f"⚪ Basis {basis_pct:+.2f}%", 5
+        else:
+            fut_sig, fut_pts = "⚪ Spot Move", 0
+
+        if proj_vol_spike >= 1.5 and abs(chg_pct) >= 1.5:
+            vwap_ok = (chg_pct > 0 and ltp > atp) or (chg_pct < 0 and ltp < atp)
+            pdh_break = ltp > prev_high_map.get(sym, 999999) if chg_pct > 0 else ltp < prev_low_map.get(sym, 0)
+
+            opt_side = "CE" if chg_pct > 0 else "PE"
+            sub_o = day_opts[(day_opts["TckrSymb"].astype(str) == sym) & (day_opts["OptnTp"].astype(str) == opt_side)]
+            strike_pick, fyers_opt_sym, eod_opt_close = "—", "", 0.0
+            if not sub_o.empty:
+                near_e = str(sub_o["XpryDt"].min())
+                sub_e = sub_o[sub_o["XpryDt"].astype(str) == near_e]
+                atm_r = sub_e.iloc[(sub_e["StrkPric"] - ltp).abs().argsort()[:1]].iloc[0]
+                k_val = int(atm_r["StrkPric"]) if float(atm_r["StrkPric"]).is_integer() else atm_r["StrkPric"]
+                strike_pick = f"{k_val} {opt_side}"
+                eod_opt_close = round(float(atm_r["ClsPric"]), 2)
+                all_exps_s = sorted(sub_o["XpryDt"].astype(str).unique())
+                fyers_opt_sym = format_fyers_option_symbol(sym, near_e, atm_r["StrkPric"], opt_side, all_exps_s)
+
+            raw_rows.append({
+                "Sym": sym, "Sector": sec_map.get(sym, "Other"),
+                "Direction": "BULL" if chg_pct > 0 else "BEAR",
+                "Live_LTP": round(ltp, 2), "Chg%": round(chg_pct, 2),
+                "Proj_Vol_Spike": round(proj_vol_spike, 2), "Fut_Flow_Signal": fut_sig,
+                "VWAP_Aligned": "✅ Above VWAP" if (chg_pct > 0 and vwap_ok) else ("✅ Below VWAP" if vwap_ok else "⚠️ Extended"),
+                "Prev_Day_Break": "🚀 PDH Break" if (chg_pct > 0 and pdh_break) else ("🔻 PDL Break" if pdh_break else "Inside Range"),
+                "ATM_Option_Pick": strike_pick, "EOD_Opt_Close": eod_opt_close,
+                "Lot_Size": lot_sz, "Fyers_Opt_Sym": fyers_opt_sym,
+                "_base_score": (min(proj_vol_spike, 6.0) * 5.0) + (15.0 if pdh_break else 0.0) + (10.0 if vwap_ok else 0.0) + fut_pts
+            })
+
+    out = pd.DataFrame(raw_rows)
+    if out.empty:
+        return out
+
+    peer_counts = out.groupby(["Sector", "Direction"])["Sym"].transform("count")
+    out["Sector_Peers"] = np.where(out["Sector"] == "Other", 1, peer_counts)
+    sec_pts = np.where(out["Sector"] == "Other", 0.0, np.minimum((out["Sector_Peers"] - 1) * 10.0, 30.0))
+    out["Conviction_Score"] = (out["_base_score"] + sec_pts).round(1)
+    out = out.sort_values(by=["Conviction_Score", "Proj_Vol_Spike"], ascending=[False, False]).reset_index(drop=True)
+    return out.drop(columns=["Direction", "_base_score"])
 # ==============================================================================
 # MAIN UI: FILE UPLOADERS & SEGMENT SCANNERS
 # ==============================================================================
