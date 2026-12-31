@@ -153,7 +153,7 @@ def optimize_df_memory(df):
         df[col] = pd.to_numeric(df[col], downcast="float")
     for col in df.select_dtypes(include=["int64"]).columns:
         df[col] = pd.to_numeric(df[col], downcast="integer")
-    for col in ["TckrSymb", "FinInstrmTp", "OptnTp", "SctySrs", "TradDt", "XpryDt"]:
+    for col in ["TckrSymb", "FinInstrmTp", "OptnTp", "SctySrs"]:
         if col in df.columns:
             df[col] = df[col].astype("category")
     return df
@@ -1714,7 +1714,7 @@ def run_live_morning_scanner(fy_model, eq_df, fo_df, latest_dt, sec_map):
             sub_o = day_opts[(day_opts["TckrSymb"].astype(str) == sym) & (day_opts["OptnTp"].astype(str) == opt_side)]
             strike_pick, fyers_opt_sym, eod_opt_close = "—", "", 0.0
             if not sub_o.empty:
-                near_e = str(sub_o["XpryDt"].min())
+                near_e = str(sub_o["XpryDt"].astype(str).min())
                 sub_e = sub_o[sub_o["XpryDt"].astype(str) == near_e]
                 atm_r = sub_e.iloc[(sub_e["StrkPric"] - ltp).abs().argsort()[:1]].iloc[0]
                 k_val = int(atm_r["StrkPric"]) if float(atm_r["StrkPric"]).is_integer() else atm_r["StrkPric"]
