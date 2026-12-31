@@ -253,7 +253,7 @@ def analyze_institutional_radar(fo_df, target_dt, is_index=False):
     df = fo_df[fo_df["TradDt"] <= target_dt].copy()
     df["TckrSymb"] = df["TckrSymb"].astype(str).str.strip().str.upper()
 
-    num_cols = ("OpnPric", "HghPric", "LwPric", "ClsPric", "OpnIntrst", "ChngInOpnIntrst", "TtlTradgVol", "StrkPric")
+    num_cols = ("OpnPric", "HghPric", "LwPric", "ClsPric", "PrvsClsgPric", "OpnIntrst", "ChngInOpnIntrst", "TtlTradgVol", "StrkPric")
     for col in num_cols:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
@@ -323,16 +323,29 @@ def analyze_institutional_radar(fo_df, target_dt, is_index=False):
             if not ce_opts.empty:
                 top_ce = ce_opts.loc[ce_opts["ChngInOpnIntrst"].idxmax()]
                 if top_ce["ChngInOpnIntrst"] > 0:
-                    call_wall = f"{int(top_ce['StrkPric'])} CE (+{int(top_ce['ChngInOpnIntrst']):,})"
+                    ce_prev = float(top_ce.get("PrvsClsgPric", 0.0))
+                    ce_cls = float(top_ce.get("ClsPric", 0.0))
+                    call_wall = (
+                        f"{int(top_ce['StrkPric'])} CE "
+                        f"[₹{ce_prev:.2f} → ₹{ce_cls:.2f}] "
+                        f"(+{int(top_ce['ChngInOpnIntrst']):,})"
+                    )
             if not pe_opts.empty:
                 top_pe = pe_opts.loc[pe_opts["ChngInOpnIntrst"].idxmax()]
                 if top_pe["ChngInOpnIntrst"] > 0:
-                    put_wall = f"{int(top_pe['StrkPric'])} PE (+{int(top_pe['ChngInOpnIntrst']):,})"
+                    pe_prev = float(top_pe.get("PrvsClsgPric", 0.0))
+                    pe_cls = float(top_pe.get("ClsPric", 0.0))
+                    put_wall = (
+                        f"{int(top_pe['StrkPric'])} PE "
+                        f"[₹{pe_prev:.2f} → ₹{pe_cls:.2f}] "
+                        f"(+{int(top_pe['ChngInOpnIntrst']):,})"
+                    )
 
         results.append({
             "Symbol": sym,
             "Institutional Footprint": footprint,
             "High Prob": is_high_prob,
+            "Prev Fut Close": f"{prev_r['ClsPric']:.2f}",
             "Fut Close": f"{last_r['ClsPric']:.2f}",
             "Price Chg (%)": f"{price_chg_pct:+.2f}%",
             "OI Chg (%)": f"{oi_chg_pct:+.2f}%",
@@ -394,16 +407,23 @@ def render_institutional_radar_section(fo_df, target_dt, is_index=False, key_pre
         return
 
     # Cross-check with index1 / stocks1 Option Buying & Breakout Radar setups
+    # Cross-check with index1 / stocks1 Option Buying & Breakout Radar setups
     s1_fut, _ = compute_scanner_1_tables(fo_df, target_dt, is_index=is_index, strict_mode=False)
     s1_matches = {}
     if not s1_fut.empty:
         for _, sr in s1_fut.iterrows():
             s_sym = str(sr["SYMBOL"]).strip().upper()
             s_act = str(sr.get("ACTION", "-"))
+            s_strk = str(sr.get("STRIKE", "-"))
+            s_prev_p = float(sr.get("PREV_PREM", 0.0))
+            s_curr_p = float(sr.get("PREM", 0.0))
             s_rad = str(sr.get("BREAKOUT_RADAR", "⚪ NO COIL"))
             tags = []
             if s_act != "-":
-                tags.append(s_act)
+                if s_strk != "-" and s_curr_p > 0:
+                    tags.append(f"{s_act} [{s_strk}: ₹{s_prev_p:.2f} → ₹{s_curr_p:.2f}]")
+                else:
+                    tags.append(s_act)
             if s_rad != "⚪ NO COIL":
                 tags.append(s_rad)
             if tags:
@@ -430,7 +450,7 @@ def render_institutional_radar_section(fo_df, target_dt, is_index=False, key_pre
     # Reorder columns to show Scanner Confluence prominently next to Symbol
     col_order = [
         "Symbol", "Institutional Footprint", "Scanner Confluence", "High Prob",
-        "Fut Close", "Price Chg (%)", "OI Chg (%)", "OI Spike", "Vol Spike",
+        "Prev Fut Close", "Fut Close", "Price Chg (%)", "OI Chg (%)", "OI Spike", "Vol Spike",
         "Fut OHOL", "Max Call Wall (+OI)", "Max Put Wall (+OI)"
     ]
     df_inst = df_inst[[c for c in col_order if c in df_inst.columns]]
@@ -2080,7 +2100,7 @@ def compute_scanner_1_tables(fo_df, target_dt, is_index=False, strict_mode=False
         else:
             inst_bias = "NEUTRAL / MIXED"
 
-        action, strike_pick, prem_pick, score, reason = "-", "-", 0.0, 0, "-"
+        action, strike_pick, prev_prem_pick, prem_pick, score, reason = "-", "-", 0.0, 0.0, 0, "-"
         ce_unwind_any = (ce["OI_ACTION"].isin(["Windup", "Massive Windup"])).any()
         pe_unwind_any = (pe["OI_ACTION"].isin(["Windup", "Massive Windup"])).any()
 
@@ -2088,6 +2108,7 @@ def compute_scanner_1_tables(fo_df, target_dt, is_index=False, strict_mode=False
             ce_cand = ce[ce["STRIKE"] <= spot * 1.02].sort_values("STRIKE", ascending=False)
             pick = ce_cand.iloc[0] if not ce_cand.empty else ce.iloc[(ce["STRIKE"] - spot).abs().argsort()[:1]].iloc[0]
             strike_pick = f"{fmt_k(pick['STRIKE'])} CE"
+            prev_prem_pick = round(float(pick.get("PrvsClsgPric", 0.0)), 2)
             prem_pick = round(float(pick["CLOSE"]), 2)
             score = 8 if (fut_oi_1d >= 2.0 and ce_unwind_any) else 6
             if score >= min_score:
@@ -2098,6 +2119,7 @@ def compute_scanner_1_tables(fo_df, target_dt, is_index=False, strict_mode=False
             pe_cand = pe[pe["STRIKE"] >= spot * 0.98].sort_values("STRIKE", ascending=True)
             pick = pe_cand.iloc[0] if not pe_cand.empty else pe.iloc[(pe["STRIKE"] - spot).abs().argsort()[:1]].iloc[0]
             strike_pick = f"{fmt_k(pick['STRIKE'])} PE"
+            prev_prem_pick = round(float(pick.get("PrvsClsgPric", 0.0)), 2)
             prem_pick = round(float(pick["CLOSE"]), 2)
             score = -8 if (fut_oi_1d >= 2.0 and pe_unwind_any) else -6
             if abs(score) >= min_score:
@@ -2130,7 +2152,7 @@ def compute_scanner_1_tables(fo_df, target_dt, is_index=False, strict_mode=False
             **r.to_dict(),
             "OI_SCORE": oi_score, "SENTIMENT": sentiment,
             "TOP_CE": top_ce_str, "TOP_PE": top_pe_str,
-            "ACTION": action, "STRIKE": strike_pick, "PREM": prem_pick,
+            "ACTION": action, "STRIKE": strike_pick, "PREV_PREM": prev_prem_pick, "PREM": prem_pick,
             "SCORE": score, "REASON": reason,
             "PCR": pcr, "MAX_PAIN": max_pain,
             "PUT_FLOOR": put_floor, "CALL_WALL": call_wall,
