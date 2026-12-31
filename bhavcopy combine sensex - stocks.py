@@ -325,20 +325,22 @@ def analyze_institutional_radar(fo_df, target_dt, is_index=False):
                 if top_ce["ChngInOpnIntrst"] > 0:
                     ce_prev = float(top_ce.get("PrvsClsgPric", 0.0))
                     ce_cls = float(top_ce.get("ClsPric", 0.0))
+                    ce_trap = " 🔥 WRITER TRAPPED" if (ce_cls > ce_prev > 0) else ""
                     call_wall = (
                         f"{int(top_ce['StrkPric'])} CE "
                         f"[₹{ce_prev:.2f} → ₹{ce_cls:.2f}] "
-                        f"(+{int(top_ce['ChngInOpnIntrst']):,})"
+                        f"(+{int(top_ce['ChngInOpnIntrst']):,}){ce_trap}"
                     )
             if not pe_opts.empty:
                 top_pe = pe_opts.loc[pe_opts["ChngInOpnIntrst"].idxmax()]
                 if top_pe["ChngInOpnIntrst"] > 0:
                     pe_prev = float(top_pe.get("PrvsClsgPric", 0.0))
                     pe_cls = float(top_pe.get("ClsPric", 0.0))
+                    pe_trap = " 🔥 WRITER TRAPPED" if (pe_cls > pe_prev > 0) else ""
                     put_wall = (
                         f"{int(top_pe['StrkPric'])} PE "
                         f"[₹{pe_prev:.2f} → ₹{pe_cls:.2f}] "
-                        f"(+{int(top_pe['ChngInOpnIntrst']):,})"
+                        f"(+{int(top_pe['ChngInOpnIntrst']):,}){pe_trap}"
                     )
 
         results.append({
@@ -491,6 +493,12 @@ def render_institutional_radar_section(fo_df, target_dt, is_index=False, key_pre
             return "background-color: #1b5e20; color: #b9f6ca; font-weight: bold;"
         return ""
 
+    def style_wall(val):
+        s = str(val)
+        if "WRITER TRAPPED" in s:
+            return "background-color: #b71c1c; color: #ffcdd2; font-weight: bold;"
+        return ""
+        
     if not df_high_prob.empty:
         st.markdown(f"#### 🎯 High-Probability Institutional Footprints ({len(df_high_prob)} Tier-1 Setups)")
         styled_hp = (
