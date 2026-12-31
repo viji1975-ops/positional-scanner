@@ -1013,15 +1013,19 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         and _extract_lots(r) >= 2500
         and _extract_ltp_diff(r) < 0
     ]
-
     overhead_ce_blockers = [
-        r for r in ce_defending_ceilings
-        if live_price < _extract_strike(r) <= (live_price + runway_pts)
+        r for r in ceiling_rows
+        if r["Strike"].endswith("CE")
+        and _extract_lots(r) >= 2500
+        and live_price < _extract_strike(r) <= (live_price + runway_pts)
     ]
     lower_pe_blockers = [
-        r for r in pe_defending_floors
-        if (live_price - runway_pts) <= _extract_strike(r) < live_price
+        r for r in ceiling_rows
+        if r["Strike"].endswith("PE")
+        and _extract_lots(r) >= 2500
+        and (live_price - runway_pts) <= _extract_strike(r) < live_price
     ]
+
 
     # 3. Evaluate All 3 Regimes (CE Buy, PE Buy, Sideways/Decay)
     ce_cond_1 = len(ce_trapped_unwinding) > 0
