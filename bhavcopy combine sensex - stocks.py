@@ -4034,8 +4034,8 @@ if bse_files or nse_files:
 
                                 if inside_rng:
                                     play_note = (
-                                        f"**Contained Inside Straddle Range:** Held `{dist_lo:+.1f}` pts above lower band (`{lo_band:,.1f}`) "
-                                        f"and peaked `{dist_hi:+.1f}` pts from upper band (`{hi_band:,.1f}`), closing at `{in_c:,.2f}` (`{pct_chg:+.2f}%`)."
+                                        f"Contained Inside Straddle Range: Held {dist_lo:+.1f} pts above lower band ({lo_band:,.1f}) "
+                                        f"and peaked {dist_hi:+.1f} pts from upper band ({hi_band:,.1f}), closing at {in_c:,.2f} ({pct_chg:+.2f}%)."
                                     )
                                 elif in_h > hi_band:
                                     play_note = f"**Upside Straddle Breakout:** Broke above upper band (`{hi_band:,.1f}`) to `{in_h:,.2f}`, closing at `{in_c:,.2f}` (`{pct_chg:+.2f}%`)."
