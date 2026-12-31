@@ -4138,11 +4138,20 @@ if bse_files or nse_files:
                             conv_rows.append(c_info)
 
                     if conv_rows:
-                        conv_df = pd.DataFrame(conv_rows).sort_values(by=["_rank", "Symbol"], ascending=[False, True]).reset_index(drop=True)
+                        conv_df = pd.DataFrame(conv_rows)
+                        if "Symbol" not in conv_df.columns and "SYMBOL" in conv_df.columns:
+                            conv_df.rename(columns={"SYMBOL": "Symbol"}, inplace=True)
+                        sort_cols = [c for c in ["_rank", "Symbol"] if c in conv_df.columns]
+                        if sort_cols:
+                            conv_df = conv_df.sort_values(
+                                by=sort_cols,
+                                ascending=[False, True][:len(sort_cols)]
+                            ).reset_index(drop=True)
+
                         hide_conflicts = st.checkbox("🚫 Hide Conflicting / No-Trade Setups", value=True, key=f"hide_conf_{dt}")
                         disp_conv = conv_df[conv_df["_rank"] > 0].copy() if hide_conflicts else conv_df.copy()
 
-                        show_cols = ["Conviction", "Bias_Action", "Symbol", "Spot", "Tradable_Strike", "Key_Spot_Trigger", "Squeeze_&_Wall", "Trigger_Condition"]
+                        show_cols = [c for c in ["Conviction", "Bias_Action", "Symbol", "Spot", "Tradable_Strike", "Key_Spot_Trigger", "Squeeze_&_Wall", "Trigger_Condition"] if c in disp_conv.columns]
                         st.dataframe(disp_conv[show_cols], use_container_width=True, hide_index=True)
 
                         # 2. LIVE 09:30 AM – 11:15 AM SQUEEZE & CRUSH ENGINE
