@@ -799,7 +799,8 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
     if blocks.empty:
         return
 
-    fc1, fc2 = st.columns(2)
+    # Reordered 3-Column Filter Header (prevents NameError and keeps all block controls together)
+    fc1, fc2, fc3 = st.columns(3)
     with fc1:
         min_cls = st.number_input(
             "Min EOD Closing Price (₹):", min_value=0.0, value=10.0, step=1.0, key=f"blocks_min_cls_{idx}"
@@ -807,6 +808,14 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
     with fc2:
         max_dist = st.number_input(
             "Max Distance from Spot (pts):", min_value=100, value=600, step=50, key=f"blocks_max_dist_{idx}"
+        )
+    with fc3:
+        min_unwind_lots = st.number_input(
+            "Min Trapped Unwind for Buy Alert (Lots):",
+            min_value=100,
+            value=1000,
+            step=250,
+            key=f"min_unwind_buy_{idx}",
         )
 
     blocks = blocks[(blocks["ClsPric"] >= min_cls) & ((blocks["StrkPric"] - live_price).abs() <= max_dist)].copy()
@@ -958,6 +967,154 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         ladder_ceiling_rows = ce_part_top + [spot_marker_top] + pe_part_top
     else:
         ladder_ceiling_rows = []
+
+    # ==============================================================================
+    # 🎯 HIGH-PROBABILITY CE / PE / SIDEWAYS ALIGNMENT ENGINE (LINE-BY-LINE)
+    # ==============================================================================
+    step_pts = 50.0 if idx in ["NIFTY", "FINNIFTY"] else (25.0 if idx == "MIDCPNIFTY" else 100.0)
+    runway_pts = int(step_pts * 3)  # Checks 3 strikes (e.g., 150 pts in NIFTY) for clear runway
+
+    def _extract_lots(row_dict):
+        return int(str(row_dict["Live Lots Chg"]).split(" ")[0].replace(",", "").replace("+", ""))
+
+    def _extract_ltp_diff(row_dict):
+        s = str(row_dict["Live LTP"])
+        if "(" in s and ")" in s:
+            return float(s.split("(")[1].split(")")[0].replace("+", ""))
+        return 0.0
+
+    def _extract_strike(row_dict):
+        return float(str(row_dict["Strike"]).split(" ")[0])
+
+    # 1. Left Table Conditions (Trapped EOD Blocks)
+    ce_trapped_unwinding = [
+        r for r in trapped_rows
+        if r["Strike"].endswith("CE")
+        and _extract_lots(r) <= -min_unwind_lots
+        and _extract_ltp_diff(r) > 0
+    ]
+    pe_trapped_unwinding = [
+        r for r in trapped_rows
+        if r["Strike"].endswith("PE")
+        and _extract_lots(r) <= -min_unwind_lots
+        and _extract_ltp_diff(r) > 0
+    ]
+
+    # 2. Right Table Conditions (Active Walls Defending & Runway Blockers)
+    pe_defending_floors = [
+        r for r in ceiling_rows
+        if r["Strike"].endswith("PE")
+        and _extract_lots(r) >= 2500
+        and _extract_ltp_diff(r) < 0
+    ]
+    ce_defending_ceilings = [
+        r for r in ceiling_rows
+        if r["Strike"].endswith("CE")
+        and _extract_lots(r) >= 2500
+        and _extract_ltp_diff(r) < 0
+    ]
+
+    overhead_ce_blockers = [
+        r for r in ce_defending_ceilings
+        if live_price < _extract_strike(r) <= (live_price + runway_pts)
+    ]
+    lower_pe_blockers = [
+        r for r in pe_defending_floors
+        if (live_price - runway_pts) <= _extract_strike(r) < live_price
+    ]
+
+    # 3. Evaluate All 3 Regimes (CE Buy, PE Buy, Sideways/Decay)
+    ce_cond_1 = len(ce_trapped_unwinding) > 0
+    ce_cond_2 = len(pe_defending_floors) > 0
+    ce_cond_3 = len(overhead_ce_blockers) == 0
+    high_prob_ce = ce_cond_1 and ce_cond_2 and ce_cond_3
+
+    pe_cond_1 = len(pe_trapped_unwinding) > 0
+    pe_cond_2 = len(ce_defending_ceilings) > 0
+    pe_cond_3 = len(lower_pe_blockers) == 0
+    high_prob_pe = pe_cond_1 and pe_cond_2 and pe_cond_3
+
+    sw_cond_1 = (not ce_cond_1) and (not pe_cond_1)
+    sw_cond_2 = (len(ce_defending_ceilings) > 0) and (len(pe_defending_floors) > 0)
+    sw_cond_3 = any("Writers Holding / Decay" in r["Status"] for r in trapped_rows)
+    sideways_active = sw_cond_1 and (sw_cond_2 or sw_cond_3)
+
+    # 4. Render Primary Alert Banner
+    if high_prob_ce:
+        trig_s = ", ".join([r["Strike"] for r in ce_trapped_unwinding])
+        floor_s = ", ".join([r["Strike"] for r in pe_defending_floors])
+        st.success(
+            f"### ✅ HIGH-PROB CE BUY ({idx}) — All 3 Table Conditions Aligned!\n"
+            f"• **Trigger:** `{trig_s}` unwinding with expanding LTP | **Floor Backing:** `{floor_s}` | **Runway:** Clear for `{runway_pts}` pts above `{live_price}`."
+        )
+    elif high_prob_pe:
+        trig_s = ", ".join([r["Strike"] for r in pe_trapped_unwinding])
+        ceil_s = ", ".join([r["Strike"] for r in ce_defending_ceilings])
+        st.error(
+            f"### ✅ HIGH-PROB PE BUY ({idx}) — All 3 Table Conditions Aligned!\n"
+            f"• **Trigger:** `{trig_s}` unwinding with expanding LTP | **Ceiling Backing:** `{ceil_s}` | **Runway:** Clear for `{runway_pts}` pts below `{live_price}`."
+        )
+    elif sideways_active:
+        ceil_s = ", ".join([r["Strike"] for r in ce_defending_ceilings[:2]]) or "Overhead CE"
+        floor_s = ", ".join([r["Strike"] for r in pe_defending_floors[:2]]) or "Lower PE"
+        st.warning(
+            f"### ⚖️ SIDEWAYS / THETA DECAY REGIME ({idx}) — Avoid Naked Option Buying\n"
+            f"• **Behavior:** Breached strikes are decaying (`Writers Holding`) while walls hold (`{floor_s}` ↔ `{ceil_s}`). Favors **Iron Condor / Credit Spreads**."
+        )
+    else:
+        st.info(
+            f"### ⏳ TRANSITION / MIXED REGIME ({idx}) — Partial Alignment Only\n"
+            f"• **Action:** Wait for 3/3 line-item alignment below before entering a directional CE or PE buy."
+        )
+
+    # 5. Line-by-Line Diagnostic Breakdown for Each Direction (CE / PE / Sideways)
+    with st.expander("🔍 Line-by-Line Condition Checklist (CE Buy vs. PE Buy vs. Sideways)", expanded=True):
+        chk_c1, chk_c2, chk_c3 = st.columns(3)
+
+        with chk_c1:
+            st.markdown(f"**🚀 CALL (CE) BUY [{sum([ce_cond_1, ce_cond_2, ce_cond_3])}/3]**")
+            st.markdown(
+                f"• {'✅' if ce_cond_1 else '❌'} **Left Table (Squeeze Fuel):** "
+                + (f"`{ce_trapped_unwinding[0]['Strike']}` unwinding + LTP rising" if ce_cond_1 else "No breached CE unwinding with rising LTP")
+            )
+            st.markdown(
+                f"• {'✅' if ce_cond_2 else '❌'} **Right Table (PE Floor):** "
+                + (f"`{pe_defending_floors[0]['Strike']}` defending (+2,500L)" if ce_cond_2 else "No active PE floor defending below spot")
+            )
+            st.markdown(
+                f"• {'✅' if ce_cond_3 else '❌'} **Runway ({runway_pts} pts Up):** "
+                + ("Clear path above spot" if ce_cond_3 else f"Blocked by `{overhead_ce_blockers[0]['Strike']}` ceiling")
+            )
+
+        with chk_c2:
+            st.markdown(f"**🔻 PUT (PE) BUY [{sum([pe_cond_1, pe_cond_2, pe_cond_3])}/3]**")
+            st.markdown(
+                f"• {'✅' if pe_cond_1 else '❌'} **Left Table (Drop Fuel):** "
+                + (f"`{pe_trapped_unwinding[0]['Strike']}` unwinding + LTP rising" if pe_cond_1 else "No breached PE unwinding with rising LTP")
+            )
+            st.markdown(
+                f"• {'✅' if pe_cond_2 else '❌'} **Right Table (CE Ceiling):** "
+                + (f"`{ce_defending_ceilings[0]['Strike']}` defending (+2,500L)" if pe_cond_2 else "No active CE ceiling defending above spot")
+            )
+            st.markdown(
+                f"• {'✅' if pe_cond_3 else '❌'} **Runway ({runway_pts} pts Down):** "
+                + ("Clear path below spot" if pe_cond_3 else f"Blocked by `{lower_pe_blockers[0]['Strike']}` floor")
+            )
+
+        with chk_c3:
+            st.markdown(f"**⚖️ SIDEWAYS / DECAY [{sum([sw_cond_1, sw_cond_2, sw_cond_3])}/3]**")
+            st.markdown(
+                f"• {'✅' if sw_cond_1 else '❌'} **No Active Squeeze:** "
+                + ("Neither CE nor PE has rising-LTP unwind" if sw_cond_1 else "Directional squeeze active")
+            )
+            st.markdown(
+                f"• {'✅' if sw_cond_2 else '❌'} **Dual Wall Containment:** "
+                + ("Both CE ceilings & PE floors holding" if sw_cond_2 else "One-sided or missing wall defense")
+            )
+            st.markdown(
+                f"• {'✅' if sw_cond_3 else '❌'} **Theta Decay Active:** "
+                + ("Breached strikes show `Writers Holding / Decay`" if sw_cond_3 else "No decaying breached strikes")
+            )
 
     b1, b2 = st.columns(2)
     with b1:
@@ -1135,9 +1292,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
         bull_fixed_active = (live_price > short_ce) and (ce_unwound_from_peak >= fixed_req) and ce_fixed_net_ok
         bear_fixed_active = (live_price < short_pe) and (pe_unwound_from_peak >= fixed_req) and pe_fixed_net_ok
 
-        # --- METHOD 2: DYNAMIC % OF TOTAL OI CUTOFF (PEAK-DROP + OPTIONAL < 0) ---
-        ce_dyn_req = int(round(ce_wall_tot_oi * (dyn_unwind_pct / 100.0)))
-        pe_dyn_req = int(round(pe_wall_tot_oi * (dyn_unwind_pct / 100.0)))
         # --- METHOD 2: DYNAMIC % OF TOTAL OI CUTOFF (PEAK-DROP + OPTIONAL < 0) ---
         ce_dyn_req = int(round(ce_wall_tot_oi * (dyn_unwind_pct / 100.0)))
         pe_dyn_req = int(round(pe_wall_tot_oi * (dyn_unwind_pct / 100.0)))
@@ -1324,14 +1478,6 @@ def render_eod_vs_live_blocks(master, ce_live, pe_live, live_price, lot_size, sk
                 st.caption("🛡️ **OI Trap Reversal Monitor:** Active — watching strikes with ≥ +2,500 lots fresh addition for sudden negative flips.")
 
     st.markdown("#### 🎯 Live Option Buying Opportunity Radar (Naked CE / PE Trigger)")
-
-    min_unwind_lots = st.number_input(
-        "Min Trapped Unwinding Required to Trigger Buy Alert (Lots):",
-        min_value=100,
-        value=1000,
-        step=250,
-        key=f"min_unwind_buy_{idx}",
-    )
 
     def _parse_lots(val_str):
         return int(val_str.split(" ")[0].replace(",", "").replace("+", ""))
