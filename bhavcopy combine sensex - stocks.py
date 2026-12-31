@@ -384,6 +384,11 @@ def render_institutional_radar_section(fo_df, target_dt, is_index=False, key_pre
             value=False,
             key=f"{key_prefix}_conf_{target_dt}"
         )
+        only_trapped = st.checkbox(
+            "🔥 Only Writer-Trapped Walls",
+            value=False,
+            key=f"{key_prefix}_trapped_{target_dt}"
+        )
     with f_col2:
         min_spike = st.slider(
             "Min OI or Vol Spike (x)",
@@ -449,6 +454,11 @@ def render_institutional_radar_section(fo_df, target_dt, is_index=False, key_pre
     if only_confluence:
         df_inst = df_inst[df_inst["Scanner Confluence"] != "—"]
 
+    if only_trapped:
+        df_inst = df_inst[
+            df_inst["Max Call Wall (+OI)"].str.contains("TRAPPED", na=False) |
+            df_inst["Max Put Wall (+OI)"].str.contains("TRAPPED", na=False)
+        ]    
     # Reorder columns to show Scanner Confluence prominently next to Symbol
     col_order = [
         "Symbol", "Institutional Footprint", "Scanner Confluence", "High Prob",
@@ -495,16 +505,17 @@ def render_institutional_radar_section(fo_df, target_dt, is_index=False, key_pre
 
     def style_wall(val):
         s = str(val)
-        if "WRITER TRAPPED" in s:
+        if "TRAPPED" in s:
             return "background-color: #b71c1c; color: #ffcdd2; font-weight: bold;"
         return ""
-        
+
     if not df_high_prob.empty:
         st.markdown(f"#### 🎯 High-Probability Institutional Footprints ({len(df_high_prob)} Tier-1 Setups)")
         styled_hp = (
             df_high_prob.style
             .map(style_inst, subset=["Institutional Footprint"])
             .map(style_conf, subset=["Scanner Confluence"])
+            .map(style_wall, subset=["Max Call Wall (+OI)", "Max Put Wall (+OI)"])
             .map(lambda v: "color: #00e676; font-weight: bold;" if "Open=Low" in str(v) else ("color: #ff5252; font-weight: bold;" if "Open=High" in str(v) else ""), subset=["Fut OHOL"])
         )
         st.dataframe(styled_hp, use_container_width=True, hide_index=True)
@@ -514,6 +525,7 @@ def render_institutional_radar_section(fo_df, target_dt, is_index=False, key_pre
         df_display_all.style
         .map(style_inst, subset=["Institutional Footprint"])
         .map(style_conf, subset=["Scanner Confluence"])
+        .map(style_wall, subset=["Max Call Wall (+OI)", "Max Put Wall (+OI)"])
         .map(lambda v: "color: #00e676; font-weight: bold;" if "Open=Low" in str(v) else ("color: #ff5252; font-weight: bold;" if "Open=High" in str(v) else ""), subset=["Fut OHOL"])
     )
     st.dataframe(styled_inst, use_container_width=True, hide_index=True)
