@@ -5770,6 +5770,228 @@ if isinstance(df_mw, pd.DataFrame) and not df_mw.empty:
 elif run_mw_btn or mw_auto:
     st.info("No F&O stocks currently clearing their EOD Call/Put wall + Option green line.")
 
+# ==============================================================================
+# AUTOMATED PAPER TRADE LEDGER, AUTO-BUY ENGINE & EOD P&L AUDITOR
+# ==============================================================================
+import os
+
+PAPER_CSV_PATH = "gamma_paper_trades.csv"
+
+def load_paper_trades():
+    if os.path.exists(PAPER_CSV_PATH):
+        try:
+            return pd.read_csv(PAPER_CSV_PATH)
+        except Exception:
+            pass
+    return pd.DataFrame(columns=[
+        "Session_Date", "Entry_Time", "Symbol", "Option_Strike", "Fyers_Option",
+        "Lots", "Lot_Size", "Total_Qty", "Entry_Price", "SL_Price", "Target_Price",
+        "Status", "Exit_Time", "Exit_Price", "PnL_Rs", "PnL_Pct"
+    ])
+
+def save_paper_trades(df_trades):
+    df_trades.to_csv(PAPER_CSV_PATH, index=False)
+
+st.divider()
+st.subheader("📒 Paper Trade Ledger & End-of-Day (EOD) P&L Checker")
+st.caption("Automatically logs new signals when 'Auto-Paper Buy' is checked (or click 'Log Paper Buy' manually), then evaluates Target / SL hits at EOD via Fyers 5m candles.")
+
+# 1. Hands-Free Auto-Paper Trade Engine (Logs new qualified signals without clicking)
+auto_pt_c1, auto_pt_c2, auto_pt_c3, auto_pt_c4 = st.columns([1.6, 0.8, 0.8, 0.8])
+auto_paper_on = auto_pt_c1.checkbox(
+    "🤖 Auto-Paper Buy New Signals (No Clicking)",
+    value=False,
+    key=f"auto_pt_chk_{dt}"
+)
+auto_only_prime = auto_pt_c2.checkbox("🔥 PRIME Only", value=True, key=f"auto_pt_prime_{dt}")
+auto_sl_pct = auto_pt_c3.number_input("Auto SL %", min_value=5, max_value=50, value=25, step=5, key=f"auto_pt_sl_{dt}")
+auto_tgt_pct = auto_pt_c4.number_input("Auto Tgt %", min_value=10, max_value=200, value=50, step=10, key=f"auto_pt_tgt_{dt}")
+
+if auto_paper_on and isinstance(df_mw, pd.DataFrame) and not df_mw.empty:
+    from datetime import datetime
+    import pytz
+    ist_now_auto = datetime.now(pytz.timezone("Asia/Kolkata"))
+    df_ledger = load_paper_trades()
+
+    existing_keys = set(
+        zip(df_ledger["Session_Date"].astype(str), df_ledger["Fyers_Option"].astype(str))
+    ) if not df_ledger.empty else set()
+
+    new_auto_rows = []
+    for _, r in df_mw.iterrows():
+        status_txt = str(r.get("Setup_Status", ""))
+        if "Extended" in status_txt:
+            continue
+        if auto_only_prime and "PRIME" not in status_txt:
+            continue
+
+        opt_sym = str(r["_fyers_opt"])
+        if (str(mw_sess_dt), opt_sym) in existing_keys:
+            continue
+
+        entry_px = round(float(r["_opt_ltp"]), 2)
+        if entry_px <= 0:
+            continue
+
+        lot_sz = int(r["Lot_Size"])
+        new_auto_rows.append({
+            "Session_Date": mw_sess_dt,
+            "Entry_Time": ist_now_auto.strftime("%H:%M"),
+            "Symbol": r["Symbol"],
+            "Option_Strike": r["Trigger_Strike"],
+            "Fyers_Option": opt_sym,
+            "Lots": 1,
+            "Lot_Size": lot_sz,
+            "Total_Qty": lot_sz,
+            "Entry_Price": entry_px,
+            "SL_Price": round(entry_px * (1 - auto_sl_pct / 100.0), 2),
+            "Target_Price": round(entry_px * (1 + auto_tgt_pct / 100.0), 2),
+            "Status": "🟡 OPEN (AUTO)",
+            "Exit_Time": "—",
+            "Exit_Price": 0.0,
+            "PnL_Rs": 0.0,
+            "PnL_Pct": 0.0
+        })
+        existing_keys.add((str(mw_sess_dt), opt_sym))
+
+    if new_auto_rows:
+        df_ledger = pd.concat([df_ledger, pd.DataFrame(new_auto_rows)], ignore_index=True)
+        save_paper_trades(df_ledger)
+        st.toast(f"🤖 Auto-Paper Bought {len(new_auto_rows)} new signal(s)!", icon="📝")
+
+# 2. Manual Paper Trade Entry Bar (Optional override for any specific stock)
+if isinstance(df_mw, pd.DataFrame) and not df_mw.empty:
+    pt1, pt2, pt3, pt4, pt5 = st.columns([1.8, 0.8, 0.9, 0.9, 1.3])
+    pt_labels = [f"{r['Symbol']} | {r['Trigger_Strike']} (LTP: ₹{r['_opt_ltp']} | Lot: {r['Lot_Size']})" for _, r in df_mw.iterrows()]
+    pt_idx = pt1.selectbox("Manual Paper Trade Pick", range(len(pt_labels)), format_func=lambda i: pt_labels[i], key=f"pt_sel_{dt}")
+    pt_row = df_mw.iloc[pt_idx]
+
+    pt_lots = pt2.number_input("Lots", min_value=1, max_value=50, value=1, step=1, key=f"pt_lots_{dt}")
+    pt_sl_pct = pt3.number_input("SL %", min_value=5, max_value=50, value=25, step=5, key=f"pt_sl_{dt}")
+    pt_tgt_pct = pt4.number_input("Target %", min_value=10, max_value=200, value=50, step=10, key=f"pt_tgt_{dt}")
+
+    if pt5.button("📝 Log Paper Buy", key=f"pt_add_btn_{dt}", use_container_width=True):
+        from datetime import datetime
+        import pytz
+        ist_now_pt = datetime.now(pytz.timezone("Asia/Kolkata"))
+        entry_px = round(float(pt_row["_opt_ltp"]), 2)
+        sl_px = round(entry_px * (1 - pt_sl_pct / 100.0), 2)
+        tgt_px = round(entry_px * (1 + pt_tgt_pct / 100.0), 2)
+        tot_q = int(pt_lots) * int(pt_row["Lot_Size"])
+
+        df_ledger = load_paper_trades()
+        new_trade = pd.DataFrame([{
+            "Session_Date": mw_sess_dt,
+            "Entry_Time": ist_now_pt.strftime("%H:%M"),
+            "Symbol": pt_row["Symbol"],
+            "Option_Strike": pt_row["Trigger_Strike"],
+            "Fyers_Option": pt_row["_fyers_opt"],
+            "Lots": int(pt_lots),
+            "Lot_Size": int(pt_row["Lot_Size"]),
+            "Total_Qty": tot_q,
+            "Entry_Price": entry_px,
+            "SL_Price": sl_px,
+            "Target_Price": tgt_px,
+            "Status": "🟡 OPEN",
+            "Exit_Time": "—",
+            "Exit_Price": 0.0,
+            "PnL_Rs": 0.0,
+            "PnL_Pct": 0.0
+        }])
+        df_ledger = pd.concat([df_ledger, new_trade], ignore_index=True)
+        save_paper_trades(df_ledger)
+        st.success(f"✅ Paper Trade Logged: {pt_row['Symbol']} {pt_row['Trigger_Strike']} ({tot_q} Qty) @ ₹{entry_px} | SL: ₹{sl_px} | Target: ₹{tgt_px}")
+
+# 3. EOD Results Evaluator & Live MTM Updater
+df_ledger = load_paper_trades()
+if not df_ledger.empty:
+    aud1, aud2, aud3 = st.columns([1.6, 1.4, 1.2])
+    check_eod_btn = aud1.button("📊 Check Live MTM & EOD Results (Fyers 5m)", key=f"pt_eod_btn_{dt}")
+    filter_sess = aud2.selectbox("Filter Date", ["All Dates"] + sorted(df_ledger["Session_Date"].astype(str).unique().tolist(), reverse=True), key=f"pt_filt_{dt}")
+    clear_pt_btn = aud3.button("🗑️ Clear Paper History", key=f"pt_clr_{dt}")
+
+    if clear_pt_btn and os.path.exists(PAPER_CSV_PATH):
+        os.remove(PAPER_CSV_PATH)
+        st.rerun()
+
+    if check_eod_btn:
+        cid_pt = st.session_state.get("fyers_client_id", "")
+        tok_pt = st.session_state.get("fyers_access_token", "")
+        if not cid_pt or not tok_pt:
+            st.warning("⚠️ Enter your Fyers App ID & Access Token in the sidebar to evaluate EOD results.")
+        else:
+            from fyers_apiv3 import fyersModel
+            from datetime import datetime
+            import pytz
+            ist_tz = pytz.timezone("Asia/Kolkata")
+            fy_pt = fyersModel.FyersModel(client_id=cid_pt.strip(), is_async=False, token=tok_pt.strip(), log_path="")
+
+            for idx_t, tr in df_ledger.iterrows():
+                sess_d = str(tr["Session_Date"])
+                opt_s = str(tr["Fyers_Option"])
+                ent_t = str(tr["Entry_Time"])
+                ent_p = float(tr["Entry_Price"])
+                sl_p = float(tr["SL_Price"])
+                tgt_p = float(tr["Target_Price"])
+                qty_t = int(tr["Total_Qty"])
+
+                h_res = fy_pt.history({
+                    "symbol": opt_s, "resolution": "5", "date_format": "1",
+                    "range_from": sess_d, "range_to": sess_d, "cont_flag": "1"
+                }).get("candles", [])
+                if not h_res:
+                    continue
+
+                hit_status, exit_t, exit_p = "🟡 OPEN", "—", float(h_res[-1][4])
+                for c in h_res:
+                    bar_t = datetime.fromtimestamp(c[0], ist_tz).strftime("%H:%M")
+                    if bar_t < ent_t:
+                        continue
+                    bar_hi, bar_lo, bar_cl = float(c[2]), float(c[3]), float(c[4])
+                    if bar_lo <= sl_p:
+                        hit_status, exit_t, exit_p = "❌ SL HIT", f"{bar_t} IST", sl_p
+                        break
+                    elif bar_hi >= tgt_p:
+                        hit_status, exit_t, exit_p = "✅ TARGET HIT", f"{bar_t} IST", tgt_p
+                        break
+                    elif bar_t >= "15:20":
+                        hit_status, exit_t, exit_p = "🏁 EOD EXIT (3:25 PM)", f"{bar_t} IST", bar_cl
+                        break
+
+                pnl_rs = round((exit_p - ent_p) * qty_t, 2)
+                pnl_pct = round(((exit_p - ent_p) / ent_p) * 100.0, 1) if ent_p > 0 else 0.0
+
+                df_ledger.at[idx_t, "Status"] = hit_status
+                df_ledger.at[idx_t, "Exit_Time"] = exit_t
+                df_ledger.at[idx_t, "Exit_Price"] = round(exit_p, 2)
+                df_ledger.at[idx_t, "PnL_Rs"] = pnl_rs
+                df_ledger.at[idx_t, "PnL_Pct"] = pnl_pct
+
+            save_paper_trades(df_ledger)
+            st.success("✅ Updated all paper trades with Fyers 5-minute intraday & EOD outcomes!")
+
+    view_ledger = df_ledger if filter_sess == "All Dates" else df_ledger[df_ledger["Session_Date"].astype(str) == filter_sess]
+    if not view_ledger.empty:
+        tot_pnl = view_ledger["PnL_Rs"].sum()
+        wins = (view_ledger["PnL_Rs"] > 0).sum()
+        win_rate = round((wins / len(view_ledger)) * 100, 1)
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Total Paper Trades", len(view_ledger))
+        m2.metric("Win Rate", f"{win_rate}%", f"{wins} Wins / {len(view_ledger) - wins} Losses")
+        m3.metric("Net Paper P&L (₹)", f"₹{tot_pnl:+,.2f}")
+
+        st.dataframe(view_ledger, use_container_width=True, hide_index=True)
+        st.download_button(
+            "📥 Download Paper Trade Journal (.csv)",
+            data=view_ledger.to_csv(index=False).encode("utf-8"),
+            file_name=f"gamma_paper_journal_{filter_sess}.csv",
+            mime="text/csv",
+            key=f"pt_dl_{dt}"
+        )
+else:
+    st.info("No paper trades logged yet. Check '🤖 Auto-Paper Buy New Signals' above or click '📝 Log Paper Buy' on any signal.")
+
 if mw_auto:
     import time
     time.sleep(15)
