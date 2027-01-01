@@ -5354,3 +5354,150 @@ if bse_files or nse_files:
                                 st.error(f"Stock Evaluation Error: {se_err}")
 else:
                 st.info("Upload files above to start.")
+# ==============================================================================
+# SINGLE-STOCK GAMMA SQUEEZE TRIGGER & OFA PROXY ANALYZER (EOD + FYERS 5M)
+# ==============================================================================
+def analyze_single_stock_gamma_ofa(fy_model, fo_df, eq_df, sym, base_dt, session_dt):
+    """Pinpoints the exact Gamma Squeeze trigger strike, 5m OFA proxy phases, and next-session key levels."""
+    from datetime import datetime
+    import pytz
+
+    ist_tz = pytz.timezone("Asia/Kolkata")
+    sym = sym.strip().upper()
+    fmt_k = lambda v: int(v) if float(v).is_integer() else round(float(v), 2)
+
+    # 1. Extract Base EOD Bhavcopy Option Chain & Futures
+    sub_fo = fo_df[(fo_df["TradDt"] == base_dt) & (fo_df["TckrSymb"].astype(str).str.strip() == sym) & (fo_df["XpryDt"] > session_dt)].copy()
+    if sub_fo.empty:
+        return None
+
+    for c in ("OpnPric", "HghPric", "LwPric", "ClsPric", "PrvsClsgPric", "OpnIntrst", "ChngInOpnIntrst", "TtlTradgVol", "StrkPric"):
+        if c in sub_fo.columns:
+            sub_fo[c] = pd.to_numeric(sub_fo[c], errors="coerce").fillna(0.0)
+
+    fut_rows = sub_fo[sub_fo["FinInstrmTp"] == "STF"].sort_values("XpryDt")
+    opt_rows = sub_fo[(sub_fo["FinInstrmTp"] == "STO") & (sub_fo["OptnTp"].isin(["CE", "PE"]))].copy()
+    if opt_rows.empty:
+        return None
+
+    near_exp = opt_rows["XpryDt"].min()
+    opt_rows = opt_rows[opt_rows["XpryDt"] == near_exp].copy()
+    base_close = float(fut_rows.iloc[0]["ClsPric"]) if not fut_rows.empty else float(eq_df[(eq_df["TradDt"] == base_dt) & (eq_df["Sym"] == sym)]["Close"].iloc[0])
+
+    # Identify EOD Call Wall & Put Floor
+    ce_eod = opt_rows[opt_rows["OptnTp"] == "CE"].sort_values("OpnIntrst", ascending=False)
+    pe_eod = opt_rows[opt_rows["OptnTp"] == "PE"].sort_values("OpnIntrst", ascending=False)
+    eod_call_wall = fmt_k(ce_eod.iloc[0]["StrkPric"])
+    eod_put_floor = fmt_k(pe_eod.iloc[0]["StrkPric"])
+
+    # 2. Fetch Fyers 5-Minute Intraday Candles for `session_dt`
+    eq_fsym = f"NSE:{sym}-EQ"
+    h_eq = fy_model.history({
+        "symbol": eq_fsym, "resolution": "5", "date_format": "1",
+        "range_from": session_dt, "range_to": session_dt, "cont_flag": "1"
+    }).get("candles", [])
+    if not h_eq:
+        return None
+
+    df_5m = pd.DataFrame(h_eq, columns=["ts", "open", "high", "low", "close", "vol"])
+    df_5m["time"] = df_5m["ts"].apply(lambda t: datetime.fromtimestamp(t, ist_tz).strftime("%H:%M"))
+    df_5m["range"] = (df_5m["high"] - df_5m["low"]).replace(0, np.nan)
+    # OFA Buying/Selling Delta Proxy: ((Close - Low) - (High - Close)) / Range * Volume
+    df_5m["est_delta"] = (((df_5m["close"] - df_5m["low"]) - (df_5m["high"] - df_5m["close"])) / df_5m["range"]).fillna(0.0) * df_5m["vol"]
+    df_5m["cvd"] = df_5m["est_delta"].cumsum()
+    typ = (df_5m["high"] + df_5m["low"] + df_5m["close"]) / 3.0
+    df_5m["vwap"] = (typ * df_5m["vol"]).cumsum() / df_5m["vol"].replace(0, 1).cumsum()
+
+    sess_open = float(df_5m["open"].iloc[0])
+    sess_high = float(df_5m["high"].max())
+    sess_low = float(df_5m["low"].min())
+    sess_close = float(df_5m["close"].iloc[-1])
+    sess_vwap = round(float(df_5m["vwap"].iloc[-1]), 2)
+    is_bull_squeeze = sess_close >= base_close
+
+    # 3. Pinpoint Exact Trigger Strike & Ignition Timestamp
+    strikes_sorted = sorted(opt_rows["StrkPric"].unique())
+    step = float(np.median(np.diff(strikes_sorted))) if len(strikes_sorted) >= 2 else 50.0
+    if is_bull_squeeze:
+        cand_strikes = [k for k in strikes_sorted if base_close * 0.99 <= k <= sess_high]
+        trig_strike = fmt_k(cand_strikes[0]) if cand_strikes else eod_call_wall
+        trig_bars = df_5m[df_5m["close"] > float(trig_strike)]
+        trig_time = trig_bars["time"].iloc[0] if not trig_bars.empty else "09:15"
+        opt_side = "CE"
+    else:
+        cand_strikes = [k for k in strikes_sorted if sess_low <= k <= base_close * 1.01]
+        trig_strike = fmt_k(cand_strikes[-1]) if cand_strikes else eod_put_floor
+        trig_bars = df_5m[df_5m["close"] < float(trig_strike)]
+        trig_time = trig_bars["time"].iloc[0] if not trig_bars.empty else "09:15"
+        opt_side = "PE"
+
+    # Check Trigger Option's EOD -> Session Jump via Fyers
+    all_exps = sorted(fo_df[fo_df["TckrSymb"].astype(str).str.strip() == sym]["XpryDt"].unique())
+    trig_fsym = format_fyers_option_symbol(sym, near_exp, float(trig_strike), opt_side, all_exps)
+    eod_opt_row = opt_rows[(opt_rows["StrkPric"] == float(trig_strike)) & (opt_rows["OptnTp"] == opt_side)]
+    eod_opt_px = round(float(eod_opt_row.iloc[0]["ClsPric"]), 2) if not eod_opt_row.empty else 0.0
+
+    h_opt = fy_model.history({
+        "symbol": trig_fsym, "resolution": "5", "date_format": "1",
+        "range_from": session_dt, "range_to": session_dt, "cont_flag": "1"
+    }).get("candles", [])
+    opt_peak = round(max(float(c[2]) for c in h_opt), 2) if h_opt else 0.0
+    opt_last = round(float(h_opt[-1][4]), 2) if h_opt else 0.0
+
+    # 4. Map Next-Session Key Levels
+    next_ce_wall = fmt_k(np.ceil(sess_high / step) * step)
+    next_pe_floor = fmt_k(np.floor(sess_close / step) * step)
+    pivot_mid = round((sess_high + sess_low + sess_close) / 3.0, 2)
+    fail_strike = fmt_k(next_pe_floor - step) if is_bull_squeeze else fmt_k(next_ce_wall + step)
+
+    levels_df = pd.DataFrame([
+        {"Zone": "1. Major Resistance (Call Wall)", "Price / Strike": f"{next_ce_wall} (Peak: {sess_high:.2f})", "Actionable Plan": f"Book longs near {next_ce_wall}; buy CE only on 15m close > {next_ce_wall}."},
+        {"Zone": "2. Intraday Pivot / Supply", "Price / Strike": f"{pivot_mid:.2f}", "Actionable Plan": "Bullish continuation stays intact above this equilibrium level."},
+        {"Zone": "3. Immediate Support (New Put Wall)", "Price / Strike": f"{next_pe_floor} (VWAP: {sess_vwap:.2f})", "Actionable Plan": f"Defended floor by Put writers; look for bounce entries near {next_pe_floor}–{sess_vwap:.2f}."},
+        {"Zone": "4. Squeeze Failure / Breakdown", "Price / Strike": f"{fail_strike}", "Actionable Plan": f"Break below {fail_strike} traps today's Put writers; triggers mean reversion to {trig_strike}."}
+    ])
+
+    return {
+        "sym": sym, "expiry": near_exp, "base_close": base_close,
+        "sess_open": sess_open, "sess_high": sess_high, "sess_low": sess_low, "sess_close": sess_close,
+        "sess_vwap": sess_vwap, "eod_call_wall": eod_call_wall, "eod_put_floor": eod_put_floor,
+        "trig_strike": f"{trig_strike} {opt_side}", "trig_time": f"{trig_time} IST",
+        "trig_fsym": trig_fsym, "eod_opt_px": eod_opt_px, "opt_peak": opt_peak, "opt_last": opt_last,
+        "df_5m": df_5m, "levels_df": levels_df
+    }
+st.divider()
+st.subheader(f"🔬 Single-Stock Gamma Squeeze & OFA Footprint Analyzer (Base EOD: {dt})")
+g_c1, g_c2, g_c3 = st.columns([1.4, 1.4, 1.2])
+all_fo_list = sorted(d_fo["TckrSymb"].astype(str).str.strip().unique()) if not d_fo.empty else []
+def_idx_g = all_fo_list.index("MCX") if "MCX" in all_fo_list else 0
+sel_g_sym = g_c1.selectbox("Select Stock (e.g., MCX)", all_fo_list, index=def_idx_g, key=f"gamma_sym_{dt}")
+g_sess_dt = g_c2.date_input("Session Date to Analyze", key=f"gamma_dt_{dt}").strftime("%Y-%m-%d")
+run_g_btn = g_c3.button("⚡ Analyze Squeeze & Levels", key=f"gamma_btn_{dt}")
+
+if run_g_btn and sel_g_sym:
+    cid_g = st.session_state.get("fyers_client_id", "")
+    tok_g = st.session_state.get("fyers_access_token", "")
+    if not cid_g or not tok_g:
+        st.warning("⚠️ Enter your Fyers App ID & Access Token in the left sidebar first.")
+    else:
+        from fyers_apiv3 import fyersModel
+        fy_g = fyersModel.FyersModel(client_id=cid_g.strip(), is_async=False, token=tok_g.strip(), log_path="")
+        g_res = analyze_single_stock_gamma_ofa(fy_g, fo_df, eq_df, sel_g_sym, dt, g_sess_dt)
+        if g_res:
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Gamma Trigger Strike", g_res["trig_strike"], f"Triggered @ {g_res['trig_time']}")
+            m2.metric("Trigger Option Surge", f"₹{g_res['eod_opt_px']} → ₹{g_res['opt_peak']}", f"Close: ₹{g_res['opt_last']}")
+            m3.metric("Pre-Move EOD Walls", f"Res {g_res['eod_call_wall']} | Sup {g_res['eod_put_floor']}")
+            m4.metric("Session Range & VWAP", f"{g_res['sess_low']} – {g_res['sess_high']}", f"VWAP: {g_res['sess_vwap']}")
+
+            st.markdown("#### 🗺️ Next-Session Key Levels & Execution Plan")
+            st.dataframe(g_res["levels_df"], use_container_width=True, hide_index=True)
+
+            st.markdown("#### 📊 5-Minute OFA Proxy (Estimated Bar Delta & Cumulative Volume Delta)")
+            ofa_view = g_res["df_5m"][["time", "open", "high", "low", "close", "vol", "vwap", "est_delta", "cvd"]].copy()
+            ofa_view["est_delta"] = ofa_view["est_delta"].round(0)
+            ofa_view["cvd"] = ofa_view["cvd"].round(0)
+            ofa_view["vwap"] = ofa_view["vwap"].round(2)
+            st.dataframe(ofa_view.head(20), use_container_width=True, hide_index=True)
+        else:
+            st.info("Could not fetch 5m candles or EOD option chain for the selected dates.")
