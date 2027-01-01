@@ -5506,8 +5506,8 @@ if run_g_btn and sel_g_sym:
 # ==============================================================================
 def scan_all_fo_gamma_squeezes_920am(fy_model, fo_df, eq_df, base_dt, session_dt, min_spot_chg=1.0):
     """
-    Scans ALL F&O stocks in 4 batch API calls (~3-4 seconds) against `base_dt` EOD Option Walls
-    to detect stocks triggering a live Gamma Squeeze + Positive OFA Delta right from 09:15 AM.
+    Scans ALL F&O stocks in 4 batch API calls (~3-4 seconds) against `base_dt` EOD Option Walls,
+    derives exact F&O Lot Sizes, pinpoints Trigger_Time, and flags PRIME vs Extended entries.
     """
     from datetime import datetime
     import pytz
@@ -5520,7 +5520,7 @@ def scan_all_fo_gamma_squeezes_920am(fy_model, fo_df, eq_df, base_dt, session_dt
         return pd.DataFrame()
 
     sub_fo["TckrSymb"] = sub_fo["TckrSymb"].astype(str).str.strip().str.upper()
-    for c in ("OpnPric", "HghPric", "LwPric", "ClsPric", "OpnIntrst", "ChngInOpnIntrst", "StrkPric", "NewBrdLotQty"):
+    for c in ("OpnPric", "HghPric", "LwPric", "ClsPric", "OpnIntrst", "ChngInOpnIntrst", "TtlTradgVol", "TtlTrfVal", "StrkPric", "NewBrdLotQty"):
         if c in sub_fo.columns:
             sub_fo[c] = pd.to_numeric(sub_fo[c], errors="coerce").fillna(0.0)
 
@@ -5532,7 +5532,7 @@ def scan_all_fo_gamma_squeezes_920am(fy_model, fo_df, eq_df, base_dt, session_dt
     near_exp_map = opt_df.groupby("TckrSymb")["XpryDt"].min().to_dict()
     opt_df = opt_df[opt_df["XpryDt"] == opt_df["TckrSymb"].map(near_exp_map)].copy()
 
-    # 1. Pre-map EOD Call/Put Trigger Strikes & Option Symbols for all ~200 F&O stocks
+    # 1. Pre-map EOD Call/Put Trigger Strikes, Option Symbols & Exact Lot Sizes
     meta_map = {}
     eq_syms = []
     for _, fr in fut_df.iterrows():
@@ -5540,6 +5540,11 @@ def scan_all_fo_gamma_squeezes_920am(fy_model, fo_df, eq_df, base_dt, session_dt
         base_close = float(fr["ClsPric"])
         if base_close <= 0:
             continue
+
+        # Derive exact F&O lot size from Futures Turnover / (Contracts * Price)
+        f_vol, f_val = float(fr.get("TtlTradgVol", 0.0)), float(fr.get("TtlTrfVal", 0.0))
+        derived_lot = int(round(f_val / (f_vol * base_close))) if (f_vol > 0 and f_val > 0) else 1
+        lot_sz = int(fr["NewBrdLotQty"]) if ("NewBrdLotQty" in fr and fr["NewBrdLotQty"] > 0) else max(derived_lot, 1)
 
         s_opts = opt_df[opt_df["TckrSymb"] == sym]
         ce_o = s_opts[(s_opts["OptnTp"] == "CE") & (s_opts["StrkPric"] >= base_close * 0.99) & (s_opts["StrkPric"] <= base_close * 1.05)].sort_values("OpnIntrst", ascending=False)
@@ -5554,7 +5559,6 @@ def scan_all_fo_gamma_squeezes_920am(fy_model, fo_df, eq_df, base_dt, session_dt
 
         ce_fsym = format_fyers_option_symbol(sym, exp_str, top_ce["StrkPric"], "CE", all_exps)
         pe_fsym = format_fyers_option_symbol(sym, exp_str, top_pe["StrkPric"], "PE", all_exps)
-        lot_sz = int(top_ce["NewBrdLotQty"]) if ("NewBrdLotQty" in top_ce and top_ce["NewBrdLotQty"] > 0) else 1
 
         meta_map[sym] = {
             "base_close": base_close, "lot_size": lot_sz,
@@ -5563,7 +5567,7 @@ def scan_all_fo_gamma_squeezes_920am(fy_model, fo_df, eq_df, base_dt, session_dt
         }
         eq_syms.append(f"NSE:{sym}-EQ")
 
-    # 2. Batch-fetch Live Quotes for all ~200 Stocks (4 calls of 50 symbols = ~2 seconds)
+    # 2. Batch-fetch Live Quotes for all ~200 Stocks
     q_spot = {}
     for i in range(0, len(eq_syms), 50):
         resp = fy_model.quotes({"symbols": ",".join(eq_syms[i:i+50])})
@@ -5586,7 +5590,7 @@ def scan_all_fo_gamma_squeezes_920am(fy_model, fo_df, eq_df, base_dt, session_dt
             continue
 
         chg_pct = ((ltp - m["base_close"]) / m["base_close"]) * 100.0
-        clv = (ltp - lo) / (hi - lo)  # 1.0 = closing at exact high (strong buying pressure)
+        clv = (ltp - lo) / (hi - lo)
 
         if chg_pct >= min_spot_chg and ltp > float(m["ce_k"]) and ltp >= vwap and clv >= 0.65:
             triggered_candidates.append((sym, "BULLISH_CE", ltp, op, hi, lo, vwap, vol, chg_pct, clv, m))
@@ -5598,7 +5602,7 @@ def scan_all_fo_gamma_squeezes_920am(fy_model, fo_df, eq_df, base_dt, session_dt
     if not triggered_candidates:
         return pd.DataFrame()
 
-    # 4. Batch-fetch Option Quotes for triggered stocks to verify Option > EOD Green Line
+    # 4. Batch-fetch Option Quotes for triggered stocks
     q_opt = {}
     unique_opts = list(dict.fromkeys(opt_batch_syms))
     for i in range(0, len(unique_opts), 50):
@@ -5621,13 +5625,37 @@ def scan_all_fo_gamma_squeezes_920am(fy_model, fo_df, eq_df, base_dt, session_dt
         ov = q_opt.get(opt_fsym, {})
         opt_ltp = float(ov.get("lp", 0.0))
         if opt_ltp <= 0 or opt_ltp <= eod_opt:
-            continue  # Skip if option hasn't cleared yesterday's EOD green line
+            continue
 
         opt_jump_pct = round(((opt_ltp - eod_opt) / eod_opt) * 100.0, 1) if eod_opt > 0 else 0.0
         squeeze_score = round(abs(chg_pct) * 10 + opt_jump_pct * 0.5 + (clv * 20 if side == "BULLISH_CE" else (1 - clv) * 20), 1)
 
+        # Pinpoint exact 5m bar when option crossed EOD Green Line
+        trig_time = "09:15 IST"
+        try:
+            h_o = fy_model.history({
+                "symbol": opt_fsym, "resolution": "5", "date_format": "1",
+                "range_from": session_dt, "range_to": session_dt, "cont_flag": "1"
+            }).get("candles", [])
+            for c in h_o:
+                if float(c[4]) > eod_opt:
+                    trig_time = datetime.fromtimestamp(c[0], ist_tz).strftime("%H:%M IST")
+                    break
+        except Exception:
+            pass
+
+        # Setup Status & Anti-Chase Guard
+        if opt_jump_pct > 25.0:
+            setup_status = f"⚠️ Extended (+{opt_jump_pct:.0f}% — Wait Dip)"
+        elif squeeze_score >= 100:
+            setup_status = "🔥 PRIME (Score > 100)"
+        else:
+            setup_status = "✅ Active Entry Zone"
+
         rows.append({
             "Symbol": sym,
+            "Setup_Status": setup_status,
+            "Trigger_Time": trig_time,
             "Signal": bias_lbl,
             "Trigger_Strike": trig_k,
             "Spot_Move": f"{m['base_close']:.1f} → {ltp:.1f} ({chg_pct:+.2f}%)",
@@ -5645,105 +5673,3 @@ def scan_all_fo_gamma_squeezes_920am(fy_model, fo_df, eq_df, base_dt, session_dt
         out = out.sort_values(by="Squeeze_Score", ascending=False).reset_index(drop=True)
     return out
 
-
-# ==============================================================================
-# UI BLOCK: SEPARATE BOTTOM SECTION FOR 09:20 AM MARKET-WIDE SQUEEZE SCANNER
-# ==============================================================================
-st.divider()
-st.subheader(f"🚨 09:20 AM Market-Wide Gamma Squeeze & OFA Auto-Scanner (Base EOD: {dt})")
-st.caption(
-    "Scans ALL ~200 F&O stocks in ~4 seconds right after the 09:15–09:20 AM candle closes to catch vertical moves "
-    "like MCX (Spot > EOD Wall + Positive OFA Delta + Option > EOD Green Line)."
-)
-
-mw1, mw2, mw3, mw4 = st.columns([1.4, 1.3, 1.1, 1.2])
-run_mw_btn = mw1.button("🚀 Scan All ~200 F&O Stocks Now", key=f"mw_gamma_btn_{dt}")
-mw_sess_dt = mw2.date_input("Session Date", key=f"mw_gamma_dt_{dt}").strftime("%Y-%m-%d")
-mw_min_chg = mw3.number_input("Min Spot Move %", min_value=0.3, max_value=5.0, value=1.0, step=0.25, key=f"mw_min_chg_{dt}")
-mw_auto = mw4.checkbox("⏱️ Auto-Refresh 15s + Sound", value=False, key=f"mw_auto_{dt}")
-
-mw_cache_key = f"mw_gamma_res_{dt}"
-mw_seen_key = f"mw_gamma_seen_{dt}"
-if mw_seen_key not in st.session_state:
-    st.session_state[mw_seen_key] = set()
-
-if run_mw_btn or mw_auto:
-    cid_mw = st.session_state.get("fyers_client_id", "")
-    tok_mw = st.session_state.get("fyers_access_token", "")
-    if not cid_mw or not tok_mw:
-        st.warning("⚠️ Enter your Fyers App ID & Access Token in the left sidebar first.")
-    else:
-        with st.spinner("Scanning all ~200 F&O stocks & option green lines via Fyers..."):
-            try:
-                from fyers_apiv3 import fyersModel
-                fy_mw = fyersModel.FyersModel(client_id=cid_mw.strip(), is_async=False, token=tok_mw.strip(), log_path="")
-                st.session_state[mw_cache_key] = scan_all_fo_gamma_squeezes_920am(
-                    fy_mw, fo_df, eq_df, dt, mw_sess_dt, min_spot_chg=float(mw_min_chg)
-                )
-            except Exception as mw_ex:
-                st.error(f"Market-Wide Gamma Scanner Error: {mw_ex}")
-
-df_mw = st.session_state.get(mw_cache_key, pd.DataFrame())
-if isinstance(df_mw, pd.DataFrame) and not df_mw.empty:
-    new_alerts = []
-    for _, r in df_mw.iterrows():
-        uid = f"{r['Symbol']}_{r['Trigger_Strike']}"
-        if uid not in st.session_state[mw_seen_key]:
-            st.session_state[mw_seen_key].add(uid)
-            new_alerts.append(f"{r['Symbol']} ({r['Trigger_Strike']})")
-
-    if new_alerts:
-        st.toast(f"🔥 GAMMA SQUEEZE ALERT: {', '.join(new_alerts)}", icon="🚀")
-        st.components.v1.html(
-            """<script>
-            try {
-                const ctx = new (window.AudioContext || window.webkitAudioContext)();
-                const osc = ctx.createOscillator();
-                osc.type = 'sine';
-                osc.frequency.setValueAtTime(980, ctx.currentTime);
-                osc.connect(ctx.destination);
-                osc.start();
-                osc.stop(ctx.currentTime + 0.4);
-            } catch(e) {}
-            </script>""",
-            height=0
-        )
-
-    st.success(f"🔥 {len(df_mw)} Active Gamma Squeeze Setups Detected (Ranked by Squeeze Score)!")
-    disp_mw = [c for c in df_mw.columns if not c.startswith("_")]
-    st.dataframe(df_mw[disp_mw], use_container_width=True, hide_index=True)
-
-    # 1-Click Fyers Option Buy Bar for Triggered Gamma Squeezes
-    st.markdown("##### ⚡ 1-Click Option Buy Execution (Triggered Gamma Squeezes)")
-    gx1, gx2, gx3, gx4 = st.columns([1.8, 1.0, 1.0, 1.4])
-    g_labels = [f"{r['Symbol']} | {r['Trigger_Strike']} (Lot: {r['Lot_Size']} | LTP: ₹{r['_opt_ltp']})" for _, r in df_mw.iterrows()]
-    g_idx = gx1.selectbox("Pick Squeeze Setup", range(len(g_labels)), format_func=lambda i: g_labels[i], key=f"mw_ord_sel_{dt}")
-    g_pick = df_mw.iloc[g_idx]
-    g_lots = gx2.number_input("Lots", min_value=1, max_value=50, value=1, step=1, key=f"mw_ord_lots_{dt}")
-    g_mode = gx3.selectbox("Mode", ["🧪 Paper", "🚀 Live Fyers"], key=f"mw_ord_mode_{dt}")
-    g_qty = int(g_lots) * int(g_pick["Lot_Size"])
-
-    if gx4.button(f"🟢 BUY {g_qty} Qty ({g_pick['Trigger_Strike']})", key=f"mw_ord_btn_{dt}", use_container_width=True):
-        if g_mode.startswith("🧪"):
-            st.success(f"🧪 PAPER BUY LOGGED: {g_qty} Qty `{g_pick['_fyers_opt']}` @ ₹{g_pick['_opt_ltp']}")
-        else:
-            cid_o = st.session_state.get("fyers_client_id", "")
-            tok_o = st.session_state.get("fyers_access_token", "")
-            from fyers_apiv3 import fyersModel
-            fy_o = fyersModel.FyersModel(client_id=cid_o.strip(), is_async=False, token=tok_o.strip(), log_path="")
-            res_o = fy_o.place_order(data={
-                "symbol": g_pick["_fyers_opt"], "qty": g_qty, "type": 2, "side": 1,
-                "productType": "INTRADAY", "limitPrice": 0, "stopPrice": 0,
-                "validity": "DAY", "disclosedQty": 0, "offlineOrder": False
-            })
-            if res_o.get("s") == "ok":
-                st.success(f"🚀 LIVE ORDER PLACED! ID: {res_o.get('id')} | `{g_pick['_fyers_opt']}`")
-            else:
-                st.error(f"❌ Order Rejected: {res_o}")
-elif run_mw_btn or mw_auto:
-    st.info("No F&O stocks currently clearing their EOD Call/Put wall + Option green line.")
-
-if mw_auto:
-    import time
-    time.sleep(15)
-    st.rerun()
